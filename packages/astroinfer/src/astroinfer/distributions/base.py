@@ -298,6 +298,38 @@ def _named_union(values, what):
     return _axes.AxisLayout.union(*layouts, what=what)
 
 
+def _any_unnamed_batched(values):
+    """True if any value has batch axes without names."""
+    return any(_axes.is_unit(v) and _axes.layout_of(v) is None for v in values)
+
+
+def _strip(v):
+    if _axes.is_unit(v):
+        lay = _axes.layout_of(v)
+        if lay is not None and lay.ndim:
+            return _axes.with_axes(v, None)
+    return v
+
+
+def _positional_if_mixed(me, values, named_ctx):
+    """With both named and unnamed batched inputs, drop the names so that
+    every input broadcasts by position, as plain arrays would."""
+    inputs = (me,) + tuple(values) + tuple(named_ctx.values())
+    if not (_any_named(inputs) and _any_unnamed_batched(inputs)):
+        return me, tuple(values), named_ctx
+    return (_strip(me), tuple(_strip(v) for v in values),
+            {k: _strip(v) for k, v in named_ctx.items()})
+
+
+def _key_seed(rng, extra):
+    """A hashable seed for an automatic axis made with a concrete key."""
+    try:
+        data = np.asarray(jax.random.key_data(rng))
+    except Exception:  # noqa: BLE001 - traced keys
+        return None
+    return (data.tobytes(), extra)
+
+
 def _positional_names(shape, prefix="__pos"):
     return tuple(f"{prefix}{k}" for k in range(len(shape)))
 
@@ -770,21 +802,25 @@ class ConditionalDistribution(Measure, AxisPytree):
                 k, **shared, **ctx,
             )
 
-        if axis is not None or _any_named((self,) + conds + tuple(named_ctx.values())):
-            layout = _named_union((self,) + conds + tuple(named_ctx.values()), "sample")
+        me, conds, named_ctx = _positional_if_mixed(self, conds, named_ctx)
+        inputs = (me,) + conds + tuple(named_ctx.values())
+        if (axis is None and isinstance(N, (int, np.integer))
+                and not _any_unnamed_batched(inputs)):
+            # One draw axis, named automatically: data simulated from these
+            # draws inherit it and pair with them.
+            taken = _named_union(inputs, "sample").labels
+            axis = _axes.Axis.auto(_axes.free_name("draw", taken),
+                                   seed=_key_seed(rng, ("sample", int(N))))
+        if axis is not None or _any_named(inputs):
+            layout = _named_union(inputs, "sample")
             if N is not None:
-                if axis is None:
-                    raise _axes.AxisError(
-                        "The inputs have named axes, so name the sample axis "
-                        "too: sample(..., N=n, axis='draw')"
-                    )
-                if not isinstance(N, (int, np.integer)) or N < 1:
+                if axis is None or not isinstance(N, (int, np.integer)) or N < 1:
                     raise ValueError(
-                        "With a named sample axis, N must be a positive integer"
+                        "With named inputs, N must be a positive integer (one sample axis)"
                     )
                 if axis in layout:
                     raise _axes.AxisError(
-                        f"Sample axis {axis!r} is already an axis of the inputs"
+                        f"Sample axis {_axes.axis_name(axis)!r} is already an axis of the inputs"
                     )
                 layout = _axes.AxisLayout(
                     layout.names + (axis,), layout.shape + (int(N),)
@@ -792,7 +828,7 @@ class ConditionalDistribution(Measure, AxisPytree):
             elif axis is not None:
                 raise ValueError("axis names the sample axis made by N; give N too")
             keys = _named_keys(rng, layout)
-            return _axes.map(one, self, keys, conds, named_ctx)
+            return _axes.map(one, me, keys, conds, named_ctx)
 
         # Without names: conditions broadcast as in NumPy, and the sample
         # axes N follow them. Private axis names carry this through ai.map.
@@ -891,7 +927,9 @@ class ConditionalDistribution(Measure, AxisPytree):
                 *d_args, *c_args, **d_kwargs, **c_kwargs, **shared, **ctx
             )
 
-        inputs = (self,) + data + conds + tuple(named_ctx.values())
+        me, values, named_ctx = _positional_if_mixed(self, data + conds, named_ctx)
+        data, conds = values[:n], values[n:]
+        inputs = (me,) + data + conds + tuple(named_ctx.values())
         if _any_named(inputs):
             if outer:
                 raise _axes.AxisError(
@@ -899,14 +937,14 @@ class ConditionalDistribution(Measure, AxisPytree):
                     "different names already give every combination"
                 )
             _named_union(inputs, "evaluate")
-            return _axes.map(one, self, data + conds, named_ctx)
+            return _axes.map(one, me, data + conds, named_ctx)
 
         data, conds, shape = combine_batches(data, conds, outer=outer)
         if not shape:
-            return one(self, data + conds, {})
+            return one(me, data + conds, {})
         names = _positional_names(shape)
         values = _name_positional(data + conds, names)
-        return _axes._map(one, (self, values, {}), {}, positional_output=True)
+        return _axes._map(one, (me, values, {}), {}, positional_output=True)
 
     def derived_parameters(self, *args, **kwargs):
         """

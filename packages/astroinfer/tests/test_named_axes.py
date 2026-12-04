@@ -329,8 +329,9 @@ def test_named_arithmetic_aligns():
     assert out.batch_sizes == {"event": 3, "hyper": 2}
     assert (m - m).batch_axes == ("event",)
     assert (2.0 * m).batch_axes == ("event",)
-    with pytest.raises(AxisError, match="unnamed"):
-        m + Mass(m1=jnp.ones(3), q=jnp.ones(3))
+    # Named and unnamed inputs broadcast by position, and the result is unnamed.
+    mixed = m + Mass(m1=jnp.ones(3), q=jnp.ones(3))
+    assert mixed.batch_shape == (3,) and mixed.batch_axes is None
 
 
 def test_broadcast_keeps_names_when_rank_is_unchanged():
@@ -439,8 +440,8 @@ def test_map_rejects_collisions_and_ambiguity():
     b = binaries(3)
     with pytest.raises(AxisError, match="also mapped"):
         ai.map(lambda x: NamedArray(jnp.ones(2), ("event",)), b)
-    with pytest.raises(AxisError, match="unnamed"):
-        ai.map(lambda x, y: x.mass.m1 + y.m1, b, Mass(m1=jnp.ones(3), q=jnp.ones(3)))
+    mixed = ai.map(lambda x, y: x.mass.m1 + y.m1, b, Mass(m1=jnp.ones(3), q=jnp.ones(3)))
+    assert not isinstance(mixed, NamedArray) and mixed.shape == (3,)
     with pytest.raises(AxisError, match="size"):
         ai.map(lambda x, y: x.mass.m1 + y, b, NamedArray(jnp.ones(4), ("event",)))
     with pytest.raises(AxisError, match="unnamed batch axes"):

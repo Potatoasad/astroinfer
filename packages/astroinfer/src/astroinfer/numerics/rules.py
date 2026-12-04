@@ -52,26 +52,62 @@ class DiscretizationRule(RichDisplay, AxisPytree):
             f"{type(self).__name__} does not implement discretize_single"
         )
 
+    #: Display name of the integration axis a rule makes when ``axis`` is not given.
+    default_axis = "node"
+
+    def _resolved(self, rng):
+        """A copy whose own and inner rules' missing axes are automatic axes.
+
+        With a concrete key the identity is a function of the rule and the
+        key, so discretizing again with the same key gives the same axis.
+        """
+        import dataclasses as _dc
+
+        from ..distributions.base import _key_seed
+
+        changes = {}
+        if _dc.is_dataclass(self) and "axis" in {f.name for f in _dc.fields(self)} \
+                and getattr(self, "axis") is None:
+            seed = _key_seed(rng, (type(self).__name__, repr(self))) if self.stochastic else None
+            changes["axis"] = _axes.Axis.auto(self.default_axis, seed=seed)
+        inner = getattr(self, "rule", None)
+        if isinstance(inner, DiscretizationRule):
+            changes["rule"] = inner._resolved(rng)
+        return _dc.replace(self, **changes) if changes else self
+
+    def describe(self):
+        import dataclasses as _dc
+
+        desc = super().describe()
+        config = dict(desc.configuration)
+        if config.get("axis") == "None":
+            config["axis"] = f"{self.default_axis} (named automatically)"
+        return _dc.replace(desc, configuration=config)
+
     def integration_axes(self):
         """The integration axes this rule creates."""
         axis = getattr(self, "axis", None)
         if axis is None:
-            return ()
-        return (axis,) if isinstance(axis, str) else tuple(axis)
+            return (self.default_axis,)
+        return (axis,) if isinstance(axis, (str, _axes.Axis)) else tuple(axis)
 
     def _check(self, p):
         for cap in self.requires:
             p._require(cap, f"{type(self).__name__} discretization")
 
 
-def discretize(p, *, rule, key=None):
+def discretize(p, *, rule, key=None, share_over=()):
     """
     Given ONE probability distribution or a named batch of them, apply the
     rule and return their weighted numerical representations.
 
     The rule declares the integration axes; the result keeps the batch axes
     of ``p`` (and of the rule's own fields) as external axes. A stochastic
-    rule needs ``key``; every batch element gets its own key derived from it.
+    rule needs ``key``; every batch element gets its own key derived from it,
+    except along the axes named in ``share_over``, which share one key: the
+    base randomness (uniform or Sobol coordinates) is then the same along
+    them, while the physical points still differ wherever the distributions
+    do.
     """
     from ..distributions.adapters import as_distribution
     from ..distributions.base import _named_keys
@@ -94,7 +130,15 @@ def discretize(p, *, rule, key=None):
     layout = _axes.AxisLayout.union(
         _axes.layout_of(p) or _axes.AxisLayout(), rule._ai_layout(), what="discretize"
     )
-    keys = _named_keys(rng, layout)
+    rule = rule._resolved(rng if key is not None else None)
+    shared = _axes.check_names(share_over)
+    for a in shared:
+        if a not in layout:
+            raise _axes.AxisError(
+                f"share_over names {_axes.axis_name(a)!r}, which is not an axis of the "
+                f"distribution or the rule ({layout})"
+            )
+    keys = _named_keys(rng, layout.drop(*shared) if shared else layout)
     out = _axes.map(lambda d, r, k: r.discretize_single(d, k), p, rule, keys)
     if not isinstance(out, DiscreteMeasure):
         raise TypeError(
@@ -113,7 +157,7 @@ class MonteCarlo(DiscretizationRule):
     """N independent draws with equal weights 1/N."""
 
     N: int = 1000
-    axis: str = "node"
+    axis: Any = None
 
     requires = ("sample",)
 
@@ -132,7 +176,7 @@ class MonteCarlo(DiscretizationRule):
         """N uniform points of the unit hypercube, as a SeedBank."""
         rng = ConditionalDistribution._resolve_key(key)
         u = jax.random.uniform(rng, (self.N, dimension), minval=_EPS, maxval=1 - _EPS)
-        return SeedBank(_axes.NamedArray(u, (self.axis,)), kind="unit")
+        return SeedBank(_axes.NamedArray(u, (self._resolved(rng).axis,)), kind="unit")
 
 
 # ============================================================
@@ -171,7 +215,7 @@ class Sobol(DiscretizationRule):
     """
 
     N: int = 1024
-    axis: str = "node"
+    axis: Any = None
     randomize: str = "shift"
 
     requires = ("transport",)
@@ -194,13 +238,23 @@ class Sobol(DiscretizationRule):
         else:
             u = (u + 0.5 / self.N) % 1.0
         u = jnp.clip(u, _EPS, 1 - _EPS)
-        return SeedBank(_axes.NamedArray(u, (self.axis,)), kind="unit")
+        rng = ConditionalDistribution._resolve_key(key) if key is not None else None
+        return SeedBank(_axes.NamedArray(u, (self._resolved(rng).axis,)), kind="unit")
+
+    def _check(self, p):
+        if _maybe_mixture(p) is not None:
+            return Stratified(rule=self)._check(p)
+        return super()._check(p)
 
     def discretize_single(self, p, key):
         """
         Given ONE distribution with a unit-cube transport and ONE key, push N
-        Sobol points through the transport and weight them equally.
+        Sobol points through the transport and weight them equally. A mixture
+        is stratified: each component gets its own points, weighted by its
+        probability.
         """
+        if _maybe_mixture(p) is not None:
+            return Stratified(rule=self).discretize_single(p, key)
         if p.unit_dim is None:
             raise ValueError(f"{p._display_title()} declares no unit_dim")
         u = self.base_points(p.unit_dim, key)
@@ -242,16 +296,24 @@ class Quadrature(DiscretizationRule):
 
     nodes: int = 16
     family: str = "gauss_legendre"
-    axis: Any = "quadrature"
+    axis: Any = None
 
     requires = ("transport",)
     stochastic = False
 
+    def _check(self, p):
+        if _maybe_mixture(p) is not None:
+            return Stratified(rule=self)._check(p)
+        return super()._check(p)
+
     def discretize_single(self, p, key):
         """
         Given ONE distribution with a unit-cube transport, return its
-        quadrature nodes and weights in physical space.
+        quadrature nodes and weights in physical space. A mixture is
+        stratified by component.
         """
+        if _maybe_mixture(p) is not None:
+            return Stratified(rule=self).discretize_single(p, key)
         d = p.unit_dim
         if d is None:
             raise ValueError(f"{p._display_title()} declares no unit_dim")
@@ -259,8 +321,8 @@ class Quadrature(DiscretizationRule):
         grids = np.meshgrid(*([x] * d), indexing="ij")
         weights = np.prod(np.meshgrid(*([w] * d), indexing="ij"), axis=0)
         u = np.stack([g for g in grids], axis=-1)
-        if isinstance(self.axis, str):
-            names = (self.axis,)
+        if self.axis is None or isinstance(self.axis, (str, _axes.Axis)):
+            names = (self._resolved(None).axis,) if self.axis is None else (self.axis,)
             u = u.reshape(-1, d)
             weights = weights.reshape(-1)
         else:
@@ -401,6 +463,14 @@ class Stratified(DiscretizationRule):
         )
 
 
+def _maybe_mixture(p):
+    """The mixture behind ``p`` (itself or a bound mixture), or None."""
+    try:
+        return _mixture_of(p)[0]
+    except TypeError:
+        return None
+
+
 def _mixture_of(p):
     """``(mixture, conditions)`` of ONE (possibly bound) mixture."""
     from ..distributions.algebra import MixtureDistribution
@@ -484,7 +554,7 @@ class SeedBank(RichDisplay):
 jax.tree_util.register_pytree_node_class(SeedBank)
 
 
-def numerical_product(measure, rule, key):
+def numerical_product(measure, rule, key, share_over=()):
     """
     nu(dx, dy) ~ sum_ij w_i v_ij delta_(x_i, y_ij): the kernel of a product
     measure discretized by ``rule`` at every point of its discrete outer
@@ -501,7 +571,7 @@ def numerical_product(measure, rule, key):
         raise TypeError("Bind the product's conditions before discretizing it")
     pts = outer.points
     kernels = _axes.map(lambda x: measure.kernel_at(x), pts)
-    inner = discretize(kernels, rule=rule, key=key)
+    inner = discretize(kernels, rule=rule, key=key, share_over=share_over)
     combined = _axes.map(measure.combine, pts, inner.points)
     lw = outer.log_weights + inner.log_weights
     return DiscreteMeasure(

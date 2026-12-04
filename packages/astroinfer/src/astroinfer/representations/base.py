@@ -202,8 +202,8 @@ def pad_discrete_measures(measures):
             continue
         extra = target - n
         idx = jnp.concatenate([jnp.arange(n), jnp.zeros(extra, dtype=jnp.int32)])
-        pts = m.points.isel(**{axis: idx})
-        lw = m.log_weights.isel(**{axis: idx})
+        pts = m.points.isel(**{_axes.axis_name(axis): idx})
+        lw = m.log_weights.isel(**{_axes.axis_name(axis): idx})
         mask = _axes.NamedArray(jnp.concatenate([jnp.zeros(n), jnp.full(extra, -jnp.inf)]), (axis,))
         lw = _axes.map(lambda a, b: jnp.where(b == -jnp.inf, -jnp.inf, a), lw, mask)
         out.append(type(m)(pts, lw, integ, normalized=m.normalized,

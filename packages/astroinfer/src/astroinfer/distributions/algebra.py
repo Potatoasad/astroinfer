@@ -376,7 +376,7 @@ class ProductDistribution(ConditionalDistribution):
 
 
 def product(*components, combine=None, split=None, on=None, rule=None, key=None,
-            **named_components):
+            share_over=(), **named_components):
     """
     A product of distributions.
 
@@ -385,7 +385,9 @@ def product(*components, combine=None, split=None, on=None, rule=None, key=None,
     of x), a conditional distribution taking x as a condition, or a function
     of ONE x returning ONE distribution, and ``combine(x, y)`` assembles ONE
     combined value. See :class:`ProductMeasure`. ``rule`` and ``key``
-    discretize the kernel at every point of a discrete outer measure.
+    discretize the kernel at every point of a discrete outer measure;
+    ``share_over`` names outer axes along which the kernel's base randomness
+    is shared (see ``ai.discretize``).
 
     ``product(a, b)`` (tuple output) and ``product(masses=a, spins=b)``
     (mapping output) are the older independent products of
@@ -401,8 +403,8 @@ def product(*components, combine=None, split=None, on=None, rule=None, key=None,
                 raise TypeError("key is used only with rule=")
             return measure
         from ..numerics import numerical_product
-        return numerical_product(measure, rule, key)
-    if split is not None or on is not None or rule is not None or key is not None:
+        return numerical_product(measure, rule, key, share_over=share_over)
+    if split is not None or on is not None or rule is not None or key is not None or share_over:
         raise TypeError("split, on, rule and key need combine=")
     if components and named_components:
         raise TypeError("Give the components either positionally or as keywords")
@@ -859,7 +861,7 @@ class MixtureDistribution(ConditionalDistribution):
     logits: Any = None
     parameter_type: Any = None
     support: Any = None
-    axis: str = "component"
+    axis: Any = None
 
     display_name = "Mixture"
 
@@ -869,16 +871,30 @@ class MixtureDistribution(ConditionalDistribution):
         return mixture_graph(self)
 
     def __post_init__(self):
-        _axes.check_names((self.axis,))
         comps = self.components
         self._labels = None
+        weights = self.weights if self.logits is None else self.logits
         if isinstance(comps, ConditionalDistribution):
-            self._homogeneous = True
             layout = comps._ai_layout()
-            if layout is None or self.axis not in layout:
+            if self.axis is None and layout is not None:
+                # The component axis: the only axis, or the one called "component".
+                if layout.ndim == 1:
+                    self.axis = layout.names[0]
+                elif "component" in layout:
+                    self.axis = layout.key("component")
+        elif self.axis is None:
+            if isinstance(weights, _axes.NamedArray) and len(weights.axes) == 1:
+                self.axis = weights.axes[0]
+            else:
+                self.axis = _axes.Axis.auto("component")
+        if isinstance(comps, ConditionalDistribution):
+            if layout is not None and self.axis is not None and self.axis in layout:
+                self.axis = layout.key(self.axis)
+            self._homogeneous = True
+            if layout is None or self.axis is None or self.axis not in layout:
                 raise _axes.AxisError(
-                    f"A single distribution as mixture components needs the "
-                    f"named axis {self.axis!r}; it has "
+                    f"A single distribution as mixture components needs a named "
+                    f"component axis ({_axes.axis_name(self.axis) if self.axis else 'axis='}); it has "
                     f"{None if layout is None else layout.names}. Give a "
                     "sequence of components, or name the axis with axis=..."
                 )
@@ -952,9 +968,9 @@ class MixtureDistribution(ConditionalDistribution):
                 raise _axes.AxisError(
                     f"{name} has axes {fn.axes} but not the component axis {self.axis!r}"
                 )
-            if fn.sizes[self.axis] != K:
+            if fn.layout.size(self.axis) != K:
                 raise _axes.AxisError(
-                    f"{name} has {fn.sizes[self.axis]} entries along {self.axis!r} "
+                    f"{name} has {fn.layout.size(self.axis)} entries along {_axes.axis_name(self.axis)!r} "
                     f"for {K} components"
                 )
             if fn.core_shape:
@@ -962,7 +978,7 @@ class MixtureDistribution(ConditionalDistribution):
                     f"{name} must have only named axes, got trailing shape {fn.core_shape}"
                 )
             if name == "weights" and _is_concrete(fn.values):
-                w = np.moveaxis(np.asarray(fn.values), fn.axes.index(self.axis), -1)
+                w = np.moveaxis(np.asarray(fn.values), fn.layout.index(self.axis), -1)
                 self._check_probabilities(w)
             return fn
         if callable(fn):
@@ -1287,7 +1303,7 @@ def _component_label(label):
 
 
 def mixture(components, weights=None, logits=None, parameter_type=None, *,
-            axis="component", support=None):
+            axis=None, support=None):
     """
     The mixture sum_k w_k p_k(x | c), which consumes the component axis.
 

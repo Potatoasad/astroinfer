@@ -32,6 +32,7 @@ right alignment within one object); a leaf axis of length 1 where its owner
 has a longer axis is broadcast inside the owner.
 """
 import builtins
+import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Number
@@ -61,23 +62,141 @@ class AxisError(ValueError):
 # AxisLayout
 # ============================================================
 
+_AUTO_COUNTER = itertools.count(1)
+
+#: Conventional index symbols for display, by axis name.
+INDEX_SYMBOLS = {
+    "experiment": "e", "event": "e", "component": "k", "node": "i", "draw": "j",
+    "chain": "c", "hyper": "h", "star": "s", "planet": "p", "binary": "b",
+    "hypothesis": "h", "grid": "g", "item": "n",
+}
+
+
+class Axis:
+    """
+    A batch axis: a name, an optional LaTeX index symbol and an identity.
+
+    An axis named by the user (``"event"`` or ``Axis("event", latex="e")``)
+    is identified by its name: every axis called ``"event"`` is the same axis,
+    so objects with it pair element by element. An axis made automatically by
+    an operation (the ``draw`` axis of ``sample(N=...)``, the ``node`` axis of
+    a rule) also carries a hidden identity. Objects derived from it keep the
+    identity and pair with it; an independent axis with the same name is a
+    different axis, and combining the two raises an error instead of pairing
+    them by accident. The LaTeX symbol is display only.
+    """
+
+    __slots__ = ("name", "latex", "uid")
+
+    def __init__(self, name, latex=None, uid=None):
+        if not isinstance(name, str) or not name:
+            raise AxisError(f"Axis names must be non-empty strings, got {name!r}")
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "latex", latex)
+        object.__setattr__(self, "uid", uid)
+
+    def __setattr__(self, key, value):
+        raise AttributeError("Axis is immutable")
+
+    @classmethod
+    def auto(cls, name, seed=None, latex=None):
+        """An automatic axis. With ``seed`` (hashable) the identity is
+        deterministic, so rebuilding the same object gives the same axis."""
+        uid = ("seed", hash((name, seed))) if seed is not None else ("n", next(_AUTO_COUNTER))
+        return cls(name, latex, uid)
+
+    @property
+    def automatic(self):
+        return self.uid is not None
+
+    def __eq__(self, other):
+        # An axis equals its display name, so ``x.batch_axes == ("draw",)``
+        # reads naturally. Alignment compares identities with same_axis.
+        if isinstance(other, str):
+            return self.name == other
+        if isinstance(other, Axis):
+            return self.name == other.name and self.uid == other.uid
+        return NotImplemented
+
+    def __hash__(self):
+        return hash(self.name)
+
+    def __str__(self):
+        return self.name
+
+    def __repr__(self):
+        return repr(self.name) if self.uid is None else f"{self.name}"
+
+    def __reduce__(self):
+        return (Axis, (self.name, self.latex, self.uid))
+
+
+def same_axis(a, b):
+    """Whether ``a`` and ``b`` are the same axis (names and identities)."""
+    ua = a.uid if isinstance(a, Axis) else None
+    ub = b.uid if isinstance(b, Axis) else None
+    return axis_name(a) == axis_name(b) and ua == ub
+
+
+def axis_name(a):
+    """The display name of an axis (a string or an ``Axis``)."""
+    return a.name if isinstance(a, Axis) else a
+
+
+def axis_key(a):
+    """An axis as stored: a plain string for a user-named axis without LaTeX."""
+    if isinstance(a, Axis) and a.uid is None and a.latex is None:
+        return a.name
+    return a
+
+
+def free_name(base, taken):
+    """``base``, or ``base_1``, ``base_2``, ... if that name is taken."""
+    taken = {axis_name(t) for t in taken}
+    if base not in taken:
+        return base
+    k = 1
+    while f"{base}_{k}" in taken:
+        k += 1
+    return f"{base}_{k}"
+
+
 def check_names(names, what="axis names"):
-    """``names`` as a tuple of unique strings."""
-    if isinstance(names, str):
+    """``names`` as a tuple of unique axes (strings or ``Axis``)."""
+    if isinstance(names, (str, Axis)):
         names = (names,)
-    names = tuple(names)
+    names = tuple(axis_key(n) for n in names)
     for n in names:
-        if not isinstance(n, str) or not n:
+        if not isinstance(n, (str, Axis)) or not axis_name(n):
             raise AxisError(f"{what} must be non-empty strings, got {n!r}")
-    if len(set(names)) != len(names):
-        dup = sorted({n for n in names if names.count(n) > 1})
+    labels = [axis_name(n) for n in names]
+    if len(set(labels)) != len(labels):
+        dup = sorted({n for n in labels if labels.count(n) > 1})
         raise AxisError(f"Repeated {what} {dup}; names must be unique")
     return names
 
 
+def index_symbols(axes):
+    """Short LaTeX index symbols for ``axes``, distinct within the list."""
+    out, used = [], set()
+    pool = "ijklmnpqrstuvwxyzabcdfgh"
+    for a in axes:
+        name = axis_name(a)
+        if isinstance(a, Axis) and a.latex:
+            sym = a.latex
+        else:
+            sym = INDEX_SYMBOLS.get(name, name[0].lower() if name[0].isalpha() else "i")
+        if sym in used:
+            base = sym
+            sym = next((c for c in pool if c not in used), base + "'")
+        used.add(sym)
+        out.append(sym)
+    return out
+
+
 @dataclass(frozen=True)
 class AxisLayout:
-    """Names and sizes of a set of axes, in order."""
+    """Axes (strings or ``Axis``) and their sizes, in order."""
 
     names: tuple = ()
     shape: tuple = ()
@@ -95,8 +214,14 @@ class AxisLayout:
         return cls(tuple(sizes), tuple(sizes.values()))
 
     @property
+    def labels(self) -> tuple:
+        """The display names of the axes."""
+        return tuple(axis_name(n) for n in self.names)
+
+    @property
     def sizes(self) -> dict:
-        return dict(zip(self.names, self.shape))
+        """``{display name: size}``."""
+        return dict(zip(self.labels, self.shape))
 
     @property
     def ndim(self) -> int:
@@ -108,55 +233,85 @@ class AxisLayout:
     def __iter__(self):
         return iter(self.names)
 
+    def _find(self, name):
+        """Position of ``name``: the axis itself, or its display name."""
+        for i, n in enumerate(self.names):
+            if same_axis(n, name):
+                return i
+        if isinstance(name, str):
+            for i, n in enumerate(self.names):
+                if axis_name(n) == name:
+                    return i
+        return None
+
     def __contains__(self, name):
-        return name in self.names
+        return self._find(name) is not None
+
+    def key(self, name):
+        """The stored axis for ``name`` (a display name or an axis)."""
+        return self.names[self.index(name)]
 
     def index(self, name) -> int:
-        try:
-            return self.names.index(name)
-        except ValueError:
-            raise AxisError(f"No axis {name!r} in ({self})") from None
+        i = self._find(name)
+        if i is None:
+            raise AxisError(f"No axis {axis_name(name)!r} in ({self})")
+        return i
 
     def size(self, name) -> int:
         return self.shape[self.index(name)]
 
     def select(self, names):
         """The layout of ``names``, in the given order."""
-        return AxisLayout(tuple(names), tuple(self.size(n) for n in names))
+        return AxisLayout(tuple(self.key(n) for n in names), tuple(self.size(n) for n in names))
 
     def drop(self, *names):
-        for n in names:
-            self.index(n)
-        keep = [n for n in self.names if n not in names]
-        return self.select(keep)
+        drop = {self.index(n) for n in names}
+        return self.select([n for i, n in enumerate(self.names) if i not in drop])
 
     def rename(self, mapping):
-        for n in mapping:
-            self.index(n)
-        return AxisLayout(tuple(mapping.get(n, n) for n in self.names), self.shape)
+        new = list(self.names)
+        for old, to in mapping.items():
+            new[self.index(old)] = to
+        return AxisLayout(tuple(new), self.shape)
 
     @classmethod
     def union(cls, *layouts, what=None):
         """
         Every axis of the layouts, in order of first occurrence.
 
-        Same-name axes must have the same size.
+        The same axis must have the same size everywhere. Two different axes
+        with the same name (two independent automatic ``draw`` axes, say) are
+        an error: they would otherwise pair or cross by accident.
         """
-        sizes = {}
+        where = f" in {what}" if what else ""
+        names, shape, by_label = [], [], {}
         for layout in layouts:
             for n, s in zip(layout.names, layout.shape):
-                if n in sizes and sizes[n] != s:
-                    where = f" in {what}" if what else ""
-                    raise AxisError(
-                        f"Axis {n!r} has size {sizes[n]} in one input and {s} in "
-                        f"another{where}. Same-name axes pair element by element "
-                        "and must have equal sizes."
-                    )
-                sizes.setdefault(n, s)
-        return cls.from_sizes(sizes)
+                label = axis_name(n)
+                if label in by_label:
+                    i = by_label[label]
+                    if not same_axis(names[i], n):
+                        raise AxisError(
+                            f"Two different axes are both called {label!r}{where}: they "
+                            "come from independent operations (two separate samples, "
+                            "say). Name one explicitly (axis=...) or rename it with "
+                            ".rename_axes(...) to cross them, or derive both from the "
+                            "same object to pair them."
+                        )
+                    if shape[i] != s:
+                        raise AxisError(
+                            f"Axis {label!r} has size {shape[i]} in one input and {s} in "
+                            f"another{where}. The same axis pairs element by element and "
+                            "must have equal sizes."
+                        )
+                    continue
+                by_label[label] = len(names)
+                names.append(n)
+                shape.append(s)
+        return cls(tuple(names), tuple(shape))
 
     def __str__(self):
-        return ", ".join(f"{n}={s}" for n, s in zip(self.names, self.shape))
+        return ", ".join(f"{axis_name(n)}={s}" for n, s in zip(self.names, self.shape))
 
     def __repr__(self):
         return f"AxisLayout({self})"
@@ -281,11 +436,13 @@ def _map(fn, args, kwargs, *, only=None, inner_names=True, positional_output=Fal
     unnamed = [i for i in units if layouts[i] is None]
 
     if named and unnamed:
-        kinds = ", ".join(sorted({type(flat[i]).__name__ for i in unnamed}))
-        raise AxisError(
-            f"Cannot align named batch axes with unnamed batched inputs ({kinds}). "
-            "Name the unnamed axes with ai.with_axes(obj, (...))."
-        )
+        # Some inputs have axis names and some do not: drop the names and
+        # broadcast every input by position, as plain arrays would.
+        for i in named:
+            flat[i] = with_axes(flat[i], None)
+            layouts[i] = flat[i]._ai_layout()
+        unnamed = [i for i in units if layouts[i] is None]
+        named = []
     if not named and not unnamed:
         return fn(*args, **kwargs)
 
@@ -398,11 +555,15 @@ def with_axes(obj, axes):
     return NamedArray(obj, axes)
 
 
-def stack(objects: Sequence, axis: str):
-    """Stack objects with identical layouts along a new leading axis ``axis``."""
+def stack(objects: Sequence, axis=None):
+    """Stack objects with identical layouts along a new leading axis ``axis``
+    (an automatic ``item`` axis by default)."""
     objects = list(objects)
     if not objects:
         raise ValueError("stack needs at least one object")
+    if axis is None:
+        taken = AxisLayout.union(*(layout_of(o) or AxisLayout() for o in objects)).names
+        axis = Axis.auto(free_name("item", taken))
     first = objects[0]
     if not all(type(o) is type(first) for o in objects):
         raise TypeError("stack needs objects of one type")
@@ -512,9 +673,10 @@ def selected_layout(layout, selections):
 
 
 def normalize_selections(layout, selections):
+    """``{axis: normalized index}``, with display names resolved to the axes."""
     out = {}
     for name, i in selections.items():
-        out[name] = _normalize_index(i, layout.size(name), name)
+        out[layout.key(name)] = _normalize_index(i, layout.size(name), axis_name(name))
     return out
 
 
@@ -802,15 +964,14 @@ class NamedArray:
         perm += tuple(range(len(self.axes), self.ndim))
         return NamedArray(jnp.transpose(self.values, perm), tuple(self.axes[p] for p in perm[:len(axes)]))
 
-    def rename_axes(self, **mapping):
-        """Rename axes; the values do not change."""
+    def rename_axes(self, mapping=None, **names):
+        """Rename axes (``{old: new}`` or keywords); the values do not change."""
+        mapping = {**(mapping or {}), **names}
         return NamedArray(self.values, self.layout.rename(mapping).names)
 
     def stack_axes(self, axes, axis):
         """Merge the named ``axes`` (in this order) into one axis ``axis``."""
-        axes = check_names(axes)
-        for a in axes:
-            self.layout.index(a)
+        axes = tuple(self.layout.key(a) for a in check_names(axes))
         rest = [a for a in self.axes if a not in axes]
         if axis in rest:
             raise AxisError(f"stack_axes: axis {axis!r} already exists")
@@ -818,7 +979,7 @@ class NamedArray:
         new_order = rest[:pos] + list(axes) + rest[pos:]
         moved = self.transpose(*new_order)
         sizes = moved.shape
-        n = int(np.prod([self.sizes[a] for a in axes]))
+        n = int(np.prod([self.layout.size(a) for a in axes]))
         shape = sizes[:pos] + (n,) + sizes[pos + len(axes):]
         names = tuple(rest[:pos]) + (axis,) + tuple(rest[pos:])
         return NamedArray(moved.values.reshape(shape), names)
@@ -1043,7 +1204,7 @@ def align(*arrays):
         present = [n for n in union.names if n in a.axes]
         moved = a.transpose(*present).values if present != list(a.axes) else a.values
         shape = tuple(
-            a.sizes[n] if n in a.axes else 1 for n in union.names
+            a.layout.size(n) if n in a.axes else 1 for n in union.names
         ) + (1,) * (core - len(a.core_shape)) + a.core_shape
         out.append(moved.reshape(shape))
     return out, union.names

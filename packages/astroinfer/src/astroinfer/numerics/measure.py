@@ -439,14 +439,18 @@ class DiscreteMeasure(Measure):
     # Resampling and diagnostics
     # --------------------------------------------------------
 
-    def sample(self, key, N, axis="draw"):
+    def sample(self, key, N, axis=None):
         """
         Resample the points with probabilities proportional to their weights:
-        ``N`` draws per measure along the new axis ``axis``. This draws from
-        the weighted points themselves; it is not a continuous density.
+        ``N`` draws per measure along the new axis ``axis`` (an automatic
+        ``draw`` axis by default). This draws from the weighted points
+        themselves; it is not a continuous density.
         """
-        from ..distributions.base import ConditionalDistribution
+        from ..distributions.base import ConditionalDistribution, _key_seed
         rng = ConditionalDistribution._resolve_key(key)
+        if axis is None:
+            axis = _axes.Axis.auto(_axes.free_name("draw", self.batch_layout.names),
+                                   seed=_key_seed(rng, ("resample", int(N))))
         pts, _ = self._named()
         lw = self._full_log_weights()
         batch = self.batch_layout
@@ -455,10 +459,10 @@ class DiscreteMeasure(Measure):
         flat = "__flat_points"
 
         def one(k, p, w):
-            p = p.stack_axes(integ, flat) if len(integ) > 1 else p.rename_axes(**{integ[0]: flat})
+            p = p.stack_axes(integ, flat) if len(integ) > 1 else p.rename_axes({integ[0]: flat})
             w = w.transpose(*integ).values.reshape(-1)
             idx = jax.random.categorical(k, w, shape=(int(N),))
-            return p.isel(**{flat: idx}).rename_axes(**{flat: axis})
+            return p.isel(**{flat: idx}).rename_axes({flat: axis})
 
         return _axes._map(one, (keys, pts, lw), {}, only=batch.names)
 

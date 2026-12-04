@@ -254,7 +254,8 @@ def test_sobol_needs_transport_and_power_of_two():
     with pytest.raises(ai.CapabilityError) as info:
         ai.discretize(mix, rule=ai.Sobol(N=8), key=0)
     msg = str(info.value)
-    assert "Sobol discretization requires a unit-cube transport" in msg and "Mixture" in msg
+    # Sobol stratifies the mixture, so the component without a transport is named.
+    assert "Sobol discretization requires a unit-cube transport" in msg and "NoTransport" in msg
 
 
 def test_independent_randomness_across_batch_elements():
@@ -279,7 +280,7 @@ def test_importance_estimators():
     target = normal(1.0, 0.5)
     q = normal(0.0, 2.0)
     mu = ai.discretize(target, rule=ai.Importance(proposal=q, rule=ai.MonteCarlo(N=40000)), key=1)
-    assert not mu.normalized and mu.integration_axes == ("node",)
+    assert not mu.normalized and mu.integration_layout.labels == ("node",)
     np.testing.assert_allclose(mu.log_mass.values, 0.0, atol=0.03)
     np.testing.assert_allclose(mu.normalize().integrate(lambda v: v.x).values, 1.0, atol=0.02)
 
@@ -296,7 +297,7 @@ def test_stratified_mixture():
     comps = ai.map(lambda m: normal(m, 0.3), ai.NamedArray(jnp.array([-1.0, 0.0, 2.0]), ("component",)))
     mix = ai.mixture(comps, weights=jnp.array([0.2, 0.3, 0.5]))
     mu = ai.discretize(mix, rule=ai.Stratified(rule=ai.Sobol(N=256)), key=0)
-    assert mu.integration_axes == ("component", "node")
+    assert mu.integration_layout.labels == ("component", "node")
     np.testing.assert_allclose(mu.integrate(lambda v: v.x).values, 0.8, atol=1e-2)
     np.testing.assert_allclose(mu.log_mass.values, 0.0, atol=1e-6)
 
@@ -395,7 +396,7 @@ def test_rule_descriptions():
     r = ai.MonteCarlo(N=16)
     desc = r.describe()
     assert desc.category == "Discretization rule"
-    assert desc.configuration == {"N": "16", "axis": "node"}
+    assert desc.configuration == {"N": "16", "axis": "node (named automatically)"}
     assert desc.implementation[0].name == "discretize_single"
     mu = ai.discretize(normal(), rule=ai.Sobol(N=16), key=0)
     d = mu.describe()

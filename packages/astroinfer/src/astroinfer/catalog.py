@@ -379,7 +379,7 @@ class Catalog(RichDisplay):
         seed: int | None = None,
         eventnames: Sequence[str] | None = None,
         allow_stale: bool = False,
-        axis: str = "event",
+        axis=None,
         **options,
     ):
         """
@@ -422,6 +422,11 @@ class Catalog(RichDisplay):
             measures.append(fit.measure_single(
                 self.posterior(e), target=target, seed=event_seed(base_seed, e), **opts
             ))
+        if axis is None:
+            from .axes import Axis
+            # One automatic event axis per set of events: exports of the same
+            # events pair with each other, other catalogs do not.
+            axis = Axis.auto("event", seed=("catalog", tuple(names)))
         out = fitter.fit_type.stack_measures(measures, axis=axis)
         info = getattr(out, "_info", None)
         if info is not None:

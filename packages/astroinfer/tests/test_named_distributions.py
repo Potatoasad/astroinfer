@@ -56,8 +56,11 @@ def test_named_sample_axis():
     assert one.batch_sizes == {"experiment": 2, "repeat": 1}
     # Independent keys across experiments and repeats.
     assert not np.array_equal(d.heads[0, 0], d.heads[0, 1])
-    with pytest.raises(AxisError, match="name the sample axis"):
-        CoinFlips().sample(coins, key=0, N=3)
+    # Without axis=, the sample axis is named automatically.
+    auto = CoinFlips().sample(coins, key=0, N=3)
+    assert auto.batch_sizes == {"experiment": 2, "draw": 3}
+    # Automatic: its display name is "draw", but it is not the user's axis "draw".
+    assert not ai.axes.same_axis(auto.batch_axes[1], "draw")
 
 
 def test_unbatched_condition_with_named_sample_axis():
@@ -105,10 +108,10 @@ def test_unnamed_path_is_unchanged():
     assert not isinstance(out, ai.NamedArray)
 
 
-def test_named_and_unnamed_mix_is_rejected():
+def test_named_and_unnamed_mix_is_positional():
     d = experiments(4)
-    with pytest.raises(AxisError, match="unnamed"):
-        CoinFlips().logpdf(d, Coin(p=jnp.linspace(0.2, 0.8, 4)))
+    lp = CoinFlips().logpdf(d, Coin(p=jnp.linspace(0.2, 0.8, 4)))
+    assert not isinstance(lp, ai.NamedArray) and lp.shape == (4,)
     with pytest.raises(AxisError, match="outer"):
         CoinFlips().logpdf(d, Coin(p=jnp.array([0.5]), batch_axes=("h",)), outer=True)
 

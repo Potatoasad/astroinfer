@@ -469,6 +469,9 @@ class Parameters(RichDisplay):
         An integer removes the axis; a slice or a 1-D integer or boolean
         array keeps it.
         """
+        return self._isel(selections)
+
+    def _isel(self, selections):
         layout = self._named_layout("isel")
         for n in selections:
             layout.index(n)
@@ -500,8 +503,9 @@ class Parameters(RichDisplay):
         object.__setattr__(moved, "_axes", None)
         return moved._compacted(tuple(axes))
 
-    def rename_axes(self, **mapping):
-        """Rename batch axes; the values do not change."""
+    def rename_axes(self, mapping=None, **names):
+        """Rename batch axes (``{old: new}`` or keywords); the values do not change."""
+        mapping = {**(mapping or {}), **names}
         layout = self._named_layout("rename_axes")
         return self._with_names(layout.rename(mapping).names)
 
@@ -664,7 +668,7 @@ class Parameters(RichDisplay):
                 raise IndexError(
                     f"{len(indices)} indices for batch axes {names}"
                 )
-            return self.isel(**dict(zip(names, indices)))
+            return self._isel(dict(zip(names, indices)))
 
         def allowed(i):
             if isinstance(i, (int, np.integer, slice)):

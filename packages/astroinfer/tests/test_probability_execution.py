@@ -234,10 +234,10 @@ def test_independent_keys_across_axes():
     assert not np.allclose(theta.x[0] - theta.x[0].mean(), theta.x[1] - theta.x[1].mean())
 
 
-def test_mixing_named_and_unnamed_inputs_raises():
+def test_mixing_named_and_unnamed_inputs_is_positional():
     q = EventProposal()
-    with pytest.raises(AxisError, match="unnamed"):
-        q.sample(d=events(3), L=Hyper(mu=jnp.zeros(3), sigma=jnp.ones(3)), key=0)
+    out = q.sample(d=events(3), L=Hyper(mu=jnp.zeros(3), sigma=jnp.ones(3)), key=0)
+    assert out.batch_shape == (3,) and out.batch_axes is None
 
 
 def test_legacy_proposal_lambda_keyword_is_aligned():

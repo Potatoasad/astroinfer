@@ -21,7 +21,7 @@ Layout (each layer only imports the ones above it):
     numerics      DiscreteMeasure, discretization rules, integrate, log_integrate
 """
 from . import detection, generative, marginal, representations
-from .axes import AxisError, AxisLayout, NamedArray, concatenate, map, stack, with_axes
+from .axes import Axis, AxisError, AxisLayout, NamedArray, concatenate, map, stack, with_axes
 from .catalog import Catalog
 from .display import RichDisplay
 from .graph import Graph, model_graph
@@ -92,6 +92,7 @@ from .posterior import PosteriorData
 from .representations import BaseFit, BaseFitter, RawFit, RawSamples, register
 
 __all__ = [
+    "Axis",
     "AxisError",
     "AxisLayout",
     "NamedArray",
