@@ -280,10 +280,10 @@ def test_conditional_mixture_probabilities():
     comps = gauss_components(jnp.array([-1.0, 0.0, 2.0]))
     mix = ai.mixture(comps, weights=lambda node: node.r, parameter_type=Node)
     nodes = Node(r=jnp.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]), batch_axes=("node",))
-    means = mix.sample(nodes, key=1, N=2000, axis="draw").field("chi").mean("draw").values
+    means = mix.sample(nodes, key=1, N=2000, axis="draw").field("chi").mean("draw")
     np.testing.assert_allclose(means, [-1.0, 2.0], atol=0.05)
     lp = mix.logpdf(Spin(chi=jnp.asarray(2.0)), nodes)
-    np.testing.assert_allclose(lp.values, norm.logpdf(2.0, jnp.array([-1.0, 2.0]), 0.5), rtol=1e-5)
+    np.testing.assert_allclose(lp, norm.logpdf(2.0, jnp.array([-1.0, 2.0]), 0.5), rtol=1e-5)
 
 
 def test_event_batched_mixture_pairs_with_event_data():
@@ -296,13 +296,13 @@ def test_event_batched_mixture_pairs_with_event_data():
     ref = [
         jnp.log(jnp.sum(w.values[e] * norm.pdf(x.chi[e], mu.values[e], 0.5))) for e in range(2)
     ]
-    np.testing.assert_allclose(mix.logpdf(x).values, ref, rtol=1e-5)
+    np.testing.assert_allclose(mix.logpdf(x), ref, rtol=1e-5)
     # Stacking per-event mixtures gives the same object.
     per_event = [
         ai.mixture(gauss_components(mu.values[e]), weights=w.values[e]) for e in range(2)
     ]
     stacked = ai.stack(per_event, axis="event")
-    np.testing.assert_allclose(stacked.logpdf(x).values, ref, rtol=1e-5)
+    np.testing.assert_allclose(stacked.logpdf(x), ref, rtol=1e-5)
 
 
 def test_mixture_gradient_with_respect_to_named_weights_under_jit():
@@ -312,7 +312,7 @@ def test_mixture_gradient_with_respect_to_named_weights_under_jit():
     @jax.jit
     def f(v):
         mix = ai.mixture(comps, weights=ai.NamedArray(v, ("component",)))
-        return mix.logpdf(x).sum("event").values
+        return mix.logpdf(x).sum("event")
 
     v = jnp.array([0.2, 0.3, 0.5])
     g = jax.grad(f)(v)

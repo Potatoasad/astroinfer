@@ -45,6 +45,35 @@ def _safe_add(log_w, g):
     return _axes.map(lambda a, b: jnp.where(a == -jnp.inf, -jnp.inf, a + b), log_w, g)
 
 
+def unify_integration_axes(measures):
+    """
+    The measures with the integration axes of the first one.
+
+    Measures made independently (one per event, say) have their own
+    automatic integration axes; stacking them along a new axis pairs those
+    axes by position. Their display names must agree.
+    """
+    measures = list(measures)
+    first = measures[0].integration_axes
+    labels = [_axes.axis_name(a) for a in first]
+    out = [measures[0]]
+    for m in measures[1:]:
+        own = m.integration_axes
+        if [_axes.axis_name(a) for a in own] != labels:
+            raise ValueError(
+                "Cannot stack measures with integration axes "
+                f"{labels} and {[_axes.axis_name(a) for a in own]}"
+            )
+        if all(_axes.same_axis(a, b) for a, b in zip(own, first)):
+            out.append(m)
+            continue
+        mapping = {a: b for a, b in zip(own, first) if not _axes.same_axis(a, b)}
+        pts, lw = m._named()
+        out.append(type(m)(pts.rename_axes(mapping), lw.rename_axes(mapping), first,
+                           normalized=m.normalized, history=m.history, info=m.info))
+    return out
+
+
 class DiscreteMeasure(Measure):
     """
     A finite weighted measure mu(dx) = sum_i w_i delta_{x_i}(dx).
@@ -213,12 +242,8 @@ class DiscreteMeasure(Measure):
 
     @classmethod
     def _ai_stack(cls, objects, axis):
+        objects = unify_integration_axes(objects)
         first = objects[0]
-        for o in objects[1:]:
-            if o.integration_axes != first.integration_axes:
-                raise _axes.AxisError(
-                    "Stacked discrete measures must have the same integration axes"
-                )
         pts = _axes.stack([o.points for o in objects], axis)
         lw = _axes.stack([o.log_weights for o in objects], axis)
         return cls(pts, lw, first.integration_axes,
@@ -227,6 +252,7 @@ class DiscreteMeasure(Measure):
 
     @classmethod
     def _ai_concatenate(cls, objects, axis):
+        objects = unify_integration_axes(objects)
         first = objects[0]
         pts = _axes.concatenate([o.points for o in objects], axis)
         lw = _axes.concatenate([o.log_weights for o in objects], axis)
@@ -332,15 +358,10 @@ class DiscreteMeasure(Measure):
             raise TypeError("Give exactly one of log_factor and log_values")
         pts, lw = self._named()
         if log_factor is not None:
-            values = _axes.map(log_factor, pts)
+            values = _axes.map(lambda fn, x: fn(x), log_factor, pts)
             what = getattr(log_factor, "__name__", "a function")
         else:
-            values = log_values
-            if not isinstance(values, _axes.NamedArray) and jnp.ndim(values) > 0:
-                raise _axes.AxisError(
-                    "log_values with axes must be a NamedArray, so that they "
-                    "align with the points by name"
-                )
+            values = self._positional(log_values)
             what = "supplied log values"
         if not isinstance(values, _axes.NamedArray):
             values = _axes.NamedArray(jnp.asarray(values), ())
@@ -368,7 +389,7 @@ class DiscreteMeasure(Measure):
         if on_invalid not in ("raise", "nan"):
             raise ValueError("on_invalid must be 'raise' or 'nan'")
         log_mass = self.log_mass
-        ok = jnp.isfinite(log_mass.values)
+        ok = jnp.isfinite(jnp.asarray(log_mass))
         if on_invalid == "raise" and not isinstance(ok, jax.core.Tracer):
             if not bool(np.all(np.asarray(ok))):
                 raise ValueError(
@@ -392,8 +413,26 @@ class DiscreteMeasure(Measure):
         if (f is None) == (values is None):
             raise TypeError(f"Give exactly one of the function and {what}")
         if f is not None:
-            return _axes.map(f, self.points)
-        return values
+            return _axes.map(lambda fn, x: fn(x), f, self.points)
+        return jax.tree_util.tree_map(
+            self._positional, values, is_leaf=lambda x: isinstance(x, _axes.NamedArray)
+        )
+
+    def _positional(self, x):
+        """A plain array lined up by position with the measure's axes (batch axes,
+        then integration axes), right-aligned as in NumPy; NamedArrays pass."""
+        if isinstance(x, _axes.NamedArray) or jnp.ndim(x) == 0:
+            return x
+        full = _axes.AxisLayout.union(_layout(self._named()[0], "points"),
+                                      self._named()[1].layout)
+        names = tuple(n for n in full.names if n not in self.integration_axes) + tuple(
+            self.integration_layout.names)
+        n = jnp.ndim(x)
+        if n > len(names):
+            raise _axes.AxisError(
+                f"An array of shape {jnp.shape(x)} has more axes than the measure ({full})"
+            )
+        return _axes.NamedArray(x, names[len(names) - n:])
 
     def integrate(self, f=None, *, values=None):
         """sum_i w_i f(x_i), reducing the integration axes.
@@ -429,6 +468,7 @@ class DiscreteMeasure(Measure):
         every weight zero, the result is ``-inf``.
         """
         g = self._values(log_f, log_values, "log_values")
+        g = self._positional(g)
         if not isinstance(g, _axes.NamedArray):
             g = _axes.NamedArray(jnp.asarray(g), ())
         if g.core_shape:

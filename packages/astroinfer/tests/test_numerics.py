@@ -97,7 +97,7 @@ def test_construction_and_layouts():
     assert mu.batch_axes == ("event",)
     assert mu.integration_axes == ("node",)
     assert mu.n_points == 4
-    np.testing.assert_allclose(mu.log_mass.values, 0.0, atol=1e-6)
+    np.testing.assert_allclose(mu.log_mass, 0.0, atol=1e-6)
     # Integration axes first in the points are moved after the batch axes.
     swapped = X(x=jnp.arange(12.0).reshape(4, 3), batch_axes=("node", "event"))
     mu2 = ai.DiscreteMeasure(swapped, jnp.zeros(4), ("node",))
@@ -109,9 +109,9 @@ def test_construction_and_layouts():
 def test_from_samples_weights_and_multiple_axes():
     pts = X(x=jnp.ones((2, 5, 3)), batch_axes=("event", "a", "b"))
     mu = ai.DiscreteMeasure.from_samples(pts, integration_axes=("a", "b"))
-    np.testing.assert_allclose(mu.log_weights.values, -np.log(15.0))
+    np.testing.assert_allclose(mu.log_weights, -np.log(15.0))
     assert mu.normalized and mu.batch_sizes == {"event": 2}
-    np.testing.assert_allclose(mu.integrate(lambda p: p.x).values, [1.0, 1.0], rtol=1e-6)
+    np.testing.assert_allclose(mu.integrate(lambda p: p.x), [1.0, 1.0], rtol=1e-6)
 
 
 def test_reductions_keep_external_axes():
@@ -122,20 +122,20 @@ def test_reductions_keep_external_axes():
     out = mu.integrate(values=ai.map(lambda p, h: h * p.x, mu.points, hyper))
     assert out.axes == ("event", "hyper")
     ref = np.array([[0.2 * 0 + 0.3 * 1 + 0.5 * 2], [0.2 * 3 + 0.3 * 4 + 0.5 * 5]]) * np.array([[1.0, 2.0]])
-    np.testing.assert_allclose(out.values, ref, rtol=1e-6)
+    np.testing.assert_allclose(out, ref, rtol=1e-6)
     lz = mu.log_integrate(lambda p: p.x)
     ref = np.log(np.exp(np.arange(6.0).reshape(2, 3)) @ np.array([0.2, 0.3, 0.5]))
-    np.testing.assert_allclose(lz.values, ref, rtol=1e-6)
+    np.testing.assert_allclose(lz, ref, rtol=1e-6)
 
 
 def test_unnormalized_measures_and_normalize():
     mu = ai.DiscreteMeasure(points([0.0, 1.0, 2.0]), jnp.log(jnp.array([1.0, 2.0, 5.0])), ("node",))
     assert not mu.normalized
-    np.testing.assert_allclose(mu.log_mass.values, np.log(8.0), rtol=1e-6)
+    np.testing.assert_allclose(mu.log_mass, np.log(8.0), rtol=1e-6)
     n = mu.normalize()
     assert n.normalized
-    np.testing.assert_allclose(n.log_mass.values, 0.0, atol=1e-6)
-    np.testing.assert_allclose(n.integrate(lambda p: p.x).values, (2 + 10) / 8, rtol=1e-6)
+    np.testing.assert_allclose(n.log_mass, 0.0, atol=1e-6)
+    np.testing.assert_allclose(n.integrate(lambda p: p.x), (2 + 10) / 8, rtol=1e-6)
     zero = ai.DiscreteMeasure(points([0.0, 1.0]), jnp.full(2, -jnp.inf), ("node",))
     with pytest.raises(ValueError, match="total mass is zero"):
         zero.normalize()
@@ -149,10 +149,10 @@ def test_reweight_is_pure_and_adds_axes():
     h = ai.NamedArray(jnp.array([0.0, 1.0]), ("hyper",))
     r = mu.reweight(log_values=ai.map(lambda p, a: a * p.x, mu.points, h))
     assert r.batch_axes == ("hyper",)
-    np.testing.assert_allclose(r.log_mass.values, [0.0, np.log(np.mean(np.exp([0, 1, 2, 3.0])))], rtol=1e-6)
-    np.testing.assert_allclose(mu.log_mass.values, 0.0, atol=1e-6)  # unchanged
+    np.testing.assert_allclose(r.log_mass, [0.0, np.log(np.mean(np.exp([0, 1, 2, 3.0])))], rtol=1e-6)
+    np.testing.assert_allclose(mu.log_mass, 0.0, atol=1e-6)  # unchanged
     f = mu.reweight(lambda p: -p.x)
-    np.testing.assert_allclose(f.log_weights.values, -np.log(4) - np.arange(4.0), rtol=1e-6)
+    np.testing.assert_allclose(f.log_weights, -np.log(4) - np.arange(4.0), rtol=1e-6)
     with pytest.raises(TypeError, match="exactly one"):
         mu.reweight()
 
@@ -161,30 +161,30 @@ def test_safe_zero_weight_masking():
     lw = jnp.log(jnp.array([0.5, 0.5, 0.0]))
     mu = ai.DiscreteMeasure(points([1.0, 2.0, 3.0]), lw, ("node",))
     vals = ai.NamedArray(jnp.array([1.0, 3.0, jnp.nan]), ("node",))
-    np.testing.assert_allclose(mu.integrate(values=vals).values, 2.0)
+    np.testing.assert_allclose(mu.integrate(values=vals), 2.0)
     g = ai.NamedArray(jnp.array([0.0, 0.0, jnp.inf]), ("node",))
-    np.testing.assert_allclose(mu.log_integrate(log_values=g).values, 0.0, atol=1e-6)
+    np.testing.assert_allclose(mu.log_integrate(log_values=g), 0.0, atol=1e-6)
     # A zero weight stays zero after reweighting by NaN.
     r = mu.reweight(log_values=ai.NamedArray(jnp.array([0.0, 0.0, jnp.nan]), ("node",)))
     assert r.log_weights.values[2] == -jnp.inf
     # Gradients through masked entries are finite.
-    grad = jax.grad(lambda v: mu.integrate(values=ai.NamedArray(v, ("node",))).values)(
+    grad = jax.grad(lambda v: mu.integrate(values=ai.NamedArray(v, ("node",))))(
         jnp.array([1.0, 3.0, jnp.nan])
     )
     np.testing.assert_allclose(grad, [0.5, 0.5, 0.0])
     # A nonfinite value at a positive weight is not hidden.
     vals = ai.NamedArray(jnp.array([jnp.nan, 3.0, 0.0]), ("node",))
-    assert np.isnan(mu.integrate(values=vals).values)
+    assert np.isnan(mu.integrate(values=vals))
     # All-zero weights: integral 0, log integral -inf.
     zero = ai.DiscreteMeasure(points([1.0, 2.0]), jnp.full(2, -jnp.inf), ("node",))
-    assert zero.integrate(lambda p: p.x).values == 0.0
-    assert zero.log_integrate(lambda p: p.x).values == -jnp.inf
+    assert zero.integrate(lambda p: p.x) == 0.0
+    assert zero.log_integrate(lambda p: p.x) == -jnp.inf
 
 
 def test_extreme_log_weights():
     mu = ai.DiscreteMeasure(points([1.0, 2.0]), jnp.array([1000.0, 1000.0 + np.log(3.0)]), ("node",))
-    np.testing.assert_allclose(mu.log_mass.values, 1000.0 + np.log(4.0), rtol=1e-6)
-    np.testing.assert_allclose(mu.normalize().integrate(lambda p: p.x).values, 1.75, rtol=1e-4)
+    np.testing.assert_allclose(mu.log_mass, 1000.0 + np.log(4.0), rtol=1e-6)
+    np.testing.assert_allclose(mu.normalize().integrate(lambda p: p.x), 1.75, rtol=1e-4)
 
 
 def test_resampling_and_diagnostics():
@@ -193,9 +193,9 @@ def test_resampling_and_diagnostics():
     assert s.batch_axes == ("draw",)
     np.testing.assert_allclose(jnp.mean(s.x == 2.0), 0.8, atol=0.02)
     d = mu.diagnostics()
-    np.testing.assert_allclose(d["ess"].values, 1 / (0.01 + 0.01 + 0.64), rtol=1e-5)
-    np.testing.assert_allclose(d["max_weight"].values, 0.8, rtol=1e-6)
-    assert int(d["n_nonzero"].values) == 3 and int(d["n_invalid"].values) == 0
+    np.testing.assert_allclose(d["ess"], 1 / (0.01 + 0.01 + 0.64), rtol=1e-5)
+    np.testing.assert_allclose(d["max_weight"], 0.8, rtol=1e-6)
+    assert int(d["n_nonzero"]) == 3 and int(d["n_invalid"]) == 0
     assert mu.capabilities == {"sample"}
 
 
@@ -204,8 +204,8 @@ def test_measure_is_a_pytree_and_stacks():
     b = ai.DiscreteMeasure.from_samples(points([2.0, 4.0]), ("node",))
     s = ai.stack([a, b], axis="event")
     assert s.batch_sizes == {"event": 2}
-    np.testing.assert_allclose(s.integrate(lambda p: p.x).values, [0.5, 3.0])
-    out = jax.jit(lambda m: m.integrate(lambda p: p.x).values)(s)
+    np.testing.assert_allclose(s.integrate(lambda p: p.x), [0.5, 3.0])
+    out = jax.jit(lambda m: m.integrate(lambda p: p.x))(s)
     np.testing.assert_allclose(out, [0.5, 3.0])
 
 
@@ -218,7 +218,7 @@ def test_monte_carlo_matches_moments_and_converges():
     errs = []
     for n in (100, 10_000):
         mu = ai.discretize(p, rule=ai.MonteCarlo(N=n), key=0)
-        errs.append(abs(float(mu.integrate(lambda v: v.x ** 2).values) - 5.0))
+        errs.append(abs(float(mu.integrate(lambda v: v.x ** 2)) - 5.0))
     assert errs[1] < 0.15 and errs[1] < errs[0]
     with pytest.raises(TypeError, match="key"):
         ai.discretize(p, rule=ai.MonteCarlo(N=10))
@@ -228,23 +228,23 @@ def test_quadrature_weights_are_exact_for_polynomials():
     mu = ai.discretize(Uniform01(), rule=ai.Quadrature(nodes=5))
     np.testing.assert_allclose(jnp.exp(mu.log_weights.values).sum(), 1.0, rtol=1e-6)
     for k in range(10):  # 5 Gauss-Legendre nodes integrate degree <= 9 exactly
-        np.testing.assert_allclose(mu.integrate(lambda v: v.x ** k).values, 1 / (k + 1), rtol=1e-5)
+        np.testing.assert_allclose(mu.integrate(lambda v: v.x ** k), 1 / (k + 1), rtol=1e-5)
     two = ai.discretize(
         ai.product(Uniform01(), Uniform01(), combine=lambda a, b: X(x=a.x * b.x)),
         rule=ai.Quadrature(nodes=4, axis=("qa", "qb")),
     )
     assert two.integration_axes == ("qa", "qb")
-    np.testing.assert_allclose(two.integrate(lambda v: v.x).values, 0.25, rtol=1e-5)
+    np.testing.assert_allclose(two.integrate(lambda v: v.x), 0.25, rtol=1e-5)
 
 
 def test_quadrature_and_sobol_convergence():
     p = normal(0.0, 1.0)
     exact = float(jnp.exp(0.5))  # E[exp(x)]
     err_q = [abs(float(ai.discretize(p, rule=ai.Quadrature(nodes=n, family="midpoint"))
-                       .integrate(lambda v: jnp.exp(v.x)).values) - exact) for n in (16, 256)]
+                       .integrate(lambda v: jnp.exp(v.x))) - exact) for n in (16, 256)]
     assert err_q[1] < err_q[0]
     sob = ai.discretize(p, rule=ai.Sobol(N=4096), key=0).integrate(lambda v: jnp.exp(v.x))
-    np.testing.assert_allclose(sob.values, exact, rtol=5e-3)
+    np.testing.assert_allclose(sob, exact, rtol=5e-3)
 
 
 def test_sobol_needs_transport_and_power_of_two():
@@ -281,8 +281,8 @@ def test_importance_estimators():
     q = normal(0.0, 2.0)
     mu = ai.discretize(target, rule=ai.Importance(proposal=q, rule=ai.MonteCarlo(N=40000)), key=1)
     assert not mu.normalized and mu.integration_layout.labels == ("node",)
-    np.testing.assert_allclose(mu.log_mass.values, 0.0, atol=0.03)
-    np.testing.assert_allclose(mu.normalize().integrate(lambda v: v.x).values, 1.0, atol=0.02)
+    np.testing.assert_allclose(mu.log_mass, 0.0, atol=0.03)
+    np.testing.assert_allclose(mu.normalize().integrate(lambda v: v.x), 1.0, atol=0.02)
 
 
 def test_event_specific_proposals_map_with_the_rule():
@@ -290,7 +290,7 @@ def test_event_specific_proposals_map_with_the_rule():
     proposals = ai.map(lambda m: normal(m, 1.0), ai.NamedArray(jnp.array([0.0, 3.0]), ("event",)))
     mu = ai.discretize(targets, rule=ai.Importance(proposal=proposals, rule=ai.MonteCarlo(N=20000)), key=2)
     assert mu.batch_sizes == {"event": 2}
-    np.testing.assert_allclose(mu.normalize().integrate(lambda v: v.x).values, [0.0, 3.0], atol=0.03)
+    np.testing.assert_allclose(mu.normalize().integrate(lambda v: v.x), [0.0, 3.0], atol=0.03)
 
 
 def test_stratified_mixture():
@@ -298,12 +298,12 @@ def test_stratified_mixture():
     mix = ai.mixture(comps, weights=jnp.array([0.2, 0.3, 0.5]))
     mu = ai.discretize(mix, rule=ai.Stratified(rule=ai.Sobol(N=256)), key=0)
     assert mu.integration_layout.labels == ("component", "node")
-    np.testing.assert_allclose(mu.integrate(lambda v: v.x).values, 0.8, atol=1e-2)
-    np.testing.assert_allclose(mu.log_mass.values, 0.0, atol=1e-6)
+    np.testing.assert_allclose(mu.integrate(lambda v: v.x), 0.8, atol=1e-2)
+    np.testing.assert_allclose(mu.log_mass, 0.0, atol=1e-6)
 
     hetero = ai.mixture([normal(-1.0, 0.3), normal(2.0, 0.3)], weights=jnp.array([0.4, 0.6]))
     mu2 = ai.discretize(hetero, rule=ai.Stratified(rule=ai.Sobol(N=128)), key=0)
-    np.testing.assert_allclose(mu2.integrate(lambda v: v.x).values, 0.8, atol=1e-2)
+    np.testing.assert_allclose(mu2.integrate(lambda v: v.x), 0.8, atol=1e-2)
 
 
 def test_stratified_estimate_is_smooth_in_the_weights():
@@ -311,7 +311,7 @@ def test_stratified_estimate_is_smooth_in_the_weights():
 
     def mean(w):
         mix = ai.mixture(comps, weights=jnp.stack([w, 1 - w]))
-        return ai.integrate(lambda v: v.x, over=mix, rule=ai.Stratified(rule=ai.Sobol(N=64)), key=0).values
+        return ai.integrate(lambda v: v.x, over=mix, rule=ai.Stratified(rule=ai.Sobol(N=64)), key=0)
 
     np.testing.assert_allclose(jax.grad(mean)(0.3), -3.0, rtol=1e-2)
 
@@ -350,12 +350,12 @@ def test_numerical_product_nested_axes():
                     rule=ai.Sobol(N=32, axis="spin_node"), key=1)
     assert nu.integration_axes == ("mass_node", "spin_node")
     assert nu.points.batch_sizes == {"mass_node": 64, "spin_node": 32}
-    np.testing.assert_allclose(nu.integrate(lambda b: b.spin.chi - b.mass.m / 50).values, 0.0, atol=5e-3)
-    np.testing.assert_allclose(nu.log_mass.values, 0.0, atol=1e-5)
+    np.testing.assert_allclose(nu.integrate(lambda b: b.spin.chi - b.mass.m / 50), 0.0, atol=5e-3)
+    np.testing.assert_allclose(nu.log_mass, 0.0, atol=1e-5)
     lazy = ai.product(outer, SpinGivenMass(), combine=Binary)
     assert lazy.capabilities == frozenset()
     again = ai.integrate(lambda b: b.mass.m, over=lazy, rule=ai.Sobol(N=32, axis="spin_node"), key=1)
-    np.testing.assert_allclose(again.values, outer.integrate(lambda m: m.m).values, rtol=1e-4)
+    np.testing.assert_allclose(again, outer.integrate(lambda m: m.m), rtol=1e-4)
     with pytest.raises(TypeError, match="discrete outer measure"):
         ai.product(MassPop(), SpinGivenMass(), combine=Binary, rule=ai.Sobol(N=8), key=0)
 
@@ -380,7 +380,7 @@ def test_fixed_base_differentiable_inference():
         p = normal(mu, 1.0)
         lz = ai.log_integrate(lambda v: jnp.sum(norm.logpdf(data, v.x, 0.5)),
                               over=p, rule=ai.Sobol(N=1024), key=0)
-        return lz.values
+        return lz
 
     a, b = log_evidence(0.1), log_evidence(0.1)
     assert a == b
@@ -423,5 +423,5 @@ def test_user_rule_midpoint():
             return ai.DiscreteMeasure.from_samples(pts, integration_axes=(self.axis,))
 
     mu = ai.discretize(Uniform01(), rule=Midpoint(N=10))
-    np.testing.assert_allclose(mu.integrate(lambda v: v.x).values, 0.5, rtol=1e-6)
+    np.testing.assert_allclose(mu.integrate(lambda v: v.x), 0.5, rtol=1e-6)
     assert "Midpoint rule on the unit interval" in Midpoint()._repr_html_()

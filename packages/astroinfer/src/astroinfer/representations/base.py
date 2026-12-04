@@ -137,6 +137,9 @@ class BaseFit(RichDisplay):
     #: The targets ``measure_single`` supports.
     targets: tuple = ()
 
+    def _display_body(self):
+        return kv_table({"fit_key": self.fit_key[:12] + "..."})
+
     @classmethod
     def stack(cls, products):
         return stack_products(products)
@@ -180,10 +183,10 @@ def pad_discrete_measures(measures):
     import jax
     from .. import axes as _axes
 
-    axes = {m.integration_axes for m in measures}
-    if len(axes) != 1:
-        raise ValueError(f"Cannot stack measures with integration axes {sorted(axes)}")
-    (integ,) = axes
+    from ..numerics.measure import unify_integration_axes
+
+    measures = unify_integration_axes(measures)
+    integ = measures[0].integration_axes
     sizes = [m.integration_layout.shape for m in measures]
     if len(set(sizes)) == 1:
         return measures
@@ -211,9 +214,6 @@ def pad_discrete_measures(measures):
                            info=m.info))
     del jax
     return out
-
-    def _display_body(self):
-        return kv_table({"fit_key": self.fit_key[:12] + "..."})
 
 
 class BaseFitter(RichDisplay):

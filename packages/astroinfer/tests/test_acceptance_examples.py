@@ -97,7 +97,7 @@ def test_ringdown_gaussian_quadratic_matches_notebook_08():
     m = ai.marginalize(lambda a: Ringdown().logpdf_single(d, a), over=PRIOR,
                        rule=ai.GaussianQuadratic())
     ref, mean = notebook_08(d)
-    np.testing.assert_allclose(m.log_value.values, ref, rtol=1e-10)
+    np.testing.assert_allclose(m.log_value, ref, rtol=1e-10)
     np.testing.assert_allclose(m.posterior.mean, mean, rtol=1e-8, atol=1e-10)
 
     # Benchmark: both compiled, the same data; recorded, not asserted.
@@ -122,7 +122,7 @@ def test_ringdown_numerical_marginalization_agrees_and_handles_other_priors():
     exact = ai.marginalize(f, over=PRIOR, rule=ai.GaussianQuadratic()).log_value.values
     importance = ai.Importance(proposal=ai.marginalize(f, over=PRIOR, rule=ai.GaussianQuadratic()).posterior,
                                rule=ai.MonteCarlo(N=4096))
-    numeric = ai.log_integrate(f, over=PRIOR, rule=importance, key=1).values
+    numeric = ai.log_integrate(f, over=PRIOR, rule=importance, key=1)
     np.testing.assert_allclose(numeric, exact, atol=1e-3)
     # A Laplace amplitude prior is not Gaussian: GaussianQuadratic refuses, importance works.
     laplace = Quadratures.distribution(ax=dist.Laplace(jnp.zeros(2), SCALE).to_event(1),
@@ -132,7 +132,7 @@ def test_ringdown_numerical_marginalization_agrees_and_handles_other_priors():
         raise AssertionError("expected a TypeError")
     except TypeError as e:
         assert "Gaussian" in str(e)
-    lz = ai.log_integrate(f, over=laplace, rule=importance, key=2).values
+    lz = ai.log_integrate(f, over=laplace, rule=importance, key=2)
     assert np.isfinite(lz) and abs(lz - exact) < 5
 
 
@@ -180,13 +180,13 @@ def test_selection_integrals_agree():
     meas = SNRMeasurement()
     s = Source(snr=jnp.asarray(8.5))
     p_det_mc = ai.integrate(is_detected, over=meas.condition(s),
-                            rule=ai.MonteCarlo(N=20000, axis="noise_node"), key=0).values
+                            rule=ai.MonteCarlo(N=20000, axis="noise_node"), key=0)
     np.testing.assert_allclose(p_det_mc, ndtr(0.5), atol=0.01)
 
     mu, sd = 9.0, 2.0
     population = Source.distribution(snr=dist.Normal(mu, sd))
     exact = float(jnp.log(ndtr((mu - RHO_MIN) / jnp.sqrt(1 + sd ** 2))))
-    log_alpha = ai.log_integrate(log_p_det, over=population, rule=ai.Sobol(N=4096), key=0).values
+    log_alpha = ai.log_integrate(log_p_det, over=population, rule=ai.Sobol(N=4096), key=0)
     np.testing.assert_allclose(log_alpha, exact, atol=2e-3)
 
     # Found injections: drawn from g, detected by the rule, weighted by 1/(g N_generated).
@@ -256,7 +256,7 @@ def test_zero_spin_population_is_a_dirac_measure():
     # Exact: the mass integral is Gaussian; the spin is evaluated at zero.
     ref = (norm.logpdf(data.mass_hat, 30.0, jnp.sqrt(4.0 + 25.0))
            + norm.logpdf(data.chi_hat, 0.0, 0.1))
-    np.testing.assert_allclose(log_z.values, ref, atol=1e-3)
+    np.testing.assert_allclose(log_z, ref, atol=1e-3)
 
     # Continuous spin populations approach the Dirac one as they narrow.
     errors = []
@@ -328,7 +328,7 @@ def test_event_informed_proposal_construction():
     )
     assert mu_binary_L.integration_axes == ("mass_node", "spin_node")
     log_l = Detector().logpdf(d, mu_binary_L.points)
-    log_z = ai.log_integrate(log_values=log_l, over=mu_binary_L).values
+    log_z = ai.log_integrate(log_values=log_l, over=mu_binary_L)
 
     # Reference: sample complete binaries from the population.
     m = 30.0 + 5.0 * jax.random.normal(jax.random.key(5), (400_000,))

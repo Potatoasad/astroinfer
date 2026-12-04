@@ -88,20 +88,20 @@ def test_named_array_paired_and_cartesian_arithmetic():
     z = NamedArray(jnp.arange(2.0), ("hyper",))
     paired = x + y
     assert paired.axes == ("event",)
-    np.testing.assert_allclose(paired.values, [0, 11, 22])
+    np.testing.assert_allclose(paired, [0, 11, 22])
     crossed = x - z
     assert crossed.axes == ("event", "hyper")
-    np.testing.assert_allclose(crossed.values, np.arange(3)[:, None] - np.arange(2)[None])
+    np.testing.assert_allclose(crossed, np.arange(3)[:, None] - np.arange(2)[None])
 
 
 def test_named_array_aligns_by_name_not_position():
     a = NamedArray(jnp.arange(6.0).reshape(2, 3), ("hyper", "event"))
     b = NamedArray(a.values.T, ("event", "hyper"))
     out = a - b.transpose("hyper", "event")
-    np.testing.assert_allclose(out.values, 0)
+    np.testing.assert_allclose(out, 0)
     out = a - b
     assert out.axes == ("hyper", "event")
-    np.testing.assert_allclose(out.values, 0)
+    np.testing.assert_allclose(out, 0)
 
 
 def test_named_array_scalars_and_raw_arrays():
@@ -111,7 +111,7 @@ def test_named_array_scalars_and_raw_arrays():
     # A raw array broadcasts by position, as in JAX, and the names stay.
     y = x + jnp.arange(3.0)
     assert y.axes == ("event",)
-    np.testing.assert_allclose(y.values, [1.0, 2.0, 3.0])
+    np.testing.assert_allclose(y, [1.0, 2.0, 3.0])
     # A raw array that changes the shape gives a plain array.
     z = x + jnp.ones((2, 3))
     assert not isinstance(z, NamedArray) and z.shape == (2, 3)
@@ -120,7 +120,7 @@ def test_named_array_scalars_and_raw_arrays():
 def test_named_array_reductions_and_selection():
     x = NamedArray(jnp.arange(12.0).reshape(3, 4), ("event", "node"))
     assert x.sum(axis="node").axes == ("event",)
-    np.testing.assert_allclose(x.mean(axis="event").values, np.arange(12.0).reshape(3, 4).mean(0))
+    np.testing.assert_allclose(x.mean(axis="event"), np.arange(12.0).reshape(3, 4).mean(0))
     lse = x.logsumexp(axis="node")
     np.testing.assert_allclose(
         lse.values, jax.scipy.special.logsumexp(x.values, axis=1), rtol=1e-6
@@ -143,7 +143,7 @@ def test_named_array_rename_transpose_stack_axes():
     assert r.values is x.values
     s = x.stack_axes(("chain", "draw"), axis="sample")
     assert s.sizes == {"sample": 6, "event": 4}
-    np.testing.assert_allclose(s.values, x.values.reshape(6, 4))
+    np.testing.assert_allclose(s, x.values.reshape(6, 4))
     t = x.stack_axes(("draw", "chain"), axis="sample")
     np.testing.assert_allclose(
         t.values, jnp.transpose(x.values, (1, 0, 2)).reshape(6, 4)
@@ -213,7 +213,7 @@ def test_named_array_under_jit_and_grad():
     assert f(x).axes == ("event",)
     f(NamedArray(jnp.zeros((2, 3)), ("event", "draw")))
     assert len(traces) == 1
-    g = jax.grad(lambda v: (NamedArray(v, ("e", "d")) ** 2).sum().values)(jnp.ones((2, 3)))
+    g = jax.grad(lambda v: (NamedArray(v, ("e", "d")) ** 2).sum())(jnp.ones((2, 3)))
     np.testing.assert_allclose(g, 2.0)
 
 
@@ -355,7 +355,7 @@ def test_map_named_batch():
     b = binaries()
     mc = ai.map(chirp_mass, b)
     assert mc.axes == ("event",)
-    np.testing.assert_allclose(mc.values, chirp_mass(b.broadcast()), rtol=1e-6)
+    np.testing.assert_allclose(mc, chirp_mass(b.broadcast()), rtol=1e-6)
 
 
 def test_map_paired_and_cartesian():
@@ -365,10 +365,10 @@ def test_map_paired_and_cartesian():
     b = binaries(3)
     paired = ai.map(f, b, NamedArray(jnp.arange(3.0), ("event",)))
     assert paired.axes == ("event",)
-    np.testing.assert_allclose(paired.values, [10, 12, 14])
+    np.testing.assert_allclose(paired, [10, 12, 14])
     crossed = ai.map(f, b, NamedArray(jnp.arange(2.0), ("hyper",)))
     assert crossed.axes == ("event", "hyper")
-    np.testing.assert_allclose(crossed.values, (np.arange(3) + 10)[:, None] + np.arange(2))
+    np.testing.assert_allclose(crossed, (np.arange(3) + 10)[:, None] + np.arange(2))
     # Order follows the first occurrence among the inputs.
     swapped = ai.map(lambda s, b: f(b, s), NamedArray(jnp.arange(2.0), ("hyper",)), b)
     assert swapped.axes == ("hyper", "event")
@@ -383,7 +383,7 @@ def test_map_shares_unbatched_inputs_and_raw_arrays():
 
     out = ai.map(f, binaries(3), raw, scale=2.0)
     assert out.axes == ("event",)
-    np.testing.assert_allclose(out.values, 2 * (np.arange(3) + 10 + 10))
+    np.testing.assert_allclose(out, 2 * (np.arange(3) + 10 + 10))
 
 
 def test_map_keyword_inputs_are_aligned():
@@ -433,7 +433,7 @@ def test_map_event_node_component_progression():
         L = NamedArray(jnp.arange(5.0), ("hyper",))
         out = ai.map(log_integrand, node, L)
         assert out.axes == axes + ("hyper",)
-        np.testing.assert_allclose(out.values, np.ones(shape)[..., None] * np.arange(5) + 1)
+        np.testing.assert_allclose(out, np.ones(shape)[..., None] * np.arange(5) + 1)
 
 
 def test_map_rejects_collisions_and_ambiguity():
@@ -467,7 +467,7 @@ def test_map_under_jit_and_grad():
     L = NamedArray(jnp.array([1.0, 2.0]), ("hyper",))
 
     def total(b, L):
-        return ai.map(lambda x, l: chirp_mass(x) * l, b, L).sum(("event", "hyper")).values
+        return ai.map(lambda x, l: chirp_mass(x) * l, b, L).sum(("event", "hyper"))
 
     expected = total(b, L)
     np.testing.assert_allclose(jax.jit(total)(b, L), expected, rtol=1e-6)
@@ -476,7 +476,7 @@ def test_map_under_jit_and_grad():
     assert g.batch_axes == ("event",)
     gl = jax.grad(total, argnums=1)(b, L)
     assert gl.axes == ("hyper",)
-    np.testing.assert_allclose(gl.values, chirp_mass(b.broadcast()).sum(), rtol=1e-5)
+    np.testing.assert_allclose(gl, chirp_mass(b.broadcast()).sum(), rtol=1e-5)
     v, gv = jax.value_and_grad(total)(b, L)
     np.testing.assert_allclose(v, expected, rtol=1e-6)
 
@@ -487,7 +487,7 @@ def test_jit_reuses_compilation_when_values_change():
     @jax.jit
     def f(b):
         traces.append(1)
-        return ai.map(chirp_mass, b).values
+        return ai.map(chirp_mass, b)
 
     f(binaries(3))
     f(binaries(3) * 2.0)
@@ -512,6 +512,6 @@ def test_batched_method_uses_names():
     t = Thing(x=jnp.arange(3.0), batch_axes=("event",))
     out = t.double(1.0)
     assert out.axes == ("event",)
-    np.testing.assert_allclose(out.values, [1, 3, 5])
+    np.testing.assert_allclose(out, [1, 3, 5])
     plain = Thing(x=jnp.arange(3.0)).double(1.0)
     assert not isinstance(plain, NamedArray)

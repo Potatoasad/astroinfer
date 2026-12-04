@@ -38,8 +38,6 @@ with app.setup:
 
     N_EVENTS = 40         # detected stars to run PE on
     R_MIN, R_MAX = 0.5, 2.0
-    LABELS = dict(log_L=r"$\log_{10} L$", distance=r"$r$ [kpc]",
-                  mu_L=r"$\mu_L$", sigma_L=r"$\sigma_L$")
 
 
 
@@ -55,7 +53,8 @@ def _():
 
     `ai.Catalog` stores them. A catalog holds one `PosteriorData` per *event*, along with metadata.
     It exports the posteriors as an event-major *data product*, `{column: (E, N), "prior": (E, N)}`,
-    and it saves itself to a folder and loads itself back. It can also carry compressed
+    or as a batch of measures along an `event` axis, and it saves itself to a folder and loads
+    itself back. It can also carry compressed
     *representations* of the posteriors, which are the subject of notebook 10.
 
     At the end of this notebook we rerun the survey's population inference using only the catalog,
@@ -235,11 +234,8 @@ def _(catalog):
 @app.cell(expand_output=True)
 def _(catalog, event):
     _posterior = catalog[event.value]
-    _draws = _posterior.variables(["log_L", "distance"])
-    _fig, _ = style.corner([_draws], ["log_L", "distance"],
-                           labels=[LABELS["log_L"], LABELS["distance"]],
-                           truths=_posterior.metadata["truth"],
-                           ranges=dict(distance=(R_MIN, R_MAX)))
+    _fig = ai.corner_plot([_posterior.theta, Star(**_posterior.metadata["truth"])],
+                          labels=["posterior", "truth"])
     mo.hstack([_posterior, _fig], widths=[1, 1], align="start")
     return
 
@@ -485,13 +481,27 @@ def _(pop_model, product_raw, recycled):
     return hyper_naive, hyper_priors, hyper_selected
 
 
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    `ai.run_sampler` returns the draws as a table. A parameter type for the hyperparameters turns
+    the table into a parameter object, which `ai.corner_plot` can show next to the true values:
+    """)
+    return
+
+
+@app.class_definition
+@parameter_dataclass(name="Hyperparameters", latex=r"\Lambda")
+class Hyper:
+    mu_L: float = parameter(latex=r"\mu_L")
+    sigma_L: float = parameter(latex=r"\sigma_L", support=constraints.positive)
+
+
 @app.cell(expand_output=True)
 def _(Lambda_true, hyper_naive, hyper_selected):
-    _fig, _ = style.corner(
-        [hyper_selected, hyper_naive], ["mu_L", "sigma_L"],
-        labels=[LABELS["mu_L"], LABELS["sigma_L"]], colors=[style.POSTERIOR, style.EXTRA],
-        truths=Lambda_true, ranges=dict(mu_L=(-2.0, 1.2), sigma_L=(0.1, 1.6)), size=2.6,
-        names=["with selection", "without selection"])
+    _fig = ai.corner_plot(
+        [Hyper.from_dict(hyper_selected), Hyper.from_dict(hyper_naive), Hyper(**Lambda_true)],
+        labels=["with selection", "without selection", "truth"], size=2.6)
     mo.vstack([
         mo.md("### The hyperposterior from stored posteriors"),
         _fig,
@@ -509,6 +519,101 @@ def _(Lambda_true, hyper_naive, hyper_selected):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
+    ## Events as measures
+
+    `RecycledLikelihood` writes the average over draws by hand. The catalog can also export each
+    event as a *discrete measure*, a set of weighted points, so that the average becomes an
+    integral. `catalog.measure(target="likelihood")` gives each event's draws the weights
+    $1/(N\,\pi(\theta_{ij}))$ and stacks the events along an `event` axis:
+    """)
+    return
+
+
+@app.cell
+def _(catalog):
+    events = catalog.measure(target="likelihood")
+    events
+    return (events,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The display writes the integral against event $e$ as a weighted sum over its draws,
+    $\sum_p w_{ep}\,f(\theta_{ep})$. Its axes table lists the `event` axis, with 40 entries, which
+    integration keeps, and the `pe_node` axis, with 1000 draws per event, which integration sums
+    over. Below the points and weights come the export metadata. The log mass of every event is
+    2.4849, or $\ln 12$, because the PE prior is the constant $1/12$. The normalization is
+    relative because the weights leave out each event's PE evidence, a constant that does not
+    depend on $\Lambda$. The draws are the same as those of `catalog.dataproduct()`.
+
+    `events.log_integrate(log_values=...)` computes $\ln Z_i(\Lambda)$ for every event. The log
+    population density is written for ONE star and mapped over both axes of the points with
+    `ai.map`. At the true $\Lambda$:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda_true, events, pop_model, recycled):
+    log_z_true = events.log_integrate(log_values=ai.map(
+        lambda star: pop_model.log_prob(star.to_dict(), Lambda_true), events.points))
+    _by_hand = (jax.scipy.special.logsumexp(recycled.event_log_weights(Lambda_true), axis=-1)
+                - jnp.log(recycled.N))
+    _difference = float(jnp.max(jnp.abs(log_z_true - _by_hand)))
+    mo.vstack([log_z_true,
+               mo.md(f"Largest difference from `RecycledLikelihood`: {_difference:.0e}")])
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The two agree to about $10^{-15}$. In a NumPyro model, `log_z.sum()` adds up the log
+    evidences, since `event` is the only axis left, and `ai.factor` adds the sum to the model. The
+    selection term from `recycled` goes in as a second factor. `ai.infer` samples the model with
+    NUTS:
+    """)
+    return
+
+
+@app.cell
+def _(events, pop_model, recycled):
+    def population_model(events):
+        hyper = Hyper(mu_L=ai.sample("mu_L", dist.Uniform(-2.0, 2.0)),
+                      sigma_L=ai.sample("sigma_L", dist.Uniform(0.1, 2.0)))
+        Lambda = {"mu_L": hyper.mu_L, "sigma_L": hyper.sigma_L}
+        log_z = events.log_integrate(log_values=ai.map(
+            lambda star: pop_model.log_prob(star.to_dict(), Lambda), events.points))
+        ai.factor("events", log_z.sum())
+        ai.factor("selection", -log_z.shape[0] * recycled.log_alpha(Lambda))
+
+    hyper_infer = ai.infer(population_model, events, seed=1, num_warmup=500, num_samples=2000,
+                           summary=False)
+    hyper_infer
+    return (hyper_infer,)
+
+
+@app.cell(expand_output=True)
+def _(Lambda_true, hyper_infer, hyper_selected):
+    ai.corner_plot([Hyper.from_dict(hyper_selected), hyper_infer.theta, Hyper(**Lambda_true)],
+                   labels=["ai.run_sampler", "ai.infer with measures", "truth"],
+                   fields=["mu_L", "sigma_L"], size=2.6)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The two hyperposteriors agree within their Monte Carlo error. The medians of $\mu_L$ are 0.46
+    from `ai.run_sampler` and 0.46 from `ai.infer`, and those of $\sigma_L$ are 0.56 and 0.56.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
     ## Summary
 
     * `ai.Catalog(raw=ai.RawSamples(columns=[...], N=...))` stores one `PosteriorData` per event.
@@ -520,6 +625,9 @@ def _():
     * Population inference from stored posteriors reweights the draws,
       $Z_i\propto\langle p(\theta\mid\Lambda)/\pi(\theta)\rangle_{\theta\sim p(\theta\mid d_i)}$, and
       `ai.run_sampler` runs any object with a `.logpdf(Lambda)` method.
+    * `catalog.measure(target="likelihood")` exports the same draws as a batch of discrete
+      measures along an `event` axis. `events.log_integrate(log_values=...)` gives every
+      $\ln Z_i$, and in an `ai.infer` model `ai.factor("events", log_z.sum())` adds them up.
 
     Raw draws are one way to pass a posterior to a population analysis. In notebook 10 you write a
     compressed representation of your own and add it to the catalog.
@@ -578,8 +686,8 @@ def _():
                                n_injections=50000)
     hyper80 = ai.run_sampler(lik80, hyper_priors, seed=1, num_warmup=500,
                              num_samples=2000, summary=False).samples
-    style.corner([hyper_selected, hyper80], ["mu_L", "sigma_L"], truths=Lambda_true,
-                 ranges=dict(mu_L=(-2.0, 1.2), sigma_L=(0.1, 1.6)))
+    ai.corner_plot([Hyper.from_dict(hyper_selected), Hyper.from_dict(hyper80), Hyper(**Lambda_true)],
+                   labels=["40 stars", "80 stars", "truth"])
     # The bulk near the truth tightens, but the tail along the ridge (low mu_L with wide sigma_L)
     # hardly shrinks, because we only see the bright end of the luminosity function.
 

@@ -86,7 +86,7 @@ def test_paired_and_cartesian_likelihood():
     paired = m.logpdf(d, paired_h.rename_axes(hypothesis="experiment"))
     assert paired.axes == ("experiment",)
     crossed = m.logpdf(d, paired_h)
-    np.testing.assert_allclose(paired.values, jnp.diag(crossed.values), rtol=1e-6)
+    np.testing.assert_allclose(paired, jnp.diag(crossed.values), rtol=1e-6)
 
 
 def test_conditioned_distribution_matches():
@@ -95,7 +95,7 @@ def test_conditioned_distribution_matches():
     m = CoinFlips()
     a = m.logpdf(d, hyp)
     b = m.condition(hyp).logpdf(d)
-    np.testing.assert_allclose(a.values, b.values)
+    np.testing.assert_allclose(a, b.values)
     assert b.axes == a.axes
 
 
@@ -131,4 +131,4 @@ def test_evidence_by_grid_integration_under_jit():
     k = d.heads.sum(-1)
     n = d.heads.shape[-1]
     exact = jax.scipy.special.betaln(k + 1, n - k + 1)
-    np.testing.assert_allclose(log_Z.values, exact, rtol=1e-4)
+    np.testing.assert_allclose(log_Z, exact, rtol=1e-4)

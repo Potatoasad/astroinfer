@@ -168,7 +168,7 @@ def test_conditioning_is_pure_and_equivalent():
     a = pop.logpdf(theta, L)
     b = bound.logpdf(theta)
     assert a.axes == b.axes == ("draw", "hyper")
-    np.testing.assert_allclose(a.values, b.values)
+    np.testing.assert_allclose(a, b.values)
 
 
 def test_partial_conditioning_keeps_free_condition():
@@ -179,7 +179,7 @@ def test_partial_conditioning_keeps_free_condition():
     mass = Mass(m=jnp.array([10.0, 20.0]), batch_axes=("event",))
     spin = Spin(s=jnp.array([1.0, 2.5]), batch_axes=("event",))
     np.testing.assert_allclose(
-        partial.logpdf(spin, mass=mass).values, model.logpdf(spin, mass=mass, L=L).values
+        partial.logpdf(spin, mass=mass), model.logpdf(spin, mass=mass, L=L)
     )
     draws = partial.sample(mass=mass, key=0, N=5, axis="draw")
     assert draws.batch_sizes == {"event": 2, "draw": 5}
@@ -193,7 +193,7 @@ def test_dynamic_bound_hyperparameters_under_jit():
     @jax.jit
     def total(L):
         traces.append(1)
-        return pop.condition(L).logpdf(theta).sum("draw").values
+        return pop.condition(L).logpdf(theta).sum("draw")
 
     for mu in (0.0, 0.5, 1.0):
         total(Hyper(mu=jnp.array(mu), sigma=jnp.array(1.0)))
@@ -305,7 +305,7 @@ def test_conditional_distribution_adapter():
     p = ai.conditional_distribution(population, given=Hyper, returns=Theta)
     L = hypers(3)
     theta = Theta(x=jnp.array([0.0, 0.5]), batch_axes=("draw",))
-    np.testing.assert_allclose(p.logpdf(theta, L).values, Population().logpdf(theta, L).values)
+    np.testing.assert_allclose(p.logpdf(theta, L), Population().logpdf(theta, L))
     np.testing.assert_allclose(
         p.sample(L, key=3).x, Population().sample(L, key=3).x
     )

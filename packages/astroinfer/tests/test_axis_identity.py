@@ -89,9 +89,9 @@ def test_nested_discretization_and_automatic_stratification():
     assert ai.axes.axis_name(mix.axis) == "component"
     mu = ai.discretize(mix, rule=ai.Sobol(N=256), key=0)  # Sobol stratifies the mixture
     assert mu.integration_layout.labels == ("component", "node")
-    np.testing.assert_allclose(ai.integrate(lambda s: s.flux, over=mu).values, 1.6, atol=1e-2)
+    np.testing.assert_allclose(ai.integrate(lambda s: s.flux, over=mu), 1.6, atol=1e-2)
     explicit = ai.discretize(mix, rule=ai.Stratified(ai.Sobol(N=256)), key=0)
-    np.testing.assert_allclose(explicit.log_mass.values, mu.log_mass.values)
+    np.testing.assert_allclose(explicit.log_mass, mu.log_mass)
 
 
 def test_share_over_shares_base_randomness():
@@ -129,7 +129,7 @@ def test_rebuilt_measures_do_not_recompile():
     @jax.jit
     def mean(mu):
         traces.append(1)
-        return mu.integrate(lambda s: s.flux).values
+        return mu.integrate(lambda s: s.flux)
 
     for _ in range(3):
         mean(ai.discretize(population.condition(L), rule=ai.Sobol(N=64), key=0))

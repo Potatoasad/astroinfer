@@ -517,9 +517,10 @@ def sample(name, distribution, *args, obs=None, marginalize=False, **conditions)
         if args or conditions:
             raise TypeError("A NumPyro distribution takes no conditions")
         _marginal.check_unused(name, distribution)
-        return numpyro.sample(
+        value = numpyro.sample(
             name, distribution, obs=obs, infer=_meta(name, "numpyro")
         )
+        return _name_array_by_plates(value) if obs is None else value
     if not isinstance(distribution, ConditionalDistribution):
         raise TypeError(
             "Expected a NumPyro distribution or a ConditionalDistribution, got "
@@ -580,6 +581,31 @@ def _positional(name, obs, conds):
         return v
 
     return (strip(obs) if obs is not None else None), tuple(strip(c) for c in conds)
+
+
+def _name_array_by_plates(value):
+    """A NumPyro site's value with its plate axes named, as a NamedArray.
+
+    The batch axes of a plain site inside plates are the plates (counted
+    from the right); any axes before them stay unnamed, so the value is
+    returned as is.
+    """
+    from .axes import NamedArray
+
+    plates = _active_plates()
+    if not plates or not hasattr(value, "shape"):
+        return value
+    n = max(-d for d in plates)
+    shape = jnp.shape(value)
+    if len(shape) != n:
+        return value
+    names = []
+    for i in range(n):
+        plate = plates.get(i - n)
+        if plate is None or plate.subsample_size != shape[i]:
+            return value
+        names.append(plate.name)
+    return NamedArray(value, tuple(names))
 
 
 def _active_plates():

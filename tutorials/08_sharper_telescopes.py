@@ -185,7 +185,9 @@ def _():
     The selection term is that of notebook 7: injections drawn from a broad population $g$,
     simulated through the sharp telescope, and reweighted to estimate the detected fraction,
     $\hat\alpha(\Lambda) = \frac{1}{N_\mathrm{inj}}\sum_{j\in\text{found}}
-    p(\theta_j\mid\Lambda)/g(\theta_j)$. Both analyses below use this function:
+    p(\theta_j\mid\Lambda)/g(\theta_j)$. As in notebook 7, the found injections form a discrete
+    measure with log weights $-\log g(\theta_j) - \log N_\mathrm{inj}$, summed over its
+    `injection` axis:
     """)
     return
 
@@ -204,15 +206,34 @@ def _(pop_model, sharp, trigger):
         log_g=jnp.log(jnp.asarray(_found["prior"].to_numpy())),
         n_injections=N_INJ,
     )
+    found_injections = ai.DiscreteMeasure(
+        Star(**selection["injections"], batch_axes=("injection",)),
+        log_weights=-selection["log_g"] - jnp.log(N_INJ),
+        integration_axes=("injection",),
+    )
+    found_injections
+    return found_injections, selection
 
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    31,453 of the 50,000 injections are found. Both analyses below use this function for
+    $\log\hat\alpha(\Lambda)$:
+    """)
+    return
+
+
+@app.cell
+def _(found_injections, pop_model, selection):
     def log_alpha(Lambda):
         """log of the detected fraction, from the found injections."""
-        log_r = pop_model.log_prob(selection["injections"], Lambda) - selection["log_g"]
-        return logsumexp(log_r) - jnp.log(N_INJ)
+        log_p = pop_model.log_prob(selection["injections"], Lambda)
+        return found_injections.log_integrate(
+            log_values=ai.NamedArray(log_p, axes=("injection",)))
 
     hyper_priors = dict(mu_L=dist.Uniform(-2.0, 2.0), sigma_L=dist.Uniform(0.1, 2.0))
-    mo.md(f"{len(_found):,} of {N_INJ:,} injections are found.")
-    return hyper_priors, log_alpha, selection
+    return hyper_priors, log_alpha
 
 
 @app.cell(hide_code=True)
@@ -449,12 +470,12 @@ def _():
 @app.cell
 def _(data, survey_model):
     _r0 = jnp.clip(1.0 / data.parallax, R_MIN + 0.01, R_MAX - 0.01)
-    _start_at_data = init_to_value(values={
+    start_at_data = init_to_value(values={
         "distance": _r0,
         "luminosity": (data.log_flux + 2 * jnp.log10(_r0))[:, None],
     })
     _settings = dict(seed=0, num_warmup=1000, num_samples=2000, summary=False,
-                     sampler_kwargs={"init_strategy": _start_at_data},
+                     sampler_kwargs={"init_strategy": start_at_data},
                      mcmc_kwargs={"progress_bar": False})
     numpyro_runs = {
         "luminosity sampled": ai.infer(survey_model(False), data, **_settings),
@@ -470,18 +491,19 @@ def _(data, survey_model):
                 "divergences": int(posterior.sample_stats["diverging"].sum())}
 
     pd.DataFrame({name: _row(p) for name, p in numpyro_runs.items()}).T
-    return (numpyro_runs,)
+    return numpyro_runs, start_at_data
 
 
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
     The two runs agree, and both recover the truth, $(\mu_L, \sigma_L) = (0, 0.7)$: the posterior of
-    $\mu_L$ is $-0.01 \pm 0.25$ with the luminosities sampled and $0.01 \pm 0.24$ with them integrated
-    out, and that of $\sigma_L$ is $0.73 \pm 0.10$ in both. Neither run has divergent transitions.
-    Integrating out the luminosities gains little here, slightly larger effective sample sizes,
-    because the sharp data pin each luminosity and NUTS samples them easily; it matters more when
-    the integrated values are poorly measured, as for the stars of a cluster in
+    $\mu_L$ is $0.00 \pm 0.24$ with the luminosities sampled and $0.01 \pm 0.25$ with them integrated
+    out, and that of $\sigma_L$ is $0.73 \pm 0.10$ and $0.73 \pm 0.11$. Neither run has divergent
+    transitions. Integrating out the luminosities gains nothing here: the effective sample size of
+    $\mu_L$ is 916 with them integrated out and 976 with them sampled, because the sharp data pin
+    each luminosity and NUTS samples them easily. It matters more when the integrated values are
+    poorly measured, as for the stars of a cluster in
     [Integrating values out of a model](../user-guide/marginalization.md).
 
     The luminosities are in the posterior either way. In the marginalized run, `ai.infer` draws each
@@ -496,10 +518,12 @@ def _():
 def _(detected_truths, numpyro_runs):
     _rows = {}
     for _name, _p in numpyro_runs.items():
-        _log_L = np.asarray(_p.theta.luminosity.log_L).reshape(-1, N_EVENTS)
-        _z = (_log_L.mean(0) - np.asarray(detected_truths.log_L)) / _log_L.std(0)
-        _rows[_name] = {"mean residual": _z.mean(), "spread of residuals": _z.std(),
-                        "median posterior sd of log L": float(np.median(_log_L.std(0)))}
+        _log_L = _p.named_theta.luminosity.field("log_L")      # axes chain, draw, stars
+        _mean = _log_L.mean(axis=("chain", "draw"))
+        _sd = jnp.sqrt(((_log_L - _mean) ** 2).mean(axis=("chain", "draw")))
+        _z = (_mean - detected_truths.log_L) / _sd
+        _rows[_name] = {"mean residual": float(_z.mean()), "spread of residuals": float(_z.std()),
+                        "median posterior sd of log L": float(jnp.median(_sd))}
     pd.DataFrame(_rows).T.round(3)
     return
 
@@ -510,6 +534,139 @@ def _():
     In both runs the residuals have a mean near 0 (0.07) and a spread near 1 (1.02), so each star's
     luminosity is recovered within its posterior width of about 0.03 dex.
 
+    ### The same integral with `GaussianQuadratic`
+
+    The pair rule is one way to integrate the luminosity out. The integration functions of
+    astroinfer give another. A truncated normal is a normal restricted to $[a, b]$ and divided by
+    $Z_\mathrm{trunc}(\Lambda) = \Phi\big(\frac{b-\mu_L}{\sigma_L}\big) -
+    \Phi\big(\frac{a-\mu_L}{\sigma_L}\big)$, so
+
+    $$
+    \int_a^b \mathcal{TN}(x;\ \mu_L, \sigma_L)\ \mathcal N(y;\ x, \sigma_F)\,dx
+    = \frac{1}{Z_\mathrm{trunc}(\Lambda)}\int_a^b \mathcal{N}(x;\ \mu_L, \sigma_L)\
+      \mathcal N(y;\ x, \sigma_F)\,dx .
+    $$
+
+    Given its distance, each star's luminosity has a posterior width of 0.02 dex, far inside
+    $[-3, 5]$, so extending the remaining integral to the whole line changes it by less than
+    rounding error. That integral has a Gaussian prior and a log likelihood quadratic in $\log_{10}L$,
+    which `ai.marginalize` with `rule=ai.GaussianQuadratic()` computes exactly. The marginal holds
+    the log evidence of each star and the Gaussian posterior of its luminosity; `ai.factor` adds
+    the sum of the log evidences, and `ai.reconstruct` registers the posterior, from which
+    `ai.infer` draws the luminosities after sampling.
+
+    `ai.map` maps a function written for ONE star over the stars. It maps over parameter objects
+    and named arrays, and passes a plain array whole to every call. The distances from the
+    NumPyro site are a plain array, so we name their axis after the plate, `stars`, and give the
+    data the same name; `ai.map` then pairs each star's data with its distance:
+    """)
+    return
+
+
+@app.cell
+def _(distances, log_alpha, sharp):
+    def marginal_model(data):
+        hyper = Hyper(mu_L=ai.sample("mu_L", dist.Uniform(-2.0, 2.0)),
+                      sigma_L=ai.sample("sigma_L", dist.Uniform(0.1, 2.0)))
+        with numpyro.plate("stars", data.batch_shape[0]):
+            distance = ai.sample("distance", distances)
+        prior = Luminosity.distribution(log_L=dist.Normal(hyper.mu_L, hyper.sigma_L))
+
+        def one_star(d, r):
+            """The luminosity of ONE star, integrated out given its data and distance."""
+            return ai.marginalize(
+                lambda lum: sharp.logpdf_single(d, Star(log_L=lum.log_L, distance=r)),
+                over=prior, rule=ai.GaussianQuadratic())
+
+        per_star = ai.map(one_star, ai.with_axes(data, ("stars",)),
+                          ai.NamedArray(distance, axes=("stars",)))
+        log_trunc = jnp.log(ndtr((LOG_L_MAX - hyper.mu_L) / hyper.sigma_L)
+                            - ndtr((LOG_L_MIN - hyper.mu_L) / hyper.sigma_L))
+        ai.factor("evidence", per_star.log_value.sum() - data.batch_shape[0] * log_trunc)
+        ai.reconstruct("luminosity", per_star.posterior)
+        Lambda = {"mu_L": hyper.mu_L, "sigma_L": hyper.sigma_L}
+        ai.factor("selection", -data.batch_shape[0] * log_alpha(Lambda))
+
+    return (marginal_model,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    At the true $\Lambda$ and the true distances, the log density of this model and that of the
+    model with the pair rule:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda_true, data, detected_truths, marginal_model, survey_model):
+    from numpyro.infer.util import log_density as _log_density
+
+    _params = {**Lambda_true, "distance": detected_truths.distance}
+    with numpyro.handlers.block():
+        _quadratic = float(_log_density(marginal_model, (data,), {}, _params)[0])
+        _pair = float(_log_density(survey_model(True), (data,), {}, _params)[0])
+    _quadratic, _pair
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The two differ by $3\times10^{-11}$. NUTS on the new model, with the settings of the pair-rule
+    run, compared with the pair-rule run:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda_true, data, marginal_model, numpyro_runs, start_at_data):
+    quadratic_run = ai.infer(marginal_model, data, seed=0, num_warmup=1000, num_samples=2000,
+                             summary=False, sampler_kwargs={"init_strategy": start_at_data},
+                             mcmc_kwargs={"progress_bar": False})
+    ai.corner_plot(
+        [Hyper(mu_L=_p.theta.mu_L, sigma_L=_p.theta.sigma_L)
+         for _p in (numpyro_runs["luminosity integrated out"], quadratic_run)]
+        + [Hyper(**Lambda_true)],
+        labels=["pair rule", "GaussianQuadratic", "truth"],
+        colors=[style.POSTERIOR, style.EXTRA, style.TRUTH],
+    )
+    return (quadratic_run,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The two posteriors of the hyperparameters overlap: with `GaussianQuadratic`, $\mu_L$ is
+    $0.00 \pm 0.25$ and $\sigma_L$ is $0.73 \pm 0.11$. The reconstructed luminosities agree as
+    well. Here are the distance and luminosity of the first star in the three runs, with its true
+    values:
+    """)
+    return
+
+
+@app.cell
+def _(detected_truths, numpyro_runs, quadratic_run):
+    def _first_star(posterior):
+        theta = posterior.named_theta
+        stars = ai.map(lambda lum, r: Star(log_L=lum.log_L, distance=r),
+                       theta.luminosity, theta.distance)
+        return stars.isel(stars=0)
+
+    ai.corner_plot(
+        [_first_star(numpyro_runs["luminosity sampled"]),
+         _first_star(numpyro_runs["luminosity integrated out"]),
+         _first_star(quadratic_run), detected_truths[0]],
+        labels=["luminosity sampled", "pair rule", "GaussianQuadratic", "truth"],
+        colors=[style.PRIOR, style.POSTERIOR, style.EXTRA, style.TRUTH],
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
     ---
     ## Per-star integrals over population draws
 
@@ -831,17 +988,16 @@ def _():
 
 @app.cell
 def _(Lambda_true, fixed, numpyro_runs, starved):
-    _numpyro = numpyro_runs["luminosity integrated out"]
-    _numpyro_draws = {"mu_L": np.ravel(_numpyro.theta.mu_L), "sigma_L": np.ravel(_numpyro.theta.sigma_L)}
-    _fig, _ = style.corner(
-        [starved, fixed, _numpyro_draws], ["mu_L", "sigma_L"],
-        labels=[r"$\mu_L$", r"$\sigma_L$"],
-        names=["population draws", "proposal", "NumPyro model"],
-        colors=[style.PRIOR, style.POSTERIOR, style.EXTRA],
-        truths=Lambda_true,
+    ai.corner_plot(
+        [Hyper.from_dict(starved[["mu_L", "sigma_L"]]),
+         Hyper.from_dict(fixed[["mu_L", "sigma_L"]]),
+         numpyro_runs["luminosity integrated out"].theta,
+         Hyper(**Lambda_true)],
+        labels=["population draws", "proposal", "NumPyro model", "truth"],
+        fields=["mu_L", "sigma_L"],
+        colors=[style.PRIOR, style.POSTERIOR, style.EXTRA, style.TRUTH],
         size=2.6,
     )
-    _fig
     return
 
 
@@ -849,7 +1005,7 @@ def _(Lambda_true, fixed, numpyro_runs, starved):
 def _():
     mo.md(r"""
     The proposal and the NumPyro model agree with each other and with the truth: $\mu_L = 0.00 \pm
-    0.22$ and $0.01 \pm 0.24$, and $\sigma_L = 0.73 \pm 0.10$ in both. They reach the same answer by
+    0.22$ and $0.01 \pm 0.25$, and $\sigma_L = 0.73 \pm 0.10$ and $0.73 \pm 0.11$. They reach the same answer by
     different means. The proposal makes each star's Monte Carlo integral accurate. The NumPyro model
     has no such integral: the sampler explores each star's distance, and the luminosity is integrated
     out exactly. Both share the selection term, which is itself a Monte Carlo estimate from
@@ -961,6 +1117,10 @@ def _():
       LikelihoodClass)` with `log_marginal` and `draw`, supplies the integral when no built-in
       family fits, as for the truncated luminosity population here.
     * Extra terms in the log density, such as the selection term, go in with `ai.factor`.
+    * The same integral can be written with `ai.marginalize(..., rule=ai.GaussianQuadratic())`
+      mapped over the stars with `ai.map`, its log evidence added with `ai.factor` and its
+      posterior registered with `ai.reconstruct`. Here that needed the truncation written as a
+      separate term, and it agrees with the pair rule.
     * Integrals over population draws, as in `PopulationLikelihood`, break down when the data are
       much narrower than the population. A few effective draws per event give confident, wrong
       answers, so check the per-event $N_\mathrm{eff}$.

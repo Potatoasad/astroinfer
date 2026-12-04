@@ -47,10 +47,10 @@ def test_raw_posterior_and_likelihood_measures(catalog):
     fit = catalog.get_fit("ev1", "raw")
     post = fit.measure_single(catalog["ev1"], target="posterior", N=500)
     assert post.normalized and post.integration_axes == ("pe_node",)
-    np.testing.assert_allclose(post.integrate(lambda p: p.x).values,
+    np.testing.assert_allclose(post.integrate(lambda p: p.x),
                                np.mean(catalog["ev1"].theta.x), rtol=1e-10)
     lik = fit.measure_single(catalog["ev1"], target="likelihood", N=500)
-    np.testing.assert_allclose(lik.log_weights.values, np.log(10.0) - np.log(500.0), rtol=1e-10)
+    np.testing.assert_allclose(lik.log_weights, np.log(10.0) - np.log(500.0), rtol=1e-10)
     assert lik.info["target"] == "likelihood"
     assert lik.info["normalization"].startswith("relative")
     with pytest.raises(ValueError, match="does not export 'selection'"):
@@ -62,7 +62,7 @@ def test_absolute_normalization_with_evidence():
     fit = cat.get_fit("a", "raw")
     rel = fit.measure_single(cat["a"], target="likelihood", N=100)
     ab = fit.measure_single(cat["a"], target="likelihood", N=100, evidence=True)
-    np.testing.assert_allclose(ab.log_mass.values - rel.log_mass.values, -3.5, rtol=1e-12)
+    np.testing.assert_allclose(ab.log_mass - rel.log_mass, -3.5, rtol=1e-12)
     assert ab.info["normalization"] == "absolute"
     with pytest.raises(ValueError, match="log_evidence"):
         Catalog({"b": make_posterior(1)}, raw=["x", "y"]).get_fit("b", "raw").measure_single(
@@ -99,8 +99,8 @@ def test_ragged_events_are_padded_with_zero_weights():
     fits = [cat.get_fit(e, "raw").measure_single(cat[e], target="posterior") for e in ("a", "b")]
     stacked = type(cat.get_fit("a", "raw")).stack_measures(fits)
     assert stacked.integration_layout.sizes == {"pe_node": 50}
-    np.testing.assert_allclose(stacked.log_mass.values, 0.0, atol=1e-12)
-    np.testing.assert_allclose(stacked.integrate(lambda p: p.x).values,
+    np.testing.assert_allclose(stacked.log_mass, 0.0, atol=1e-12)
+    np.testing.assert_allclose(stacked.integrate(lambda p: p.x),
                                [np.mean(cat["a"].theta.x), np.mean(cat["b"].theta.x)], rtol=1e-10)
     assert np.all(np.isfinite(stacked.points.x))
     assert int(stacked.diagnostics()["n_nonzero"].values[0]) == 30
@@ -186,4 +186,4 @@ def test_fitted_representation_exports_and_staleness(catalog, tmp_path):
     raw_a = catalog.measure(target="likelihood")
     raw_b = loaded.measure(target="likelihood")
     np.testing.assert_allclose(raw_a.points.x, raw_b.points.x)
-    np.testing.assert_allclose(raw_a.log_weights.values, raw_b.log_weights.values)
+    np.testing.assert_allclose(raw_a.log_weights, raw_b.log_weights.values)

@@ -232,7 +232,7 @@ def _(chart, patient, posterior):
     _ax.set_title("Posterior from the BMI alone")
     _ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0))
     _fig
-    return bmi_contours, mark_truth, plot_people
+    return
 
 
 @app.cell(hide_code=True)
@@ -248,10 +248,29 @@ def _():
     Indexing by name returns a column, whether it is a parameter, a sample statistic or an extra.
 
     NUTS draws have two sample axes, a chain and a draw, named in `sample_dims`; here there is one
-    chain of 4000 draws. Indexing with integers, slices or boolean masks selects along those axes
-    in order and returns a smaller `PosteriorData`, with every per-draw array sliced the same way.
-    `isel` does the same by axis name. A boolean mask selects along one axis, so a selection by
-    value is made after `stack_samples()`, which merges the sample axes into one:
+    chain of 4000 draws. A column such as `posterior["height"]` (a parameter),
+    `posterior["log_likelihood"]` (a sample statistic) or `posterior["BMI"]` (an extra) is an
+    array with both sample axes. Indexing with integers, slices or boolean masks selects along
+    those axes in order and returns a smaller `PosteriorData`, with every per-draw array sliced the
+    same way. Here are the first 100 draws:
+    """)
+    return
+
+
+@app.cell
+def _(posterior):
+    first_100 = posterior[:, :100]
+    first_100
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The display lists one chain of 100 draws. `posterior.isel(draw=slice(100))` makes the same
+    selection by axis name. A boolean mask selects along one axis, so a selection by value is made
+    after `stack_samples()`, which merges the sample axes into one. These are the draws with a BMI
+    above 20.5:
     """)
     return
 
@@ -260,27 +279,15 @@ def _():
 def _(posterior):
     flat = posterior.stack_samples()
     overweight = flat[flat["BMI"] > 20.5]
-    first_100 = posterior[:, :100]
-    mo.md(f"""
-    | expression | result |
-    |---|---|
-    | `posterior.sizes` | `{posterior.sizes}` |
-    | `posterior["height"]` | array of shape `{posterior["height"].shape}` |
-    | `posterior["BMI"]` (an extra) | mean {float(posterior["BMI"].mean()):.2f} |
-    | `posterior["log_likelihood"]` (a sample stat) | shape `{posterior["log_likelihood"].shape}` |
-    | `posterior[:, :100]` | `{first_100!r}` |
-    | `posterior.isel(draw=slice(100)).sizes` | `{posterior.isel(draw=slice(100)).sizes}` |
-    | `flat = posterior.stack_samples()` | `{flat.sizes}` |
-    | `flat[flat["BMI"] > 20.5]` | {overweight.num_samples} draws |
-    | `posterior.variable_names` | `{posterior.variable_names}` |
-    | `posterior.metadata` | `{posterior.metadata}` |
-    """)
+    overweight
     return
 
 
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
+    240 of the 4000 draws have a BMI above 20.5.
+
     A `PosteriorData` can be converted to and from a DataFrame. `to_dataframe` stacks the sample
     axes first and keeps the chain of every draw as a column. `from_dataframe` sorts the columns
     back into `theta`, `sample_stats` (recognised names such as `prior`, `log_prior[...]` and
@@ -437,17 +444,17 @@ def _():
 def _(office_with_doors):
     second_patient = Person(weight=58.0, height=1.62)
     door_chart = office_with_doors.sample(second_patient, key=4)
-    mo.vstack([
-        door_chart,
-        mo.md(f"Ducked under: `{np.asarray(door_chart.ducked).astype(int)}` "
-              f"(doors `{office_with_doors.door_heights}`)"),
-    ])
+    door_chart
     return door_chart, second_patient
 
 
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
+    The door heights repeat in the order 1.55, 1.65, 1.75, 1.85 m, so the twelve entries of
+    `ducked` are three visits of four doors. This patient, 1.62 m tall, ducked under the 1.55 m
+    door on all three visits and under the 1.65 m door on one of them.
+
     We run PE twice on the same visit, once with all the data and once with only the BMI (a `Chart`
     built from the same number). `PosteriorData` is a dataclass, so we can add the patient's name
     to the metadata with `dataclasses.replace`:
@@ -465,24 +472,18 @@ def _(door_chart, office, office_with_doors, pe_priors):
     return bmi_only, with_doors
 
 
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    A corner plot compares the two posteriors with the patient's true weight and height:
+    """)
+    return
+
+
 @app.cell
-def _(
-    bmi_contours,
-    bmi_only,
-    door_chart,
-    mark_truth,
-    plot_people,
-    second_patient,
-    with_doors,
-):
-    _fig, _ax = plt.subplots(figsize=(6.4, 4.0))
-    bmi_contours(_ax, observed=float(door_chart.BMI))
-    plot_people(_ax, bmi_only.theta, color=style.PRIOR, label="BMI only")
-    plot_people(_ax, with_doors.theta, color=style.POSTERIOR, label="BMI + doors")
-    mark_truth(_ax, second_patient)
-    _ax.set_title("Posteriors with and without the doorways")
-    _ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0))
-    _fig
+def _(bmi_only, second_patient, with_doors):
+    ai.corner_plot([bmi_only.theta, with_doors.theta, second_patient],
+                   labels=["BMI only", "BMI + doors", "truth"])
     return
 
 
@@ -490,7 +491,8 @@ def _(
 def _():
     mo.md(r"""
     The twelve yes/no answers from the doorways pin down the height, which the BMI alone could not
-    do.
+    do. The posterior standard deviation of the height falls from 0.089 m to 0.030 m, and with
+    the height known, the BMI fixes the weight as well.
 
     ---
     ## A display for your own objects
@@ -630,11 +632,8 @@ def _():
     d = scale_office.sample(Person(weight=62.0, height=1.75), key=0)
     post = scale_office.PE(d, pe_priors, seed=0, as_posterior=True)
 
-    fig, ax = plt.subplots()
-    bmi_contours(ax, observed=float(d.BMI))
-    plot_people(ax, posterior.theta, color=style.PRIOR, label="BMI only")
-    plot_people(ax, post.theta, color=style.POSTERIOR, label="BMI + scale")
-    ax.legend()
+    ai.corner_plot([posterior.theta, post.theta, Person(weight=62.0, height=1.75)],
+                   labels=["BMI only", "BMI + scale", "truth"])
     # h = sqrt(w / BMI), so knowing w picks out one point on the BMI curve.
     ```
     """)})

@@ -17,6 +17,7 @@ with app.setup:
     import numpyro.distributions as dist
     from numpyro.distributions import constraints
 
+    import astroinfer as ai
     from astroinfer import MeasurementProcess, parameter, parameter_dataclass
 
     import _style as style
@@ -212,9 +213,9 @@ def _():
 
     The priors are uniform: periods between 2 and 4 days, a first transit in the first 2 days,
     and radii up to 0.3. The prior on $T_0$ is shorter than the shortest period, so that $T_0$
-    and $T_0 + P$ cannot both describe the same transit. With `as_posterior=True`, `PE` returns a
-    `PosteriorData`, which keeps the samples as a batch of `Planet` objects, with one axis for the
-    chain and one for the draw. Notebook 4 looks at it in detail.
+    and $T_0 + P$ cannot both describe the same transit. As in notebook 1, `as_posterior=True`
+    makes `PE` return a `PosteriorData`, which keeps the samples as a batch of `Planet` objects,
+    with one axis for the chain and one for the draw. Notebook 4 looks at it in detail.
     """)
     return
 
@@ -231,41 +232,32 @@ def _(lightcurve, telescope):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    `stack_samples()` merges the chain and draw axes into one, which is the shape a scatter plot
-    wants. The radius against the period, and the time of first transit:
+    `ai.corner_plot` draws every field of `posterior.theta` against every other field, with the
+    chain and draw axes flattened into points. The true planet has no batch axes, so it is one
+    point:
     """)
     return
 
 
 @app.cell
 def _(posterior, truth):
-    samples = posterior.stack_samples().theta
-
-    _fig, (_ax, _ax_t0) = plt.subplots(1, 2, figsize=(9.6, 3.4), layout="constrained")
-    _ax.scatter(samples.period, samples.radius, s=2, alpha=0.2, color=style.POSTERIOR,
-                rasterized=True)
-    _ax.plot(truth.period, truth.radius, "x", ms=10, mew=2, color=style.TRUTH, label="truth")
-    _ax.set(xlabel="orbital period $P$ [days]", ylabel="planet radius $R_p$ [stellar radii]",
-            title="Posterior samples of $P$ and $R_p$")
-    _ax.legend(loc="upper right")
-    style.density(_ax_t0, samples.t0, color=style.POSTERIOR, label="posterior")
-    style.truth(_ax_t0, truth.t0)
-    _ax_t0.set(xlabel="time of first transit $T_0$ [days]", ylabel="density",
-               title="Posterior of $T_0$")
-    _ax_t0.legend(loc="upper right")
-    _fig
-    return (samples,)
+    ai.corner_plot([posterior.theta, truth], labels=["posterior", "truth"],
+                   colors=[style.POSTERIOR, style.TRUTH], size=2.4)
+    return
 
 
 @app.cell(hide_code=True)
-def _(samples):
-    _P, _T0, _R = (np.asarray(x) for x in (samples.period, samples.t0, samples.radius))
+def _(posterior):
+    _P, _T0, _R = (np.asarray(x) for x in (posterior.theta.period, posterior.theta.t0,
+                                            posterior.theta.radius))
     mo.md(rf"""
     The posterior gives $P = {_P.mean():.4f} \pm {_P.std():.4f}$ days,
     $T_0 = {_T0.mean():.3f} \pm {_T0.std():.3f}$ days and
     $R_p = {_R.mean():.4f} \pm {_R.std():.4f}$. The period is known to about a minute and a half,
     because an error in $P$ grows with every orbit, and seven transits pin it down. $P$ and $R_p$
-    are uncorrelated: the depth of the dips does not depend on when they happen.
+    are uncorrelated: the depth of the dips does not depend on when they happen. $P$ and $T_0$
+    are anticorrelated, because a later first transit with a shorter period keeps the later
+    transits in place.
     """)
     return
 
@@ -317,8 +309,8 @@ def _():
       same way as its fields.
     * A measurement process can have helper methods too. Here `light_curve` is shared by
       `sample_single` and `logpdf_single`.
-    * `PE(..., as_posterior=True)` returns a `PosteriorData`. `stack_samples()` merges its chain
-      and draw axes, and `.theta` is a batch of the parameter type.
+    * `PE(..., as_posterior=True)` returns a `PosteriorData`, whose `.theta` is a batch of the
+      parameter type. `ai.corner_plot` compares it with the true parameters.
     * `posterior_predictive(posterior, draws=, key=)` simulates data from posterior draws. A copy
       of the measurement process without noise gives the predicted signal.
 

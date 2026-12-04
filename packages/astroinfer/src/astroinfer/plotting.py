@@ -166,8 +166,13 @@ def corner_plot(objects, labels=None, *, fields=None, colors=None, bins=30,
                 ax.set_yticklabels([])
             ax.tick_params(labelsize=8)
     if handles:
-        fig.legend(handles=handles, loc="upper right", frameon=False,
-                   bbox_to_anchor=(0.98, 0.98))
+        if d == 1:
+            # One panel: keep the legend beside it, not on top of it.
+            fig.legend(handles=handles, loc="upper left", frameon=False,
+                       bbox_to_anchor=(0.92, 0.9))
+        else:
+            fig.legend(handles=handles, loc="upper right", frameon=False,
+                       bbox_to_anchor=(0.98, 0.98))
     fig.subplots_adjust(wspace=0.06, hspace=0.06)
     plt.close(fig)
     return fig

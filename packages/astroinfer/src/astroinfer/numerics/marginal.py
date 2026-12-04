@@ -231,7 +231,9 @@ def log_integral(log_f, *, over, rule, key=None):
     if isinstance(over, ProductMeasure) and isinstance(over.outer, DiscreteMeasure):
         return _hybrid(log_f, over, rule, key).log_value
     out = _apply_rule("log_integral_single", log_f, _over(over), rule, key)
-    return _named(out)
+    if isinstance(out, _axes.NamedArray) and not out.axes:
+        return out.values
+    return out
 
 
 def _hybrid(log_f, product, rule, key):
@@ -429,7 +431,7 @@ class MixtureOverlap(MarginalizationRule):
             post = None
             if pair.posterior is not None:
                 post = _pair_mixture(pair.posterior, lw, log_z, ka, la, pa, qa)
-            return Marginal(log_value=log_z.values, posterior=post)
+            return Marginal(log_value=jnp.asarray(log_z), posterior=post)
         ps = _as_list(pk, pc, pw)
         qs = _as_list(qk, qc, qw)
         terms = []

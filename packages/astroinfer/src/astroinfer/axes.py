@@ -885,7 +885,8 @@ class NamedArray:
     def _with_values(self, values, axes):
         """A NamedArray if ``axes`` still name a leading run of ``values``."""
         axes = tuple(axes)
-        if len(axes) > jnp.ndim(values):
+        if not axes or len(axes) > jnp.ndim(values):
+            # Nothing left to name: a plain JAX array, which jax.grad accepts.
             return values
         return NamedArray(values, axes)
 
