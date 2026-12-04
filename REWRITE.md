@@ -325,8 +325,55 @@ Deviations and notes:
 8. `ai.log_integrate(..., rule=MarginalizationRule)` is wired to `marginalize`, which arrives in
    phase 6.
 
+## Phase 6: direct and analytic marginalization (done)
+
+Delivered (in `astroinfer/numerics`):
+
+- `MarginalizationRule` (`marginalize_single`, optional `log_integral_single`), `Marginal`
+  (`log_value`, `posterior`, `valid`, a pytree whose structure never depends on traced values) and
+  `ai.marginalize`: discrete measures without a rule, distributions with a discretization rule,
+  and marginalization rules mapped over the batch axes of the measure, the rule and a `LogDensity`.
+  `ai.log_integrate` with a marginalization rule calls `log_integral_single` and forms no
+  posterior.
+- `ai.gaussian_affine` (`GaussianAffine`: packed mean, covariance square root, packing, fixed
+  fields) for NumPyro normals and multivariate normals, structured distributions of them
+  (including joint blocks and functions of bound conditions), `ai.Gaussian` and classes defining
+  `gaussian_affine()`. `ai.Gaussian` is a typed Gaussian distribution with sampling, density and
+  transport.
+- `ai.GaussianQuadratic` as specified, with Cholesky solves, an optional random-point check of
+  quadraticity, and an error (outside `jit`) for non-integrable quadratics.
+- `ai.LogDensity`, `ai.log_density`, `ai.log_overlap`; `numerics.TruncatedGaussian`,
+  `numerics.truncated_gaussian_product` and `numerics.TruncatedGaussianOverlap`;
+  `ai.MixtureOverlap`, with a mixture-of-mixtures posterior for batched components.
+- Hybrid integrals: a lazy product with a discrete outer measure and a marginalization rule is
+  integrated exactly at every outer point.
+- `ai.contract` and `ai.log_contract` over named axes, with `einsum` and max shifts.
+- Tests: `tests/test_marginalization_rules.py` (14): known Gaussian and conjugate integrals,
+  posterior means and covariances, per-event marginals, gradients through the analytic rule and
+  the overlap, non-integrable and non-quadratic integrands, discrete marginalization, truncated
+  overlaps against quadrature, zero overlaps, batched pair overlaps, mixture overlaps with a
+  normalized posterior, hybrid integrals and contractions. The suite is 495 passed, 1 skipped.
+- Documentation: marginalization, a complete user implementation of `GaussianQuadratic`,
+  overlaps and contractions in `docs/user-guide/integration.md`.
+
+Deviations and notes:
+
+1. `TruncatedGaussian` has independent coordinates (a diagonal covariance and a box), for which
+   the overlap and the box masses are closed form. Full-covariance truncated Gaussians, whose box
+   probabilities need numerical multivariate normal integrals, are not implemented; the TGMM
+   package is the place for them (phase 9).
+2. `TruncatedGaussian` and `TruncatedGaussianOverlap` are exported from `astroinfer.numerics`,
+   not the top-level namespace, which keeps the vocabulary of section 31.
+3. The posterior of a hybrid (discrete outer, analytic kernel) marginal is not formed; only its
+   log integral is.
+4. `MixtureOverlap` forms a posterior only when both sides are batches of components; listed
+   components give the integral alone.
+5. A log integrand that returns named axes for ONE point (because it closes over batched data)
+   raises an `AxisError` that says so.
+6. The comparison of `GaussianQuadratic` with the ringdown QR implementation is left to phase 9.
+
 ## Next phases
 
 Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 `inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
-Phase 6 (direct and analytic marginalization) is next.
+Phase 7 (inference interoperability) is next.

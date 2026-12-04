@@ -55,10 +55,10 @@ def log_integrate(log_f=None, *, log_values=None, over, rule=None, key=None):
     This is not the integral of the log; for that use ``integrate(log_f, ...)``.
     ``rule`` may also be a marginalization rule, which receives the integrand.
     """
-    from .marginal import MarginalizationRule, marginalize
+    from .marginal import MarginalizationRule, log_integral
 
     if isinstance(rule, MarginalizationRule):
         if log_values is not None:
             raise TypeError("A marginalization rule needs the log integrand as a function")
-        return marginalize(log_f, over=over, rule=rule).log_integral
+        return log_integral(log_f, over=over, rule=rule, key=key)
     return _discrete(over, rule, key).log_integrate(log_f, log_values=log_values)

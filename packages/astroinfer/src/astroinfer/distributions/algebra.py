@@ -786,6 +786,23 @@ def _over_components(mix, fn):
     return jax.vmap(body, in_axes=in_axes)(*[leaves[i] for i in mapped])
 
 
+def _component_batch(mix, name=None):
+    """The components of ONE homogeneous mixture as a distribution batched
+    along the named axis ``name`` (default: the mixture's own axis)."""
+    leaves, treedef, positions = _component_view(mix)
+    K = mix._K
+    new = []
+    for x, p in zip(leaves, positions):
+        if p is not None:
+            x = jnp.moveaxis(x, p, 0)
+        elif isinstance(x, (jax.Array, np.ndarray, np.generic, float, int)):
+            x = jnp.broadcast_to(x, (K,) + jnp.shape(x))
+        new.append(x)
+    return treedef.unflatten(new)._ai_restore(
+        _axes.AxisLayout((name or mix.axis,), (K,))
+    )
+
+
 @dataclass(eq=False)
 class MixtureDistribution(ConditionalDistribution):
     """

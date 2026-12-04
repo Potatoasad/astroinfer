@@ -288,3 +288,179 @@ The mean squared noise is 0.0161, close to $0.01\,E[f^2] = 0.01\,e^{2\sigma^2} =
 `rule=`, `ai.product(stars, NoiseGivenStar(), combine=Observed)` stays a lazy product, and
 `ai.integrate(..., over=joint, rule=...)` discretizes it the same way. The outer measure must
 already be discrete: a continuous outer measure is never discretized silently.
+
+## Marginalization
+
+A discretization rule never sees the integrand. A *marginalization rule* does, which lets it
+compute some integrals exactly. `ai.marginalize(log_f, over=..., rule=...)` returns a `Marginal`
+with `log_value`, the log of $Z = \int e^{g(x)}\,\mu(dx)$, and `posterior`, the normalized
+measure $e^{g(x)}\mu(dx)/Z$ when the rule gives it. For a discrete measure no rule is needed: the
+posterior is the reweighted, normalized measure.
+
+Here is a linear Gaussian model: two amplitudes with independent normal priors, and one
+measurement of $a + 2b$ with noise 0.3:
+
+```{code-cell} python
+import numpyro.distributions as dist
+
+
+@parameter_dataclass
+class Amplitudes:
+    a: float
+    b: float
+
+
+prior = Amplitudes.distribution(a=dist.Normal(1.0, 2.0), b=dist.Normal(-1.0, 0.5))
+
+
+def log_likelihood(t):
+    """Given ONE pair of amplitudes, return the log likelihood of the measurement 0.7."""
+    return norm.logpdf(0.7, t.a + 2 * t.b, 0.3)
+
+
+m = ai.marginalize(log_likelihood, over=prior, rule=ai.GaussianQuadratic())
+m.log_value.values, m.posterior.mean
+```
+
+The log evidence is $-2.0165$, the log density of 0.7 under $N(-1, 5.09)$, and the posterior
+means of $a$ and $b$ are 2.336 and $-0.833$. `GaussianQuadratic` is exact when the log integrand is
+quadratic in the Gaussian variables. Choosing it asserts that; astroinfer does not try to prove
+it. `GaussianQuadratic(check_points=8)` compares the integrand with its quadratic model at 8
+random points, which catches mistakes but proves nothing. A quadratic that cannot be integrated,
+one that grows faster than the prior falls, gives NaN, and `ai.marginalize` raises for it outside
+`jit`. Nothing is regularized.
+
+### Writing a marginalization rule
+
+A rule implements `marginalize_single(log_f, measure, key)` for ONE integrand and ONE measure.
+The built-in `GaussianQuadratic` is the following class. `ai.gaussian_affine(measure)` writes the
+Gaussian as $x = m + F z$ with $z \sim N(0, I)$, so the integrand becomes
+$g(z) = c + b^\top z + \tfrac12 z^\top H z$, and with $A = I - H$,
+
+$$\log Z = c + \tfrac12 b^\top A^{-1} b - \tfrac12 \log\det A, \qquad z \mid g \sim N(A^{-1} b, A^{-1}).$$
+
+```{code-cell} python
+from jax.scipy.linalg import cho_solve, solve_triangular
+
+
+class MyGaussianQuadratic(ai.MarginalizationRule):
+    """Exact integral of exp(g) against a Gaussian, for quadratic g."""
+
+    def marginalize_single(self, log_f, measure, key=None):
+        """Given ONE quadratic log integrand and ONE Gaussian measure, return ONE
+        log integral and its Gaussian posterior."""
+        affine = ai.gaussian_affine(measure)
+        n = affine.dimension
+
+        def g(z):
+            return log_f(affine.transform(z))
+
+        zero = jnp.zeros(n)
+        c, b = jax.value_and_grad(g)(zero)
+        H = jax.hessian(g)(zero)
+        chol = jnp.linalg.cholesky(jnp.eye(n) - H)
+        mean_z = cho_solve((chol, True), b)
+        log_z = c + 0.5 * b @ mean_z - jnp.sum(jnp.log(jnp.diag(chol)))
+        factor_z = solve_triangular(chol.T, jnp.eye(n), lower=False)
+        return ai.Marginal(log_value=log_z, posterior=affine.gaussian(mean_z, factor_z))
+
+
+ai.marginalize(log_likelihood, over=prior, rule=MyGaussianQuadratic()).log_value.values
+```
+
+The result is the same $-2.0165$. The rule uses Cholesky factors and solves, never an explicit
+inverse. `gaussian_affine` works for NumPyro `Normal` and `MultivariateNormal` distributions,
+structured distributions whose random fields are such distributions (including joint blocks and
+fields that are functions of bound conditions), and `ai.Gaussian`; a class of your own can define
+a `gaussian_affine()` method. A field that depends on another field is not Gaussian in this sense,
+and `gaussian_affine` raises for it.
+
+`ai.marginalize` maps the rule over the batch axes of the measure and of the rule. An integrand
+written as a Python function is shared by every element, so data with an `event` axis must not be
+captured in a closure; map over the data instead, and the marginals come back with the `event`
+axis:
+
+```{code-cell} python
+@parameter_dataclass
+class Measurement:
+    y: float
+
+
+data = Measurement(y=jnp.array([0.7, 2.0, -3.0]), batch_axes=("event",))
+per_event = ai.map(
+    lambda d: ai.marginalize(lambda t: norm.logpdf(d.y, t.a + 2 * t.b, 0.3),
+                             over=prior, rule=ai.GaussianQuadratic()),
+    data,
+)
+per_event.log_value.values, per_event.posterior.batch_sizes
+```
+
+An integrand that closes over the batched data returns a value with an `event` axis for ONE
+point, which `GaussianQuadratic` reports as an error.
+
+`ai.log_integrate(log_f, over=..., rule=...)` with a marginalization rule returns the log
+integral alone. With a lazy product whose outer measure is discrete, the rule integrates the
+kernel at every outer point and the outer weights combine the results, which gives exact Gaussian
+integrals inside a sum over discrete points.
+
+## Overlaps
+
+The overlap $\int p(x)\,q(x)\,dx$ of two densities is `ai.log_overlap(p, q, rule=...)`, which is
+`ai.log_integrate(ai.log_density(p), over=q, rule=...)`. `ai.log_density(p)` is a callable that
+keeps `p`, so a rule can read its parameters instead of treating it as an opaque function.
+`astroinfer.numerics.TruncatedGaussianOverlap` computes the overlap of two truncated Gaussians
+with independent coordinates in closed form:
+
+```{code-cell} python
+from astroinfer.numerics import TruncatedGaussian, TruncatedGaussianOverlap
+
+
+def truncated(mean, scale, lower, upper):
+    return TruncatedGaussian(mean=jnp.array([mean]), scale=jnp.array([scale]),
+                             lower=jnp.array([lower]), upper=jnp.array([upper]))
+
+
+p = truncated(0.0, 1.0, -1.0, 2.0)
+q = truncated(0.5, 0.5, 0.0, 3.0)
+ai.log_overlap(p, q, rule=TruncatedGaussianOverlap()).values
+```
+
+The log overlap is $-0.963$. Boxes that do not intersect give $-\infty$, and the posterior of such
+a pair has NaN parameters; `Marginal.valid` is then False.
+
+`ai.MixtureOverlap(component_rule=...)` lifts a rule for one pair of components to mixtures,
+$\int (\sum_k a_k p_k)(\sum_l b_l q_l)\,dx = \sum_{kl} a_k b_l \int p_k q_l\,dx$. The component rule
+is written for ONE pair; the lifting maps it over every pair:
+
+```{code-cell} python
+density = ai.mixture(
+    ai.map(lambda m: truncated(m, 0.5, -2.0, 3.0), ai.NamedArray(jnp.array([-1.0, 1.0]), axes=("component",))),
+    weights=jnp.array([0.3, 0.7]),
+)
+measure = ai.mixture(
+    ai.map(lambda m: truncated(m, 0.8, -2.0, 3.0), ai.NamedArray(jnp.array([0.0, 2.0, 0.5]), axes=("component",))),
+    weights=jnp.array([0.2, 0.5, 0.3]),
+)
+both = ai.marginalize(ai.log_density(density), over=measure,
+                      rule=ai.MixtureOverlap(component_rule=TruncatedGaussianOverlap()))
+both.log_value.values, both.posterior.n_components
+```
+
+The log overlap is $-1.461$. When both sides are batches of components, the posterior is a mixture
+over the density's two components of mixtures over the measure's three.
+
+## Named contractions
+
+Sums over a shared axis of two named arrays are `ai.contract(A, B, over=...)`, and the same in log
+space is `ai.log_contract(log_A, log_B, over=...)`. Axes align by name and every axis other than
+`over` is kept:
+
+```{code-cell} python
+Z = ai.NamedArray(jnp.ones((2, 5, 3)), axes=("event", "mass_node", "component"))
+F = ai.NamedArray(jnp.ones((2, 3, 4)), axes=("event", "component", "population"))
+ai.contract(Z, F, over="component").axes
+```
+
+The result has the axes `event`, `mass_node` and `population`. Both functions use `einsum`, so
+the five-axis product of the two arrays is never formed, and `log_contract` shifts each array by
+its maximum along `over` before exponentiating, so large log values are safe.
