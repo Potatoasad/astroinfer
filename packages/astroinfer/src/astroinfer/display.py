@@ -600,8 +600,48 @@ class RichDisplay:
             implementation=implemented_methods(self, self._contract_methods, base),
         )
 
+    #: Whether the display is rendered from ``describe()``. The numerical
+    #: classes (discrete measures, rules, marginals) use it; the other
+    #: classes keep their own displays.
+    _describe_display = False
+
     def _repr_html_(self) -> str:
-        return render_html(self.describe())
+        if self._describe_display:
+            return render_html(self.describe())
+        latex = self._display_math()
+
+        header = (
+            "<strong>"
+            + escape(self._display_title())
+            + ":</strong>"
+        )
+
+        if latex:
+            header += inline_math(latex)
+
+        return (
+            '<details' + details_open() + ' style="font-family:inherit;line-height:1.5">'
+
+            '<summary style="cursor:pointer;padding:0.25em 0">'
+            '<span style="display:inline-flex;'
+            'align-items:baseline;gap:0.4em">'
+            + header +
+            '</span></summary>'
+
+            '<div style="padding:0.4em 0 0.4em 1.2em">'
+            + self._display_body() +
+            '</div>'
+
+            '</details>'
+        )
 
     def _repr_markdown_(self) -> str:
-        return render_markdown(self.describe())
+        if self._describe_display:
+            return render_markdown(self.describe())
+        latex = self._display_math()
+        title = self._display_title()
+
+        if latex:
+            return f"**{title}:** ${latex}$"
+
+        return f"**{title}**"

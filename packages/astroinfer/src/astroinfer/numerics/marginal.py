@@ -47,6 +47,8 @@ class Marginal(RichDisplay, AxisPytree):
         result never depends on traced values.
     """
 
+    _describe_display = True
+
     log_value: Any = None
     posterior: Any = None
     valid: Any = None
@@ -71,12 +73,19 @@ class Marginal(RichDisplay, AxisPytree):
             layout = self._ai_layout()
         except _axes.AxisError:
             layout = None
+        from ..display import html_value, section
         post = self.posterior
+        try:
+            value = html_value(self.log_value._repr_html_())
+            model = section("Posterior", post._repr_html_()) if post is not None else ""
+        except Exception:  # noqa: BLE001 - traced values inside a transformation
+            value, model = describe_value(self.log_value.values), ""
         return ObjectDescription(
             title="Marginal", category=self._category,
             math=r"\log Z = \log \int e^{g(x)}\, \mu(dx)",
+            model_html=model,
             configuration={
-                "log value": describe_value(self.log_value.values),
+                "log Z": value,
                 "posterior": "not available" if post is None else describe_value(post),
             },
             batch_layout=layout,
@@ -97,6 +106,8 @@ class LogDensity(RichDisplay, AxisPytree):
     which an anonymous function would hide. Its batch axes are those of the
     distribution.
     """
+
+    _describe_display = True
 
     distribution: Any = None
 
@@ -127,6 +138,8 @@ class MarginalizationRule(RichDisplay, AxisPytree):
     normalized tilted measure. ``log_integral_single`` may be overridden when
     the integral alone is cheaper.
     """
+
+    _describe_display = True
 
     _category = "Marginalization rule"
     _contract_methods = ("marginalize_single", "log_integral_single")

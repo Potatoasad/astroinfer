@@ -308,11 +308,13 @@ def flux_model(measured):
     with numpyro.plate("event", 5):
         true = ai.sample("true", Flux.distribution(f=lambda m: dist.Normal(m, 0.2)).given(float), mu)
         ai.sample("measured", Noisy(), true, obs=measured)
-    return true.batch_axes
+    return true
 
 
 handlers.seed(flux_model, rng_seed=0)(measured)
 ```
+
+The value returned from the model has the batch axis `event`, named after the plate.
 
 Each axis of the sampled value is named after the plate at its position, counted from the right
 as NumPyro does. A value with an axis that no plate covers stays unnamed. Inside a model, named
@@ -329,12 +331,18 @@ data with other names cross with them:
 
 ```{code-cell} python
 fit = ai.infer(flux_model, measured, seed=0, num_warmup=300, num_samples=200, summary=False)
-predicted = Noisy().sample(fit.named_theta.true, key=1)
-fit.named_theta.true.batch_axes, predicted.batch_sizes
+fit.named_theta.true
 ```
 
-The posterior fluxes have the axes `chain`, `draw` and `event`, and so do the predicted
-measurements. In `posterior.theta` the plate's axis is a core axis of a type built for the
+The posterior fluxes have the axes `chain`, `draw` and `event`. Predicted measurements keep all
+three; here are those of the first three events, each with its actual measurement:
+
+```{code-cell} python
+predicted = Noisy().sample(fit.named_theta.true, key=1)
+ai.corner_plot([predicted.isel(event=e) for e in range(3)] + [measured.isel(event=e) for e in range(3)],
+               labels=[f"predicted, event {e}" for e in range(3)] + [f"measured, event {e}" for e in range(3)])
+```
+ In `posterior.theta` the plate's axis is a core axis of a type built for the
 posterior; `named_theta` returns each root with its own type, here `Flux`, and the plate as a
 named batch axis, so it can be passed back to the measurement process.
 
@@ -370,6 +378,10 @@ uncertainty; the true values are $\mu_m = 35$ and $\sigma_m = 5$:
 
 ```{code-cell} python
 posterior.summary(["mu_m", "sigma_m"])
+```
+
+```{code-cell} python
+ai.corner_plot(posterior.theta, fields=["mu_m", "sigma_m"])
 ```
 
 The posterior mean of $\mu_m$ is 33.0 with a standard deviation of 1.2, and that of $\sigma_m$ is
@@ -542,11 +554,18 @@ def marginal_flux_model(measured):
 
 marginal_fit = ai.infer(marginal_flux_model, measured, seed=0, num_warmup=300, num_samples=200,
                         summary=False)
-float(marginal_fit.theta.mu.mean()), float(fit.theta.mu.mean()), marginal_fit.theta.true.f.shape
+float(marginal_fit.theta.mu.mean()), float(fit.theta.mu.mean())
 ```
 
 The posterior means of $\mu$ from the two models are 1.116 and 1.101, which agree within their
-Monte Carlo error, and the reconstructed fluxes have one value per draw and event. The sampler of the marginal model works in
+Monte Carlo error. The reconstructed fluxes have one value per draw and event, and for the first
+event they match the fluxes sampled by the first model:
+
+```{code-cell} python
+ai.corner_plot([marginal_fit.named_theta.true.isel(event=0), fit.named_theta.true.isel(event=0)],
+               labels=["reconstructed", "sampled"])
+```
+ The sampler of the marginal model works in
 one dimension instead of six.
 
 ## Sampler settings

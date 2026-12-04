@@ -275,6 +275,22 @@ Deviations and notes:
    axes).
 4. Bound conditions are labelled "(bound condition)" in the display, where they were "(bound)".
 
+### Revision after review (displays)
+
+The description-based display was withdrawn for every class that had a display before the
+rewrite: `RichDisplay` subclasses render their own `_display_body` as before, and conditional
+distributions (including bound ones, mixtures and products) use their original display with
+"Model", "Methods" and "Configuration", the original method rows and "(bound)" labels.
+`describe()` remains available on every object. Only the new numerical classes render from it
+(`_describe_display = True`): `DiscreteMeasure` (now with its points, log weights and log mass),
+the discretization and marginalization rules, `Marginal` (with its log value and posterior),
+`SeedBank` and `LogDensity`.
+
+`ai.corner_plot(objects, labels=...)` was added for the documentation: batch axes are flattened
+into points, objects without batch axes are single points, and a list of objects is drawn in
+different colours. The user guide now shows objects' displays and corner plots instead of
+attributes such as `batch_sizes` and `.values`.
+
 ## Phase 5: discrete measures and numerical integration (done)
 
 Delivered (package `astroinfer/numerics`):

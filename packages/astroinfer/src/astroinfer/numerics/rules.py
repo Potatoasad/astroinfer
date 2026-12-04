@@ -40,6 +40,8 @@ class DiscretizationRule(RichDisplay, AxisPytree):
         Whether the rule needs a key.
     """
 
+    _describe_display = True
+
     _category = "Discretization rule"
     _contract_methods = ("discretize_single",)
     requires = ()
@@ -436,6 +438,8 @@ class SeedBank(RichDisplay):
     A bank's named axis crosses with differently named axes of the
     distribution (shared base points across hyperparameter configurations).
     """
+
+    _describe_display = True
 
     _category = "Seed bank"
 

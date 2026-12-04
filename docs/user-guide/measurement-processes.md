@@ -263,6 +263,12 @@ posterior = camera.PE(d, priors, seed=0, as_posterior=True,
 posterior
 ```
 
+`ai.corner_plot` shows the draws in `theta`, here with the source that was measured:
+
+```{code-cell} python
+ai.corner_plot([posterior.theta, src], labels=["posterior", "true source"])
+```
+
 A `PosteriorData` has these parts:
 
 | attribute | contents |

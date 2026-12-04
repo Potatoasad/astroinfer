@@ -17,6 +17,7 @@ Layout (each layer only imports the ones above it):
     representations  Fit/Fitter protocol, registry, the built-in raw representation
     catalog       Catalog of per-event posteriors and their representations
     detection     detection triggers P(detected | d) and injection tables
+    plotting      corner_plot of parameter objects (needs matplotlib)
     numerics      DiscreteMeasure, discretization rules, integrate, log_integrate
 """
 from . import detection, generative, marginal, representations
@@ -85,6 +86,7 @@ from .numerics import (
     integrate,
     log_integrate,
 )
+from .plotting import corner_plot
 from .population import PopulationModel
 from .posterior import PosteriorData
 from .representations import BaseFit, BaseFitter, RawFit, RawSamples, register
@@ -98,6 +100,7 @@ __all__ = [
     "stack",
     "with_axes",
     "Graph",
+    "corner_plot",
     "model_graph",
     "factor",
     "infer",

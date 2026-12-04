@@ -24,9 +24,6 @@ The field names `batch_axes`, `batch_layout`, `batch_sizes`, `field`, `isel`, `r
 `CapabilityError` (a subclass of `NotImplementedError`) replaces the plain error raised when a
 method such as `logpdf_single` is missing.
 
-The display of a bound distribution labels its bound conditions "(bound condition)" rather than
-"(bound)".
-
 ## Unchanged behaviour without names
 
 Objects without axis names keep the positional NumPy broadcasting rules they had before, so

@@ -13,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from .. import axes as _axes
-from ..display import ObjectDescription, describe_value, format_layout
+from ..display import ObjectDescription, describe_value, format_layout, html_value, section
 from ..distributions.base import Measure, _named_keys
 
 
@@ -67,6 +67,8 @@ class DiscreteMeasure(Measure):
     Weights are never normalized automatically. ``history`` lists the
     construction steps, for display only.
     """
+
+    _describe_display = True
 
     _category = "Discrete measure"
 
@@ -514,11 +516,22 @@ class DiscreteMeasure(Measure):
                         "points per measure": str(self.n_points)}
         except _axes.AxisError:
             batch, internal = None, {}
+        model, extra = "", {}
+        if self._pending is None:
+            pts, lw = self._named()
+            try:
+                model = (section("Points", pts._repr_html_())
+                         + section("Log weights", lw._repr_html_()))
+                extra["log mass"] = html_value(self.log_mass._repr_html_())
+            except Exception:  # noqa: BLE001 - traced values inside a transformation
+                model = ""
         return ObjectDescription(
             title=self._display_title(),
             category=self._display_category(),
             math=self._display_math(),
+            model_html=model,
             configuration={
+                **extra,
                 "point type": describe_value(type(self._points)),
                 "normalized": "yes" if self._normalized else "not known",
                 "diagnostics": "diagnostics(): log_mass, n_nonzero, ess, max_weight, n_invalid",

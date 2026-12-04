@@ -180,6 +180,12 @@ that field. Their means are:
 float(posterior["x"].mean()), float(posterior["flux"].mean())
 ```
 
+A corner plot shows the posterior draws with the true source that was measured:
+
+```{code-cell} python
+ai.corner_plot([posterior.theta, src], labels=["posterior", "true source"])
+```
+
 Without `as_posterior=True`, `PE` returns the same draws as a pandas DataFrame. For more, see
 [Measurement processes](user-guide/measurement-processes.md#parameter-estimation).
 
@@ -202,7 +208,11 @@ pop_sources = Source.from_dict(draws)
 pop_sources
 ```
 
-`pop_sources` is a batch of 200 sources, one for each draw from the population.
+`pop_sources` is a batch of 200 sources, one for each draw from the population:
+
+```{code-cell} python
+ai.corner_plot(pop_sources)
+```
 
 Measuring every source simulates a survey:
 
@@ -227,7 +237,14 @@ hyper_posterior = camera.population_inference(data, population, hyper_priors, N=
 hyper_posterior.summary()
 ```
 
-The true values were $\mu = 3$ and $\sigma = 1$. Real surveys only detect some sources, and
+The true values were $\mu = 3$ and $\sigma = 1$; the corner plot shows them as a star:
+
+```{code-cell} python
+Lambda_type = type(hyper_posterior.theta)
+ai.corner_plot([hyper_posterior.theta, Lambda_type(mu=3.0, sigma=1.0)],
+               labels=["posterior", "true values"])
+```
+ Real surveys only detect some sources, and
 the likelihood then needs a selection term. For more, see
 [Population inference](user-guide/population-inference.md).
 

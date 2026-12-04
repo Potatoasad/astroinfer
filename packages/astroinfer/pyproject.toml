@@ -17,6 +17,8 @@ dependencies = [
 # Only needed to render LaTeX through marimo inside marimo notebooks;
 # Jupyter display works without it.
 marimo = ["marimo>=0.25.2"]
+# ai.corner_plot draws with matplotlib.
+plot = ["matplotlib"]
 # Convenience extras for the extension packages in this repository.
 tgmm = ["astroinfer-tgmm"]
 gw = ["astroinfer-gw"]

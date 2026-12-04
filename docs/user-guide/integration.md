@@ -75,22 +75,23 @@ normalized and not necessarily made by sampling:
 points = Star(flux=jnp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]), batch_axes=("event", "node"))
 mu = ai.DiscreteMeasure(points, log_weights=jnp.log(jnp.array([0.2, 0.3, 0.5])),
                         integration_axes=("node",))
-mu.batch_axes, mu.integration_axes, mu.log_mass
+mu
 ```
 
-The log weights here are a raw array along the integration axis `node`; a `NamedArray` may carry
-more axes. `log_mass` is the log of the total weight, one value per event, here 0 because the
-weights sum to one. `DiscreteMeasure.from_samples(points, integration_axes=...)` gives every point
+The display shows the points, the log weights, the log of the total weight (`log_mass`), the
+external batch axis `event` and the integration axis `node`. The log weights were given as a raw
+array along `node`; a `NamedArray` may carry more axes. The log mass is 0 for both events, because
+the weights sum to one. `DiscreteMeasure.from_samples(points, integration_axes=...)` gives every point
 the weight $1/N$, which is right for unweighted draws.
 
 `integrate(f)` computes $\sum_i w_i f(x_i)$ and `log_integrate(g)` computes
 $\log \sum_i w_i\, e^{g(x_i)}$, stably. Both reduce the integration axes and keep the others:
 
 ```{code-cell} python
-mu.integrate(lambda s: s.flux).values, mu.log_integrate(lambda s: -s.flux).values
+mu.integrate(lambda s: s.flux)
 ```
 
-The mean fluxes of the two events are 2.3 and 5.3. `log_integrate` is the log of an integral of
+The mean fluxes of the two events are 2.3 and 5.3, one value per entry of the `event` axis. `log_integrate` is the log of an integral of
 an exponential, not the integral of a log; for the latter use `integrate` with a log integrand.
 
 `reweight` multiplies the weights by $e^{g(x)}$, from a function of one point or from values
@@ -100,8 +101,11 @@ one measure per entry of that axis:
 ```{code-cell} python
 tilt = ai.NamedArray(jnp.array([0.0, -0.5]), axes=("hyper",))
 tilted = mu.reweight(log_values=ai.map(lambda s, a: a * s.flux, mu.points, tilt))
-tilted.batch_sizes, tilted.log_mass.values
+tilted
 ```
+
+The reweighted measure has the axes `event` and `hyper`. The first entry of `hyper` multiplies
+by $e^0$ and leaves the log mass at 0; the second tilts towards small fluxes and lowers it.
 
 `normalize()` divides by the total mass. A measure whose total mass is zero has no normalized
 form: outside `jax.jit` this raises, and under `jit` the weights of such a measure become NaN.
@@ -124,10 +128,16 @@ $e^{\sigma^2/2} = 1.1331$:
 ```{code-cell} python
 mc = ai.discretize(population, rule=ai.MonteCarlo(N=2048), key=0)
 qmc = ai.discretize(population, rule=ai.Sobol(N=2048), key=0)
-mc.integrate(lambda s: s.flux).values, qmc.integrate(lambda s: s.flux).values
+qmc
 ```
 
-The Monte Carlo estimate is 1.1469 and the Sobol estimate 1.1315. The rule owns its axis name,
+The construction at the bottom of the display records the rule. The two estimates of the mean
+flux are 1.1469 (Monte Carlo) and 1.1315 (Sobol):
+
+```{code-cell} python
+mc.integrate(lambda s: s.flux), qmc.integrate(lambda s: s.flux)
+```
+ The rule owns its axis name,
 `node` by default, so `discretize` takes none. A random rule needs a key; a deterministic one,
 such as `ai.Quadrature`, ignores it.
 
@@ -183,6 +193,12 @@ the docstring of `discretize_single`, with no display code:
 MyMonteCarlo(N=4096)
 ```
 
+The built-in rules display the same way:
+
+```{code-cell} python
+ai.Sobol(N=1024)
+```
+
 ## Batches of distributions
 
 A distribution with named batch axes is discretized element by element, with independent
@@ -192,7 +208,21 @@ randomness, and the axes stay external. Here are three populations with differen
 widths = ai.NamedArray(jnp.array([0.25, 0.5, 1.0]), axes=("hyper",))
 populations = ai.map(lambda s: LogNormalFlux(mu=jnp.asarray(0.0), sigma=s), widths)
 measures = ai.discretize(populations, rule=ai.Sobol(N=1024), key=2)
-measures.batch_sizes, measures.integrate(lambda s: s.flux).values
+measures
+```
+
+The points have the axes `hyper` and `node`; the measure integrates over `node` and keeps
+`hyper`. The points of the three populations:
+
+```{code-cell} python
+ai.corner_plot([measures.points.isel(hyper=k) for k in range(3)],
+               labels=["sigma = 0.25", "sigma = 0.5", "sigma = 1"])
+```
+
+and their mean fluxes:
+
+```{code-cell} python
+measures.integrate(lambda s: s.flux)
 ```
 
 The estimates are 1.0314, 1.1322 and 1.6617, against exact values $e^{\sigma^2/2}$ of 1.0317,
@@ -208,8 +238,12 @@ push them through each distribution with `from_unit`:
 
 ```{code-cell} python
 bank = ai.Sobol(N=1024, axis="node").base_points(dimension=1, key=0)
+bank
+```
+
+```{code-cell} python
 fluxes = populations.from_unit(bank)
-fluxes.batch_sizes
+fluxes
 ```
 
 The bank's `node` axis and the populations' `hyper` axis have different names, so they cross:
@@ -281,7 +315,20 @@ class NoiseGivenStar(ai.ConditionalDistribution):
 stars = ai.discretize(population, rule=ai.Sobol(N=256, axis="star_node"), key=0)
 joint = ai.product(stars, NoiseGivenStar(), combine=Observed,
                    rule=ai.Sobol(N=64, axis="noise_node"), key=1)
-joint.integration_axes, joint.integrate(lambda o: o.noise.flux ** 2).values
+joint
+```
+
+The measure has two integration axes, `star_node` and `noise_node`. Its points, flattened over
+both:
+
+```{code-cell} python
+ai.corner_plot(joint.points)
+```
+
+and its mean squared noise:
+
+```{code-cell} python
+joint.integrate(lambda o: o.noise.flux ** 2)
 ```
 
 The mean squared noise is 0.0161, close to $0.01\,E[f^2] = 0.01\,e^{2\sigma^2} = 0.0165$. Without
@@ -319,7 +366,7 @@ def log_likelihood(t):
 
 
 m = ai.marginalize(log_likelihood, over=prior, rule=ai.GaussianQuadratic())
-m.log_value.values, m.posterior.mean
+m
 ```
 
 The log evidence is $-2.0165$, the log density of 0.7 under $N(-1, 5.09)$, and the posterior
@@ -365,7 +412,7 @@ class MyGaussianQuadratic(ai.MarginalizationRule):
         return ai.Marginal(log_value=log_z, posterior=affine.gaussian(mean_z, factor_z))
 
 
-ai.marginalize(log_likelihood, over=prior, rule=MyGaussianQuadratic()).log_value.values
+ai.marginalize(log_likelihood, over=prior, rule=MyGaussianQuadratic()).log_value
 ```
 
 The result is the same $-2.0165$. The rule uses Cholesky factors and solves, never an explicit
@@ -392,8 +439,20 @@ per_event = ai.map(
                              over=prior, rule=ai.GaussianQuadratic()),
     data,
 )
-per_event.log_value.values, per_event.posterior.batch_sizes
+per_event
 ```
+
+The marginal shows the log evidence of each event and the posterior, a Gaussian over the
+amplitudes with the `event` axis. Its draws, one colour per event, against the prior:
+
+```{code-cell} python
+post_draws = per_event.posterior.sample(key=0, N=2000, axis="draw")
+ai.corner_plot([prior.sample(key=1, N=2000)] + [post_draws.isel(event=e) for e in range(3)],
+               labels=["prior", "y = 0.7", "y = 2.0", "y = -3.0"])
+```
+
+Each measurement constrains $a + 2b$, so each posterior is a narrow band along a line of slope
+$-1/2$ in the $(a, b)$ panel.
 
 An integrand that closes over the batched data returns a value with an `event` axis for ONE
 point, which `GaussianQuadratic` reports as an error.
@@ -422,7 +481,7 @@ def truncated(mean, scale, lower, upper):
 
 p = truncated(0.0, 1.0, -1.0, 2.0)
 q = truncated(0.5, 0.5, 0.0, 3.0)
-ai.log_overlap(p, q, rule=TruncatedGaussianOverlap()).values
+ai.marginalize(ai.log_density(p), over=q, rule=TruncatedGaussianOverlap())
 ```
 
 The log overlap is $-0.963$. Boxes that do not intersect give $-\infty$, and the posterior of such
@@ -443,7 +502,7 @@ measure = ai.mixture(
 )
 both = ai.marginalize(ai.log_density(density), over=measure,
                       rule=ai.MixtureOverlap(component_rule=TruncatedGaussianOverlap()))
-both.log_value.values, both.posterior.n_components
+both
 ```
 
 The log overlap is $-1.461$. When both sides are batches of components, the posterior is a mixture
@@ -458,7 +517,7 @@ space is `ai.log_contract(log_A, log_B, over=...)`. Axes align by name and every
 ```{code-cell} python
 Z = ai.NamedArray(jnp.ones((2, 5, 3)), axes=("event", "mass_node", "component"))
 F = ai.NamedArray(jnp.ones((2, 3, 4)), axes=("event", "component", "population"))
-ai.contract(Z, F, over="component").axes
+ai.contract(Z, F, over="component")
 ```
 
 The result has the axes `event`, `mass_node` and `population`. Both functions use `einsum`, so

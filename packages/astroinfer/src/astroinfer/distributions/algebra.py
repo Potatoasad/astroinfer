@@ -1276,7 +1276,7 @@ class MixtureDistribution(ConditionalDistribution):
                 shown = np.asarray(fn)
             except Exception:  # noqa: BLE001 - traced values
                 shown = "traced"
-        out = {name: shown}
+        out = {"components": self._K, "component axis": self.axis, name: shown}
         if self.support is not None:
             out["support"] = ", ".join(f"{p}: {v}" for p, v in self.support.items())
         return out

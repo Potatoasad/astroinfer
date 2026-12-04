@@ -468,6 +468,13 @@ pd.concat({"population draws": hyper_posterior.summary()[["mean", "sd"]],
            "joint": joint.summary(["mu", "sigma"])[["mean", "sd"]]}, axis=1).round(3)
 ```
 
+The three posteriors side by side:
+
+```{code-cell} python
+ai.corner_plot([hyper_posterior.theta, with_q.theta, joint.theta],
+               labels=["population draws", "proposal", "joint"], fields=["mu", "sigma"])
+```
+
 The joint estimate agrees with the one that uses a proposal. The plain Monte Carlo estimate is
 about 0.05 higher in $\mu$ and 0.03 higher in $\sigma$, the bias from sources with few effective
 draws described in [Checking the effective number of draws](#checking-the-effective-number-of-draws).

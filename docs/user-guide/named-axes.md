@@ -50,14 +50,11 @@ coins = Coin(p=jnp.linspace(0.2, 0.8, 5), batch_axes=("experiment",))
 coins
 ```
 
-`ai.with_axes(obj, names)` does the same for an existing object. Both declare what the
-existing axes mean; neither changes the numbers. An object with batch axes but no names
-reports `batch_axes` as None and keeps working as before, with positional NumPy
-broadcasting, but it cannot be combined with named objects.
-
-```{code-cell} python
-coins.batch_axes, coins.batch_sizes
-```
+The display lists the batch axis `experiment` with its five entries. `ai.with_axes(obj,
+names)` does the same for an existing object. Both declare what the existing axes mean;
+neither changes the numbers. An object with batch axes but no names reports `batch_axes` as
+None and keeps working as before, with positional NumPy broadcasting, but it cannot be
+combined with named objects.
 
 ## How named axes combine
 
@@ -84,10 +81,11 @@ class CoinFlips(ai.MeasurementProcess):
 
 
 flips = CoinFlips().sample(coins, key=0)
-flips.batch_sizes
+flips
 ```
 
-Each coin produced one observation, so the data keep the `experiment` axis. To compare every
+Each coin produced one observation, so the data keep the `experiment` axis, and every
+observation has its core axis `flip` of 20 entries. To compare every
 experiment with seven hypotheses, give the hypotheses their own axis name:
 
 ```{code-cell} python
@@ -109,7 +107,7 @@ CoinFlips().logpdf(flips, own.rename_axes(hypothesis="experiment"))
 made, with `N` and `axis`:
 
 ```{code-cell} python
-CoinFlips().sample(coins, key=1, N=3, axis="repeat").batch_sizes
+CoinFlips().sample(coins, key=1, N=3, axis="repeat")
 ```
 
 ## Named arrays
@@ -120,7 +118,7 @@ leading axes, so later arithmetic aligns by the same three rules:
 ```{code-cell} python
 log_prior = ai.NamedArray(jnp.zeros(7), axes=("hypothesis",))
 log_post = log_L + log_prior
-log_post.axes
+log_post
 ```
 
 Reductions name the axis they remove. The evidence under a uniform grid of hypotheses is a
@@ -183,8 +181,20 @@ class Proposal(ai.ConditionalDistribution):
 
 
 L = Hyper(mu=jnp.array([0.3, 0.5, 0.7]), batch_axes=("hyper",))
-Proposal().sample(d=flips, L=L, key=0, N=4, axis="draw").batch_sizes
+proposed = Proposal().sample(d=flips, L=L, key=0, N=200, axis="draw")
+proposed
 ```
+
+The proposals have the axes `experiment`, `hyper` and `draw`: every experiment crossed with
+every hyperparameter value, 200 draws each. A corner plot flattens every batch axis into
+points; here it compares the proposals of the three hyperparameter values:
+
+```{code-cell} python
+ai.corner_plot([proposed.isel(hyper=k) for k in range(3)],
+               labels=[f"mu = {m}" for m in (0.3, 0.5, 0.7)])
+```
+
+Larger values of $\mu$ move the proposed coins to larger $p$.
 
 A function mapped with `ai.map` may also return a distribution. The result is a batch of
 distributions with the mapped axes, and its `sample` and `logpdf` map over them too:
@@ -212,7 +222,19 @@ def prior_for(coin):
 
 
 priors = ai.map(prior_for, coins)
-priors.batch_sizes, priors.sample(key=0).batch_sizes
+priors
+```
+
+The fields `a` and `b` hold one value per experiment. Sampling draws from every prior at
+once, and the corner plot shows the draws from the first and last experiments next to their
+coins:
+
+```{code-cell} python
+prior_draws = priors.sample(key=0, N=2000, axis="draw")
+ai.corner_plot([prior_draws.isel(experiment=0), prior_draws.isel(experiment=4),
+                coins.isel(experiment=0), coins.isel(experiment=4)],
+               labels=["prior of experiment 0", "prior of experiment 4",
+                       "coin 0", "coin 4"])
 ```
 
 ## Selecting, renaming and combining
@@ -221,7 +243,14 @@ These operations change which axes an object has without changing what its value
 
 ```{code-cell} python
 draws = Coin(p=jax.random.uniform(jax.random.key(0), (4, 250)), batch_axes=("chain", "draw"))
-draws.isel(chain=0).batch_axes, draws.stack_axes(("chain", "draw"), axis="sample").batch_sizes
+draws.isel(chain=0)
+```
+
+Selecting chain 0 removes the `chain` axis and leaves 250 draws. `stack_axes` merges axes
+into one:
+
+```{code-cell} python
+draws.stack_axes(("chain", "draw"), axis="sample")
 ```
 
 An integer in `isel` removes the axis; a slice or an index array keeps it.

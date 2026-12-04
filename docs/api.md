@@ -230,6 +230,12 @@ See [Integrating values out of a model](user-guide/marginalization.md).
 | `config_hash(value)` | Stable hash of a JSON-serialisable value. |
 | `available_kinds()`, `get_fitter_class(kind)` | Look up registered representation kinds. |
 
+## Plots (`astroinfer`)
+
+| name | summary |
+|---|---|
+| `corner_plot(objects, labels=None, *, fields=None, colors=None, bins=30, max_points=4000, size=1.9, seed=0)` | A corner plot of one parameter object or a list of them; batch axes are flattened into points, an object without batch axes is one point. Needs matplotlib (the `plot` extra). |
+
 ## Displays (`astroinfer`, `astroinfer.display`)
 
 | name | summary |

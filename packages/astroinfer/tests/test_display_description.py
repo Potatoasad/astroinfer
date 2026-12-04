@@ -60,17 +60,13 @@ def test_user_subclass_gets_a_description_without_display_code():
     assert desc.doc == "A spin model written for ONE mass and ONE hyperparameter."
     assert desc.capabilities == ("sample",)
     assert desc.missing == ("logpdf", "transport")
-    names = [m.name for m in desc.methods]
-    assert ".sample" in names and ".logpdf" not in names and ".from_unit" not in names
     impl = {m.name: m for m in desc.implementation}
     assert impl["sample_single"].summary.startswith("Given ONE mass")
     assert impl["law"].owner == "Untouchable"
     assert desc.dependencies["output"] == "Spin"
     assert desc.dependencies["free"] == {"mass": "Mass", "L": "Hyper"}
-    html = text(d._repr_html_())
-    assert "Capabilities" in html and "no density evaluation" in html
-    assert "Given ONE mass, ONE hyperparameter and ONE key, draw ONE spin." in html
-    assert "Untouchable" in d._repr_markdown_()
+    # Distributions keep their own display; the description is available separately.
+    assert "Untouchable" in d._repr_html_()
 
 
 def test_conditioning_shows_bound_and_free_conditions():
@@ -83,9 +79,7 @@ def test_conditioning_shows_bound_and_free_conditions():
     assert desc.batch_layout.sizes == {"hyper": 3}
     assert desc.construction[-1] == "Untouchable with L bound (condition)"
     assert [m.name for m in desc.implementation][0] == "sample_single"
-    html = text(b._repr_html_())
-    assert "L (bound condition)" in html and "mass (free condition)" in html
-    assert "hyper = 3" in html
+    assert "L (bound)" in text(b._repr_html_())
 
 
 @dataclass(eq=False)
@@ -109,8 +103,6 @@ def test_named_layouts_are_displayed():
     assert desc.category == "Mixture"
     assert desc.batch_layout.sizes == {"event": 2}
     assert "component = 2, consumed by the mixture" in desc.internal_layouts["component axis"]
-    html = text(mix._repr_html_())
-    assert "event = 2" in html and "no transport" in html
     unnamed = Gauss(mu=jnp.zeros(3))
     assert unnamed.describe().batch_layout.ndim == 0
 
@@ -130,10 +122,8 @@ def test_capability_information_is_accurate():
     assert p.describe().capabilities == ("sample", "logpdf")
     q = ai.product(MassPop(), Gauss(mu=0.0), combine=lambda x, y: y)
     assert q.describe().capabilities == ("sample",)
-    assert ".logpdf" not in [m.name for m in q.describe().methods]
     n = ai.as_distribution(dist.Normal(0.0, 1.0))
     assert n.describe().capabilities == ("sample", "logpdf", "transport")
-    assert ".from_unit" in [m.name for m in n.describe().methods]
     assert p.describe().category == "Product measure"
     assert "Outer" not in p.describe().internal_layouts  # labels are lower case
     assert "continuous" in p.describe().internal_layouts["outer measure"]
@@ -169,6 +159,7 @@ def test_display_does_not_call_scientific_callbacks():
 def test_plain_rich_display_subclass_describes_itself():
     class Rule(RichDisplay):
         _category = "Example rule"
+        _describe_display = True
         _contract_methods = ("apply_single",)
 
         def apply_single(self, x):

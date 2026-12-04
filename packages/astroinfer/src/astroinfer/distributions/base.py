@@ -50,10 +50,14 @@ from ..display import (
     RichDisplay,
     dataclass_configuration,
     describe_value,
+    details_open,
     first_paragraph,
     html_value,
     implemented_methods,
+    inline_math,
+    kv_table,
     math_block,
+    method_row,
 )
 from .. import axes as _axes
 from ..parameters import Parameters
@@ -973,32 +977,20 @@ class ConditionalDistribution(Measure, AxisPytree):
         return self.density_latex + r"\!\left(" + out_tex + given + r"\right)"
 
     def _display_methods(self, cond_tex, out_tex) -> list[tuple[str, str, str]]:
-        """``(name, LaTeX signature, description)`` rows under "Methods".
-
-        Only methods whose capability the distribution has are listed.
-        """
-        caps = self.capabilities
+        """``(name, LaTeX signature, description)`` rows under "Methods"."""
         both = out_tex + (r",\," + cond_tex if cond_tex else "")
-        rows = []
-        if "sample" in caps:
-            rows.append((
+        rows = [
+            (
                 ".sample",
                 rf"({cond_tex})\longrightarrow {out_tex}",
                 "Draw samples",
-            ))
-        if "logpdf" in caps:
-            rows.append((
+            ),
+            (
                 ".logpdf",
                 rf"({both})\longrightarrow \mathrm{{jax.Array}}",
                 "Compute the log density",
-            ))
-        if "transport" in caps:
-            given = r",\," + cond_tex if cond_tex else ""
-            rows.append((
-                ".from_unit",
-                rf"(u{given})\longrightarrow {out_tex}",
-                "Map points of the unit hypercube to values",
-            ))
+            ),
+        ]
         if cond_tex:
             rows.append((
                 ".condition",
@@ -1089,6 +1081,56 @@ class ConditionalDistribution(Measure, AxisPytree):
             dependencies=self._describe_types(),
             construction=self._construction(),
         )
+
+    def _repr_html_(self):
+        cond_tex, out_tex = self._display_tex()
+
+        lines = [
+            '<details' + details_open() + ' style="font-family:inherit;line-height:1.6">',
+            '<summary style="cursor:pointer;padding:0.25em 0">',
+            (
+                '<span style="display:inline-flex;'
+                'align-items:center;gap:0.45em">'
+            ),
+            '<strong>' + escape(self._display_title()) + ':</strong>',
+            inline_math(self._display_density(cond_tex, out_tex)),
+            '</span></summary>',
+            '<div style="padding:0.45em 0 0.5em 1.3em">',
+        ]
+
+        model = self._display_model()
+        if model:
+            lines.append(
+                '<div style="font-weight:600;margin-bottom:0.35em">Model</div>'
+                + model
+            )
+
+        lines.append(
+            '<div style="font-weight:600;margin:0.5em 0 0.35em 0">Methods</div>'
+        )
+        lines.extend(
+            method_row(*row) for row in self._display_methods(cond_tex, out_tex)
+        )
+
+        heading = (
+            '<div style="border-top:1px solid #8884;'
+            'padding-top:0.45em;margin-top:0.5em">'
+            '<strong>Configuration</strong></div>'
+        )
+        config = self._display_config()
+        if config:
+            lines.append(heading + kv_table(config))
+        elif shown := [f for f in fields(self)]:
+            lines.append(heading)
+            for f in shown:
+                lines.append(
+                    '<div style="margin:0.15em 0"><code>'
+                    + escape(f.name) + " = " + escape(repr(getattr(self, f.name)))
+                    + '</code></div>'
+                )
+
+        lines.append("</div></details>")
+        return "".join(lines)
 
 
 def _type_text(t):
@@ -1266,7 +1308,18 @@ class BoundConditionalDistribution(ConditionalDistribution):
         return self.parent._display_model()
 
     def _display_config(self):
-        return {**self.context, **self.parent._display_config()}
+        if isinstance(self.bound, dict):
+            given = self.bound
+        else:
+            labels = self.parent._condition_schema().labels()
+            given = dict(zip(labels, self.bound))
+        shown = {
+            f"{name} (bound)": (
+                html_value(v._repr_html_()) if hasattr(v, "_repr_html_") else v
+            )
+            for name, v in given.items()
+        }
+        return {**shown, **self.context, **self.parent._display_config()}
 
     def _describe_doc(self):
         return self.parent._describe_doc()

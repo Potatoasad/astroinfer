@@ -200,12 +200,21 @@ are stacked along an `event` axis:
 
 ```{code-cell} python
 events = catalog.measure(target="likelihood")
-events.batch_axes, events.integration_layout.sizes, events.info["normalization"]
+events
 ```
 
-The `"posterior"` target gives each draw the weight $1/N$. The `"likelihood"` target divides by the
-PE prior, so each event's measure approximates its likelihood divided by its evidence; `info`
-records that this normalization is relative. Passing `evidence=True` multiplies the evidence back
+The display shows the `event` axis, the integration axis `pe_node`, and the export metadata: the
+target, the columns and the normalization. The `"posterior"` target gives each draw the weight
+$1/N$; its points are the posterior draws of every event:
+
+```{code-cell} python
+posterior_points = catalog.measure(target="posterior").points
+ai.corner_plot([posterior_points.isel(event=e) for e in range(3)] + [sources[e] for e in range(3)],
+               labels=catalog.eventnames + [f"true {name}" for name in catalog.eventnames])
+```
+
+The `"likelihood"` target divides by the PE prior, so each event's measure approximates its
+likelihood divided by its evidence; `info` records that this normalization is relative. Passing `evidence=True` multiplies the evidence back
 in when the posterior's metadata has `log_evidence`, and the normalization is then absolute.
 
 A population integral over every event is then one call. Here the log evidence of each event
@@ -218,7 +227,7 @@ widths = ai.NamedArray(jnp.array([0.5, 2.0]), axes=("hyper",))
 log_z = events.log_integrate(
     log_values=ai.map(lambda s, w: norm.logpdf(s.flux, 3.0, w), events.points, widths)
 )
-log_z.axes, log_z.values.shape
+log_z
 ```
 
 The result keeps the `event` and `hyper` axes. The events are a batch of measures, not one joint

@@ -311,8 +311,19 @@ class Gaussian(Distribution):
         return self.packing.unpack(self.mean + self.factor @ ndtri(u), self.fixed)
 
     def _display_config(self):
-        return {"dimension": str(self.dimension),
-                "type": getattr(self.packing.data_type, "__name__", "vector")}
+        from ..display import html_value
+        out = {"type": getattr(self.packing.data_type, "__name__", "vector")}
+        try:
+            mean = self.packing.unpack(self.mean, self.fixed) if jnp.ndim(self.mean) == 1 else None
+            if mean is not None and hasattr(mean, "_repr_html_"):
+                out["mean"] = html_value(mean._repr_html_())
+            else:
+                out["mean"] = np.asarray(self.mean)
+            out["covariance"] = np.round(np.asarray(self.covariance), 6) \
+                if jnp.ndim(self.factor) == 2 else f"batched, shape {jnp.shape(self.factor)}"
+        except Exception:  # noqa: BLE001 - traced values
+            pass
+        return out
 
 
 # ============================================================
@@ -361,6 +372,13 @@ class TruncatedGaussian(Distribution):
 
     def _output_type(self):
         return self.packing.data_type if self.packing.data_type is not None else Any
+
+    def _display_config(self):
+        try:
+            return {"mean": np.asarray(self.mean), "scale": np.asarray(self.scale),
+                    "lower": np.asarray(self.lower), "upper": np.asarray(self.upper)}
+        except Exception:  # noqa: BLE001 - traced values
+            return {}
 
     @property
     def unit_dim(self):

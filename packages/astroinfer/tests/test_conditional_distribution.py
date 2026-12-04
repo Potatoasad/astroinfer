@@ -351,7 +351,7 @@ def test_display(dist, density):
 def test_display_of_bound_and_subclasses():
     bound = SpinMapping().condition(masses=masses((2,)))
     html = bound._repr_html_()
-    assert r"p\!\left(s\mid m, \Lambda\right)" in html and "masses (bound condition)" in html
+    assert r"p\!\left(s\mid m, \Lambda\right)" in html and "masses (bound)" in html
     assert r"\mathcal{L}\!\left(Obs\mid Theta\right)" in Noise()._repr_html_()
     assert ".PE" in Noise()._repr_html_()
     assert r"\pi\!\left(Theta\mid \Lambda\right)" in Gaussian()._repr_html_()
