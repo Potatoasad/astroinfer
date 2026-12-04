@@ -366,7 +366,7 @@ def test_bound_components():
     s = Spin(chi=jnp.array([0.0, 5.0, 10.0]))
     ref = jnp.log(0.4 * norm.pdf(s.chi, 0.0, 1.0) + 0.6 * norm.pdf(s.chi, 10.0, 2.0))
     np.testing.assert_allclose(mix.logpdf(s), ref)
-    with pytest.raises(ValueError, match="batched"):
+    with pytest.raises(ValueError, match="unnamed batch axes"):
         mixture([SpinGivenHyper().condition(H)], weights=jnp.array([1.0]))
 
 

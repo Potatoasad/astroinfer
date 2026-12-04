@@ -653,6 +653,14 @@ def _batch_axis_names(name, site, batch_shape):
     return tuple(by_dim.get(i - n, f"{name}_dim_{i}") for i in range(n))
 
 
+def _joint_head(path):
+    """The prefix of a joint block's path ``"a.(x, y)"`` (``"a."``), else None."""
+    last = path.rpartition(".")[2] if not path.endswith(")") else path[path.rfind("("):]
+    if not (last.startswith("(") and last.endswith(")")):
+        return None
+    return path[: len(path) - len(last)]
+
+
 def _parts_value(root, type_, parts, sites):
     """A structured root from its leaf and block sites and fixed-field sites."""
     flat = {}
@@ -661,6 +669,11 @@ def _parts_value(root, type_, parts, sites):
             flat[path] = jnp.asarray(sites[site])
             continue
         value = layout.unpack(sites[site])
+        head = _joint_head(path)
+        if head is not None:
+            # A joint block "(x, y)" fills the sibling fields x and y.
+            flat.update({head + p: v for p, v in value.to_flat_dict().items()})
+            continue
         flat[path] = value
         if isinstance(value, Parameters):
             flat.update({f"{path}.{p}": v for p, v in value.to_flat_dict().items()})
@@ -674,7 +687,9 @@ def _part_sites(root, type_, parts):
     covered = set(parts)
     for path, (_, layout) in parts.items():
         if layout is not None:
-            covered.update(f"{path}.{p}" for p in layout.paths)
+            head = _joint_head(path)
+            prefix = head if head is not None else path + "."
+            covered.update(prefix + p for p in layout.paths)
     fixed = [
         f"{root}.{p}" for p in type_.flat_field_specs()
         if p not in covered and not any(p.startswith(c + ".") for c in covered)

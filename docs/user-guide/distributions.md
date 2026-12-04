@@ -379,6 +379,33 @@ non_spinning = Binary.distribution(masses=mass_prior, spins=Spins(chi1=0.0, chi2
 non_spinning.fixed_paths()
 ```
 
+### Joint fields
+
+Fields drawn together from one joint distribution go in a mapping passed before the keywords,
+keyed by a tuple of field names. Here the two spins have a joint normal distribution with
+correlation 0.8:
+
+```{code-cell} python
+spin_cov = jnp.array([[0.01, 0.008], [0.008, 0.01]])
+correlated_spins = Spins.distribution(
+    {("chi1", "chi2"): dist.MultivariateNormal(jnp.array([0.5, 0.5]), spin_cov)}
+)
+s = correlated_spins.sample(key=13, N=10_000)
+correlated_spins.order, float(jnp.corrcoef(s.chi1, s.chi2)[0, 1])
+```
+
+The block is one random unit, listed in `order` as `"(chi1, chi2)"`, and the sample correlation
+is 0.79. The tuple sets the packing: the first entry of each draw of the multivariate normal is
+`chi1` and the second `chi2`. A NumPyro distribution in a joint block must have an empty batch
+shape and an event shape with one entry per field, and every field in the tuple must be a field
+without core axes. For fields with core axes, give instead a conditional distribution whose output
+type has those fields. A joint block may also be a function of the conditions that returns a
+NumPyro distribution, as for single fields.
+
+Every field is generated once. A field that appears in two tuples, or in a tuple and as a
+keyword, raises an error when the distribution is built. Conditional fields can read the fields
+of a joint block by their own paths, `"chi1"` or `"spins.chi1"`.
+
 ## Conditional fields
 
 `ai.conditional(fn, on=paths)` makes a field whose distribution depends on fields drawn before
@@ -595,6 +622,49 @@ The output of a product is a tuple or a dict, not a `Binary`. When every compone
 field of one parameter type, as here, `Binary.distribution(masses=..., spins=...)` gives the same
 density with a `Binary` as its output.
 
+### Product measures
+
+`ai.product(outer, kernel, combine=T)` is the product $\nu(dx, dy) = \mu(dx)\,K(dy\mid x)$ of a
+measure $\mu$ and a kernel $K$ that may depend on the value drawn from $\mu$. `combine(x, y)`
+assembles one value of each into one object, usually of a parameter type with two fields. Here
+the spins depend on the primary mass:
+
+```{code-cell} python
+class SpinsGivenMass(ai.ConditionalDistribution):
+    data_type = Spins
+    parameter_type = Masses
+
+    def law(self, masses):
+        return dist.Beta(2.0, 2.0 + masses.m1 / 10.0)
+
+    def sample_single(self, masses, key):
+        key1, key2 = jax.random.split(key)
+        return Spins(chi1=self.law(masses).sample(key1), chi2=self.law(masses).sample(key2))
+
+    def logpdf_single(self, spins, masses):
+        return self.law(masses).log_prob(spins.chi1) + self.law(masses).log_prob(spins.chi2)
+
+binaries = ai.product(mass_prior, SpinsGivenMass(), combine=Binary)
+theta = binaries.sample(key=14, N=3)
+theta.batch_shape, binaries.logpdf(theta) - mass_prior.logpdf(theta.masses) - SpinsGivenMass().logpdf(theta.spins, theta.masses)
+```
+
+The result is a `ProductMeasure` whose output is a `Binary`, and its log density is
+$\log\mu(x) + \log K(y\mid x)$, so the differences are zero. The product keeps its two factors;
+nothing is discretized.
+
+The kernel may be a distribution that does not depend on $x$, a conditional distribution that
+takes $x$ as its condition, or a function of one $x$ that returns one distribution. A kernel with
+a mapping of conditions receives $x$ under the name whose type is the outer measure's output type,
+or under the name given by `on=`; its other conditions become conditions of the product. NumPyro
+distributions can be used as either factor.
+
+The density needs `split`, the inverse of `combine`, which gives back $(x, y)$ from a combined
+value. It is derived when `combine` is a parameter type with two fields. For any other `combine`,
+pass `split=`; without it the product can be sampled but has no density. The density formula
+assumes that `combine` only puts the coordinates side by side. A combination that changes
+coordinates would also need a Jacobian, which the product does not add.
+
 ## Mixtures
 
 `ai.mixture(components, weights=w)` is the mixture $p(x\mid c) = \sum_k w_k\,p_k(x\mid c)$ of
@@ -630,8 +700,9 @@ float(jnp.mean(s.chi1 > 0.5)), float(jnp.corrcoef(s.chi1, s.chi2)[0, 1])
 ```
 
 About 30% of primary spins are above 0.5, and the two spins have a correlation coefficient of
-0.84, although each component draws them independently. Every component is sampled for every
-object, so a draw from a mixture of $K$ components costs $K$ draws.
+0.84, although each component draws them independently. A product of two mixtures would instead
+pick a component for each factor separately and lose this correlation. Every component of a list
+is sampled for every object, so a draw from a mixture of $K$ listed components costs $K$ draws.
 
 The components must have the same output type and draw objects with the same leaf shapes.
 Structured components must also have the same support at every path, here the unit interval of
@@ -677,6 +748,89 @@ jax.grad(log_joint)(0.5)
 Pass `parameter_type=` to give the conditions types, for example
 `parameter_type={"masses": Masses, "alpha": float}`, so that a dict of masses is converted to
 `Masses`. It must name every condition of the components.
+
+### Batches of components
+
+Components of one kind can be given as one distribution batched along a named axis, the
+*component axis*. The mixture consumes this axis: it describes one value, however many components
+it has. Here `ai.map` makes three beta spin distributions from three shape parameters:
+
+```{code-cell} python
+from dataclasses import dataclass
+
+@dataclass(eq=False)
+class BetaSpins(ai.Distribution):
+    a: jax.Array = None
+    data_type = Spins
+
+    def sample_single(self, key):
+        key1, key2 = jax.random.split(key)
+        law = dist.Beta(self.a, 10.0 - self.a)
+        return Spins(chi1=law.sample(key1), chi2=law.sample(key2))
+
+    def logpdf_single(self, spins):
+        law = dist.Beta(self.a, 10.0 - self.a)
+        return law.log_prob(spins.chi1) + law.log_prob(spins.chi2)
+
+shapes = ai.NamedArray(jnp.array([2.0, 5.0, 8.0]), axes=("component",))
+components = ai.map(lambda a: BetaSpins(a=a), shapes)
+three = ai.mixture(components, weights=jnp.array([0.5, 0.3, 0.2]))
+components.batch_sizes, three.batch_sizes, float(three.sample(key=15, N=20_000).chi1.mean())
+```
+
+The components have the axis `component` of size 3 and the mixture has no axes. The mean primary
+spin of the draws is 0.41, the weighted mean of the component means,
+$0.5 \times 0.2 + 0.3 \times 0.5 + 0.2 \times 0.8 = 0.41$. A draw selects
+one component and samples only that one. `axis=` names a component axis other than `component`.
+
+The weights may be a `NamedArray` with the component axis. Any other axes of the weights or the
+components become axes of the mixture. This describes, for example, one fitted mixture per event:
+
+```{code-cell} python
+per_event = ai.map(lambda a: BetaSpins(a=a), ai.NamedArray(
+    jnp.array([[2.0, 5.0, 8.0], [3.0, 4.0, 6.0]]), axes=("event", "component")))
+w = ai.NamedArray(jnp.array([[0.5, 0.3, 0.2], [0.1, 0.1, 0.8]]), axes=("event", "component"))
+event_mixtures = ai.mixture(per_event, weights=w)
+s = Spins(chi1=jnp.array([0.2, 0.6]), chi2=jnp.array([0.3, 0.5]), batch_axes=("event",))
+event_mixtures.batch_sizes, event_mixtures.logpdf(s)
+```
+
+The mixture has the axis `event`, and its log density pairs each event's spins with that event's
+mixture. `ai.stack` of separately built mixtures with the same number of components gives the
+same object. A function given as `weights` returns the weights for one object. Its result may be a
+`NamedArray` with the component axis, which is how a weight such as a responsibility, computed
+from a node, selects among the components.
+
+## Capabilities
+
+A distribution supports up to three computations: drawing a sample (`sample_single`), evaluating
+a log density (`logpdf_single`) and mapping a point of the unit hypercube to a value
+(`from_unit_single`, a *transport*, with `unit_dim` uniform coordinates per value). Write the
+methods your distribution has; a sampler without a density is a valid distribution.
+`capabilities` lists what a distribution supports:
+
+```{code-cell} python
+binaries.capabilities, three.capabilities, ai.as_distribution(dist.Normal(0.0, 1.0)).capabilities
+```
+
+The capabilities of a composition follow from its parts. A product has those its two factors
+share, and a density only with `split`. A mixture can be sampled and evaluated when its components
+can, but it never has a transport, because the choice of component is a discontinuous function of
+the uniform coordinates. A NumPyro distribution has a transport when NumPyro gives its inverse
+CDF, and a multivariate normal has one too. `from_unit(u)` applies the transport to points with a
+trailing axis of length `unit_dim`.
+
+An operation that needs a capability some part lacks raises `ai.CapabilityError`, with the path
+from the outermost object to the part to blame:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+ai.product(dist.Uniform(5.0, 100.0), three, combine=lambda m1, spins: spins).from_unit(jnp.full(3, 0.5))
+```
+
+Subclass `ai.Distribution` instead of `ai.ConditionalDistribution` for a distribution with no
+conditions, as `BetaSpins` does.
 
 ## Graphs
 

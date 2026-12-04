@@ -165,8 +165,8 @@ class _Conversion:
         self.blocks = {}           # block path -> (component 0, its variables)
         mix = distribution if isinstance(distribution, MixtureDistribution) else None
         if mix is not None:
-            comps = mix.components
-            if not all(isinstance(c, StructuredDistribution) for c in comps):
+            comps = () if mix._homogeneous else mix.components
+            if not comps or not all(isinstance(c, StructuredDistribution) for c in comps):
                 raise TypeError(
                     "as_generative converts a mixture only when its components "
                     "are structured distributions"
@@ -433,7 +433,9 @@ class _Conversion:
                 "transport (only mixtures of structured distributions are converted)"
             )
             return None
-        if not all(isinstance(c, StructuredDistribution) for c in block.components):
+        if block._homogeneous or not all(
+            isinstance(c, StructuredDistribution) for c in block.components
+        ):
             self.errors.append(
                 f"{path}: mixture components must be structured distributions "
                 "to be converted"

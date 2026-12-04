@@ -127,7 +127,7 @@ renaming) and a grid evidence check against the exact Beta-function answer.
 11. Passing a named object directly to `jax.vmap` leaves stale names; `batch_axes` then
     raises with a message pointing to `ai.map`.
 
-## Phase 2: probability execution (mostly done)
+## Phase 2: probability execution (done)
 
 Decisions taken (2026-12-04):
 
@@ -176,17 +176,75 @@ Deviations and notes:
    are static. Its conditions are traced as usual; its fixed NumPyro parameters are not.
 4. Arrays inside a distribution belong to ONE distribution unless its axes are declared, for
    example with `ai.with_axes(dist, ("component",))`, which requires every array to lead with them.
-5. The tuple-key joint block syntax of section 13 (`Theta.distribution({("x", "y"): ...})`) is
-   not done. Joint blocks over a nested type or one array field already work.
+5. Tuple-key joint blocks (section 13) were finished with phase 3; see below.
 
 Pre-existing problems found (also on `main`):
 
 - `package_tour/astroinfer_types.py` fails at `posterior[posterior["flux"] > 3.0]`: indexing a
   parameter object with a two-dimensional boolean mask raises `IndexError`.
 
+## Phase 3: mathematical composition (done)
+
+Delivered:
+
+- `Measure` (base of `ConditionalDistribution`, with `normalized` and `capabilities`) and
+  `ai.Distribution` (a conditional distribution without conditions). Capabilities are `sample`,
+  `logpdf` and `transport`, detected from the single methods a class overrides and propagated
+  through compositions. `ai.CapabilityError` reports the path to the part that lacks one, in the
+  form of section 34.
+- The transport contract: `unit_dim`, `from_unit_single(u, *conditions)` and the batched
+  `from_unit(u, ...)`.
+- `ai.as_distribution` and `NumPyroDistribution`: NumPyro distributions as factors and components,
+  with a transport from the inverse CDF (univariate, `Independent` of univariate) or the Cholesky
+  factor (multivariate normal).
+- `ai.mixture(components, weights=..., axis="component")`: heterogeneous sequences or labelled
+  mappings of components, or ONE distribution batched along the component axis (homogeneous). The
+  mixture consumes the axis; other axes of the components or of `NamedArray` weights become axes of
+  the mixture, so per-event mixtures stack. Weights may be arrays, `NamedArray`s, mappings or
+  callables of the conditions (`weights=lambda node: node.responsibility,
+  parameter_type=MassNode`). A homogeneous mixture samples only the chosen component and vmaps the
+  component densities.
+- `ai.product(outer, kernel, combine=..., split=None, on=None)` returns a lazy `ProductMeasure`:
+  independent, conditional (a conditional distribution receiving x) or function kernels, `split`
+  derived for two-field parameter types, density only with `split`, transport by concatenating
+  unit coordinates, `normalized` from both factors, `kernel_at(x)`.
+- Tuple-key joint blocks in `Theta.distribution({("x", "y"): dist.MultivariateNormal(...), "z":
+  ...})`, also from a callable of the conditions or a distribution whose output has those fields.
+  They work in `sample`, `logpdf`, `leaf_supports`, the display and NumPyro models (`ai.sample`,
+  `ai.infer`).
+- Tests: `tests/test_composition.py` (20) and `tests/test_joint_blocks.py` (9). The suite is
+  449 passed, 1 skipped.
+- Documentation: joint fields, product measures, batches of components and capabilities in
+  `docs/user-guide/distributions.md`.
+
+Deviations and notes:
+
+1. `ai.product(a, b)` and `ai.product(masses=a, spins=b)` without `combine` keep the older
+   independent product with tuple or dict output (`ProductDistribution`). `combine=` selects the
+   new `ProductMeasure`.
+2. `ProductMeasure` and `MixtureDistribution` are `ConditionalDistribution` subclasses: a product
+   or mixture may have conditions, and without conditions it is a distribution by interface.
+   `isinstance(x, ai.Distribution)` is only true for subclasses of `Distribution`; a fully bound
+   conditional distribution has the interface but not the class.
+3. `on=` is an addition to the specified signature of `ai.product`: it names the kernel condition
+   that receives x when the types do not decide it. A kernel with several positional conditions is
+   rejected.
+4. `rule=` and `key=` of `ai.product` (the numerical product) arrive with `DiscreteMeasure` in
+   phase 5.
+5. A mixture never has a transport; the error suggests integrating over the components
+   explicitly.
+6. A NumPyro distribution wrapped as one value sums its log density over its batch dimensions.
+   A raw array passed as data is ONE value under the unnamed batching rule, so a batch of raw
+   values must be a `NamedArray`.
+7. `CapabilityError` subclasses `NotImplementedError`, which the old missing-method error was.
+8. A NumPyro joint block packs scalar fields only. Joint blocks are one site in NumPyro models,
+   named after the label (`theta.(x, y)`). `as_generative` (fixed-bank transport) reports them as
+   unsupported blocks.
+9. Structured distributions store tuple-keyed entries by label, because JAX sorts dictionary keys
+   when flattening and cannot compare a tuple with a string.
+
 ## Next phases
 
-Phase 2 still needs the tuple-key joint block syntax. Batching duplicated outside the engine
-remains in `modeling.py`, `marginal.py`, `inference/likelihoods.py` and
-`distributions/transport.py`; it moves with phases 5 to 7. Phase 3 (mixture, product and
-`ProductMeasure`) is next.
+Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
+`inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
+Phase 4 (rich display foundation) is next.

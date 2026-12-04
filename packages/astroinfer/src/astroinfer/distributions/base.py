@@ -321,8 +321,114 @@ def _check_names(out, cond):
             )
 
 
+# ============================================================
+# Measures and capabilities
+# ============================================================
+
+CAPABILITIES = ("sample", "logpdf", "transport")
+
+_CAPABILITY_WORDS = {
+    "sample": "sampling",
+    "logpdf": "density evaluation",
+    "transport": "transport",
+}
+
+_CAPABILITY_NEEDS = {
+    "sample": "sampling",
+    "logpdf": "density evaluation",
+    "transport": "a unit-cube transport",
+}
+
+_CAPABILITY_HINTS = {
+    "sample": "Implement sample_single.",
+    "logpdf": "Implement logpdf_single.",
+    "transport": "Choose a compatible rule or implement from_unit_single.",
+}
+
+
+class CapabilityError(NotImplementedError):
+    """An operation needs a capability (sampling, density, transport) that
+    some object in a composition does not have. The message gives the path
+    from the outermost object to the one lacking it."""
+
+
+def _capability_path(obj, capability):
+    """``[(label, obj), ...]`` from ``obj`` to the innermost object lacking
+    ``capability`` (the last entry is the one to blame)."""
+    path = [(obj._display_title(), obj)]
+    while True:
+        cur = path[-1][1]
+        nxt = None
+        for label, child in cur._capability_children(capability):
+            if capability not in child.capabilities:
+                nxt = (label, child)
+                break
+        if nxt is None:
+            return path
+        path.append(nxt)
+
+
+def capability_error(obj, capability, purpose):
+    """A ``CapabilityError`` for ``purpose`` naming the object to blame."""
+    path = _capability_path(obj, capability)
+    lines = [f"{purpose} requires {_CAPABILITY_NEEDS[capability]}.", ""]
+    for depth, (label, _) in enumerate(path):
+        lines.append("    " + "  " * depth + ("\u2192 " if depth else "") + label)
+    culprit_label, culprit = path[-1]
+    name = culprit._display_title()
+    has = [_CAPABILITY_WORDS[c] for c in CAPABILITIES if c in culprit.capabilities]
+    reason = culprit._capability_reason(capability)
+    lines.append("")
+    if reason:
+        lines.append(f"{name} {reason}")
+    elif has:
+        lines.append(
+            f"{name} supports {' and '.join(has)}, but does not implement "
+            f"{_CAPABILITY_WORDS[capability]}."
+        )
+    else:
+        lines.append(f"{name} does not implement {_CAPABILITY_WORDS[capability]}.")
+    lines += ["", _CAPABILITY_HINTS[capability]]
+    return CapabilityError("\n".join(lines))
+
+
+class Measure(RichDisplay):
+    """
+    A measure over values of ``data_type``: the common interface of
+    distributions, discrete measures and products.
+
+    ``normalized`` says whether the total mass is one. ``capabilities`` is
+    the set of computations the object supports, among ``"sample"``,
+    ``"logpdf"`` and ``"transport"`` (a map from the unit hypercube). Users
+    rarely subclass ``Measure`` directly; subclass ``Distribution`` or
+    ``ConditionalDistribution`` instead.
+    """
+
+    normalized = True
+
+    def _own_capabilities(self):
+        return set()
+
+    def _capability_children(self, capability):
+        """``[(label, child)]`` whose ``capability`` this object needs."""
+        return []
+
+    def _capability_reason(self, capability):
+        """A sentence explaining why ``capability`` is missing, or None."""
+        return None
+
+    @property
+    def capabilities(self):
+        """frozenset of the supported computations."""
+        return frozenset(self._own_capabilities())
+
+    def _require(self, capability, purpose):
+        if capability not in self.capabilities:
+            raise capability_error(self, capability, purpose)
+
+
 @dataclass(eq=False)
-class ConditionalDistribution(RichDisplay):
+class ConditionalDistribution(Measure):
     """
     Conditional distribution p(x | c).
 
@@ -412,6 +518,33 @@ class ConditionalDistribution(RichDisplay):
         """Quantities computed from one set of conditions; none by default."""
         return {}
 
+    # Optional transport: a map from the unit hypercube. ``unit_dim`` is the
+    # number of uniform coordinates ONE value needs.
+    unit_dim = None
+
+    def from_unit_single(self, u, *conditions, **context):
+        """Given ONE point ``u`` of the unit hypercube (shape ``(unit_dim,)``)
+        and ONE set of conditions, return ONE value, such that uniform ``u``
+        gives this distribution."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement from_unit_single"
+        )
+
+    # ========================================================
+    # Capabilities
+    # ========================================================
+
+    def _own_capabilities(self):
+        cls, base = type(self), ConditionalDistribution
+        caps = set()
+        if cls.sample_single is not base.sample_single or cls.sample is not base.sample:
+            caps.add("sample")
+        if cls.logpdf_single is not base.logpdf_single or cls.logpdf is not base.logpdf:
+            caps.add("logpdf")
+        if cls.from_unit_single is not base.from_unit_single:
+            caps.add("transport")
+        return caps
+
     # ========================================================
     # Keys
     # ========================================================
@@ -479,7 +612,11 @@ class ConditionalDistribution(RichDisplay):
             new.append(td.unflatten([
                 fn_unit(x) if _axes.is_unit(x) else fn_leaf(x) for x in flat
             ]))
-        static = tuple((n, v) for n, v in static if n != "_axes")
+        # "_axes" is replaced below; "_ai_*" entries describe one particular
+        # stripped layout and are stale on any rebuilt copy.
+        static = tuple(
+            (n, v) for n, v in static if n != "_axes" and not n.startswith("_ai_")
+        )
         if explicit is not None and explicit.ndim:
             static = static + (("_axes", _Static(explicit)),)
         return _unflatten_distribution(type(self), (dyn, static), new)
@@ -591,6 +728,7 @@ class ConditionalDistribution(RichDisplay):
             name and the output has their axes followed by ``axis``. Every
             element of the output gets its own key.
         """
+        self._require("sample", f"{self._display_title()}.sample")
         key = kwargs.pop("key", None)
         axis = kwargs.pop("axis", None)
         conds, context, rest = self._condition_schema().bind(args, kwargs)
@@ -656,6 +794,7 @@ class ConditionalDistribution(RichDisplay):
         outer=True: evaluate every data-condition combination, with the
         condition axes first.
         """
+        self._require("logpdf", f"{self._display_title()}.logpdf")
         data, kwargs, args = self._output_schema().bind(args, kwargs)
         conds, context, rest = self._condition_schema().bind(args, kwargs)
         if rest:
@@ -667,6 +806,42 @@ class ConditionalDistribution(RichDisplay):
     def log_prob(self, *args, **kwargs):
         """Another name for ``logpdf``."""
         return self.logpdf(*args, **kwargs)
+
+    def from_unit(self, u, *args, **kwargs):
+        """
+        Values from points ``u`` of the unit hypercube, via ``from_unit_single``.
+
+        ``u`` has a trailing axis of length ``unit_dim``. A ``NamedArray``
+        aligns by name with the conditions; a raw array's leading axes
+        broadcast with the conditions' batch axes as in NumPy.
+        """
+        self._require("transport", f"{self._display_title()}.from_unit")
+        schema = self._condition_schema()
+        conds, context, rest = schema.bind(args, kwargs)
+        if rest:
+            raise TypeError(f"from_unit got {len(rest)} unexpected positional argument(s)")
+        conds = tuple(self._coerce_conditions(conds))
+        shared, named_ctx = _split_context(context)
+
+        def one(me, point, values, ctx):
+            c_args, c_kwargs = schema.arguments(me._single_conditions(values))
+            return me.from_unit_single(point, *c_args, **c_kwargs, **shared, **ctx)
+
+        if _any_named((self, u) + conds + tuple(named_ctx.values())):
+            if not _axes.is_unit(u) and jnp.ndim(u) > 1:
+                raise _axes.AxisError(
+                    "The conditions have named axes; pass u as a NamedArray"
+                )
+            _named_union((self, u) + conds + tuple(named_ctx.values()), "from_unit")
+            return _axes.map(one, self, u, conds, named_ctx)
+        u = jnp.asarray(u)
+        shape = np.broadcast_shapes(u.shape[:-1], broadcast_batch(conds))
+        if not shape:
+            return one(self, u, conds, {})
+        names = _positional_names(shape)
+        u = _axes.NamedArray(jnp.broadcast_to(u, shape + u.shape[-1:]), names)
+        conds = _name_positional(broadcast_values(conds, shape), names)
+        return _axes._map(one, (self, u, conds, {}), {}, positional_output=True)
 
     def _evaluate(self, fn, data, conds, context, *, outer=False):
         """``fn(*data, *conds, **context)`` over the combined batch axes.
@@ -971,6 +1146,40 @@ class BoundConditionalDistribution(ConditionalDistribution):
             "Call derived_parameters on the parent distribution."
         )
 
+    def from_unit(self, u, *args, **kwargs):
+        conds, context, rest = self._condition_schema().bind(args, kwargs)
+        if rest:
+            raise TypeError(f"from_unit got {len(rest)} unexpected positional argument(s)")
+        c_args, c_kwargs = self._parent_arguments(conds)
+        return self.parent.from_unit(u, *c_args, **c_kwargs, **self.context, **context)
+
+    def from_unit_single(self, u, *args, **kwargs):
+        """ONE value from ONE unit-cube point, with the bound values."""
+        free, context, rest = self._condition_schema().bind(args, kwargs)
+        parent = self.parent
+        values = parent._single_conditions(
+            tuple(parent._coerce_conditions(self._parent_values(free)))
+        )
+        c_args, c_kwargs = parent._condition_schema().arguments(values)
+        return parent.from_unit_single(u, *c_args, **c_kwargs, **self.context, **context)
+
+    @property
+    def unit_dim(self):
+        return self.parent.unit_dim
+
+    @property
+    def normalized(self):
+        return self.parent.normalized
+
+    def _own_capabilities(self):
+        return set(self.parent.capabilities)
+
+    def _capability_children(self, capability):
+        return self.parent._capability_children(capability)
+
+    def _capability_reason(self, capability):
+        return self.parent._capability_reason(capability)
+
     def _display_title(self):
         return self.parent._display_title()
 
@@ -996,3 +1205,29 @@ class BoundConditionalDistribution(ConditionalDistribution):
             for name, v in given.items()
         }
         return {**shown, **self.context, **self.parent._display_config()}
+
+
+@dataclass(eq=False)
+class Distribution(ConditionalDistribution):
+    """
+    A probability distribution with no conditions.
+
+    Subclasses declare ``data_type`` and implement the capabilities they
+    have, each for ONE value:
+
+        sample_single(key)          -> one value
+        logpdf_single(value)        -> one scalar log density
+        from_unit_single(u)         -> one value from a point of the unit
+                                       hypercube (set ``unit_dim`` too)
+
+    A sampling-only or density-only distribution is valid; operations that
+    need a missing capability raise ``CapabilityError``.
+    """
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls.__dict__.get("parameter_type") is not None:
+            raise TypeError(
+                f"{cls.__name__} is a Distribution, which has no conditions; "
+                "subclass ConditionalDistribution to declare parameter_type"
+            )
