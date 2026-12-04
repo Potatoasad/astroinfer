@@ -132,12 +132,11 @@ second = camera.sample(sources, key=7).x_hat
 first, second
 ```
 
-When no key is given, the measurement process splits its own key, stored in `camera.key`, keeps
-one half for next time and uses the other. Repeated calls therefore give different noise:
+There is no default key. A distribution holds no random state, so calling it never changes it,
+and a different draw needs a different key:
 
 ```{code-cell} python
-camera.seed(0)
-camera.sample(src).x_hat, camera.sample(src).x_hat
+camera.sample(src, key=0).x_hat, camera.sample(src, key=1).x_hat
 ```
 
 ## Population draws are transforms of uniform numbers

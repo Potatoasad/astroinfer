@@ -160,6 +160,61 @@ dataclass or a `NamedArray`; any axes a returned object names itself come after 
 axes. `ai.map` works inside `jax.jit` and `jax.grad`, and axis names are static, so changing
 the values does not recompile.
 
+## Distributions
+
+Every conditional distribution aligns its inputs by these rules, so a proposal written for ONE
+observation and ONE hyperparameter configuration covers every combination when the two carry
+different axis names:
+
+```{code-cell} python
+@parameter_dataclass
+class Hyper:
+    mu: float
+
+
+class Proposal(ai.ConditionalDistribution):
+    parameter_type = {"d": Flips, "L": Hyper}
+    data_type = Coin
+
+    def sample_single(self, d, L, *, key):
+        """Given ONE sequence of flips, ONE hyperparameter and ONE key, propose ONE coin."""
+        centre = 0.5 * (d.heads.mean() + L.mu)
+        return Coin(p=jnp.clip(centre + 0.05 * jax.random.normal(key), 0.01, 0.99))
+
+
+L = Hyper(mu=jnp.array([0.3, 0.5, 0.7]), batch_axes=("hyper",))
+Proposal().sample(d=flips, L=L, key=0, N=4, axis="draw").batch_sizes
+```
+
+A function mapped with `ai.map` may also return a distribution. The result is a batch of
+distributions with the mapped axes, and its `sample` and `logpdf` map over them too:
+
+```{code-cell} python
+from dataclasses import dataclass
+
+
+@dataclass(eq=False)
+class BetaCoin(ai.ConditionalDistribution):
+    a: jax.Array = None
+    b: jax.Array = None
+    data_type = Coin
+
+    def sample_single(self, key):
+        return Coin(p=jax.random.beta(key, self.a, self.b))
+
+    def logpdf_single(self, coin):
+        return jax.scipy.stats.beta.logpdf(coin.p, self.a, self.b)
+
+
+def prior_for(coin):
+    """Given ONE coin, return ONE Beta distribution centred near it."""
+    return BetaCoin(a=20 * coin.p, b=20 * (1 - coin.p))
+
+
+priors = ai.map(prior_for, coins)
+priors.batch_sizes, priors.sample(key=0).batch_sizes
+```
+
 ## Selecting, renaming and combining
 
 These operations change which axes an object has without changing what its values mean:

@@ -146,11 +146,10 @@ def test_sample_shapes_and_keys():
     a, b = model.sample(LAMBDA, key=7, shape=4), model.sample(LAMBDA, key=7, shape=4)
     np.testing.assert_array_equal(a.m, b.m)
 
-    key_before = model.key
-    model.sample(LAMBDA, key=7, shape=4)
-    assert model.key is key_before
-    c, d = model.sample(LAMBDA, shape=4), model.sample(LAMBDA, shape=4)
+    c, d = model.sample(LAMBDA, key=1, shape=4), model.sample(LAMBDA, key=2, shape=4)
     assert not np.allclose(c.m, d.m)
+    with pytest.raises(TypeError, match="explicit key"):
+        model.sample(LAMBDA, shape=4)
 
 
 def test_sample_moments():

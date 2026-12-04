@@ -184,7 +184,8 @@ def _():
     mo.md(r"""
     ## Simulating data
 
-    `flipper.sample(theta)` draws one observation for each $\theta$. To get many independent
+    `flipper.sample(theta, key=...)` draws one observation for each $\theta$. The key is a JAX
+    random key or an integer seed; astroinfer never chooses one for you. To get many independent
     observations, pass `N=`. They come back as a single `Flip` object whose fields have an extra
     leading *batch axis*:
     """)
@@ -193,8 +194,8 @@ def _():
 
 @app.cell
 def _(coin, flipper):
-    one_flip = flipper.sample(coin)
-    thousand_flips = flipper.sample(coin, N=1000)
+    one_flip = flipper.sample(coin, key=0)
+    thousand_flips = flipper.sample(coin, key=1, N=1000)
     mo.vstack([one_flip, thousand_flips])
     return one_flip, thousand_flips
 
@@ -223,7 +224,7 @@ def _():
 @app.cell
 def _(flipper):
     three_coins = Coin(p=jnp.array([0.1, 0.5, 0.9]))
-    many = flipper.sample(three_coins, N=500)
+    many = flipper.sample(three_coins, key=2, N=500)
 
     _fig, _ax = plt.subplots(figsize=(6.4, 2.6))
     _running = np.cumsum(np.asarray(many.heads), axis=1) / np.arange(1, 501)
@@ -240,9 +241,9 @@ def _(flipper):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    A measurement process keeps its own JAX key in `flipper.key`. Each call to `.sample` splits it,
-    so repeated calls give different flips. For a reproducible draw, pass `key=` (a JAX key or an
-    integer); this leaves the internal key alone. `flipper.seed(123)` resets the internal key.
+    A measurement process stores no random state, so `.sample` always needs `key=`. The same key
+    gives the same flips and a different key gives different flips. Inside one call, every batch
+    element gets its own key derived from the one you pass.
     """)
     return
 
@@ -251,13 +252,13 @@ def _():
 def _(coin, flipper):
     _a = flipper.sample(coin, N=8, key=42)
     _b = flipper.sample(coin, N=8, key=42)
-    _c = flipper.sample(coin, N=8)
+    _c = flipper.sample(coin, N=8, key=43)
     mo.md(f"""
     | call | flips |
     |---|---|
     | `sample(coin, N=8, key=42)` | `{np.asarray(_a.heads).astype(int)}` |
     | `sample(coin, N=8, key=42)` | `{np.asarray(_b.heads).astype(int)}` (same as above) |
-    | `sample(coin, N=8)` | `{np.asarray(_c.heads).astype(int)}` (different) |
+    | `sample(coin, N=8, key=43)` | `{np.asarray(_c.heads).astype(int)}` (different) |
     """)
     return
 
@@ -385,7 +386,7 @@ class FlipMany(MeasurementProcess):
 @app.cell
 def _():
     _demo = FlipMany(n_flips=20)
-    _d = _demo.sample(Coin(p=0.7), N=5)
+    _d = _demo.sample(Coin(p=0.7), key=0, N=5)
     mo.vstack([_demo, _d,
                mo.md(f"Five observations of 20 flips: `heads.shape = {_d.heads.shape}`, "
                      f"`batch_shape = {_d.batch_shape}`. The expanded display shows the batch axis "

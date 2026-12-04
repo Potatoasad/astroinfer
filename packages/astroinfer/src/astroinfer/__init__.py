@@ -30,6 +30,7 @@ from .distributions import (
     ProductDistribution,
     StructuredDistribution,
     conditional,
+    conditional_distribution,
     mixture,
     product,
 )
@@ -74,6 +75,7 @@ __all__ = [
     "ProductDistribution",
     "StructuredDistribution",
     "conditional",
+    "conditional_distribution",
     "mixture",
     "product",
     "BoundConditionalDistribution",

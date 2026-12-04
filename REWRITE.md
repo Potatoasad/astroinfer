@@ -127,24 +127,66 @@ renaming) and a grid evidence check against the exact Beta-function answer.
 11. Passing a named object directly to `jax.vmap` leaves stale names; `batch_axes` then
     raises with a message pointing to `ai.map`.
 
-## Open questions for phase 2
+## Phase 2: probability execution (mostly done)
 
-These need a decision before the probability layer is refactored further.
+Decisions taken (2026-12-04):
 
-1. Hidden random state. Every `ConditionalDistribution` stores `self.key`; `sample()` without
-   a key advances it and `condition()` splits it. The specification forbids conditioning from
-   advancing hidden state. Making `condition()` pure is safe. Removing the default key from
-   `sample()` would break tutorials that call `sample(theta)` without a key.
-2. Distributions are not pytrees. Section 7.2 needs dataclass-based pytree support so that
-   distributions can be batched, stacked (TGMM components across events) and passed through
-   `jit` with dynamic parameters. This changes `ConditionalDistribution` from a mutable
-   dataclass to an immutable one.
-3. `PopulationModel` and `Proposal` override the batched methods themselves. They should
-   either move onto the shared engine or be documented as legacy.
+1. Randomness is explicit. Distributions store no key; `seed()` and `.key` are gone, `sample`
+   without a key raises, and `condition()` uses no randomness. The `key=` constructor arguments
+   of `StructuredDistribution`, `GenerativePopulation`, `DistributionPopulation`,
+   `StructuredGenerativePopulation` and `GWMockCatMeasurement` are removed.
+2. Distributions are immutable JAX pytrees.
+3. `PopulationModel` and `Proposal` run on the shared engine.
+
+Delivered:
+
+- Pytree registration for every `ConditionalDistribution` subclass (`__init_subclass__`).
+  Arrays, parameter objects, NamedArrays, distributions, NumPyro distributions and containers of
+  them are dynamic leaves; everything else is static aux data. Attributes that contain the object
+  itself (a structured distribution's unit records) are static caches.
+- Distributions take part in alignment. A distribution's batch layout is the union of its
+  explicit axes (set by `ai.map`, `ai.stack` or `ai.with_axes`) and the named axes of the objects
+  it holds. `sample` and `logpdf` map over the distribution's own axes, so `ai.map` returning a
+  distribution gives a usable batch of distributions.
+- `sample`, `logpdf` and `derived_parameters` run entirely on `ai.map`. Without names, the old
+  rules (NumPy broadcasting of conditions, sample axes last, conditions lined up with the leading
+  data axes, `outer=True`) are expressed with private axis names and the same engine.
+- Context keywords with named axes are aligned like conditions; this is how `Proposal` receives a
+  named `Lambda`.
+- `PopulationModel` overrides of the batched methods are mapped over Lambda's axes only, through
+  an internal `_map(..., only=...)`.
+- `BoundConditionalDistribution` implements `sample_single` and `logpdf_single`, so a fully bound
+  distribution is ONE distribution wherever one is expected.
+- `ai.conditional_distribution(fn, given=..., returns=...)` (`distributions/functional.py`).
+- Tests: `tests/test_probability_execution.py` (17 tests) and rewritten key tests. The suite is
+  420 passed, 1 skipped; all tutorials run; every docs page runs as before (three pages fail
+  under the cell-extraction check on `main` as well, see below).
+- Documentation: explicit keys in the coin-flip tutorial, measurement-process guide, sharp bits,
+  how it works and the package tour; new sections on distributions as JAX values and
+  distribution-valued functions (`distributions.md`) and on distributions with named axes
+  (`named-axes.md`).
+
+Deviations and notes:
+
+1. Immutability is a convention; assignments after construction are not blocked, because
+   existing subclasses set attributes in `__init__`.
+2. Python numbers in a distribution's fields are static configuration. A value that should be
+   traced without recompiling must be a `jnp` array.
+3. A structured distribution's field records (including NumPyro leaves given at construction)
+   are static. Its conditions are traced as usual; its fixed NumPyro parameters are not.
+4. Arrays inside a distribution belong to ONE distribution unless its axes are declared, for
+   example with `ai.with_axes(dist, ("component",))`, which requires every array to lead with them.
+5. The tuple-key joint block syntax of section 13 (`Theta.distribution({("x", "y"): ...})`) is
+   not done. Joint blocks over a nested type or one array field already work.
+
+Pre-existing problems found (also on `main`):
+
+- `package_tour/astroinfer_types.py` fails at `posterior[posterior["flux"] > 3.0]`: indexing a
+  parameter object with a two-dimensional boolean mask raises `IndexError`.
 
 ## Next phases
 
-Phase 2 continues with conditioning (pure, bound and free conditions on display), distributions
-as pytrees, `ai.conditional_distribution`, and the remaining acceptance tests (event-dependent
-proposals, dynamic bound hyperparameters under `jit`, nested and joint blocks). Phases 3 to 10
-follow the specification's order.
+Phase 2 still needs the tuple-key joint block syntax. Batching duplicated outside the engine
+remains in `modeling.py`, `marginal.py`, `inference/likelihoods.py` and
+`distributions/transport.py`; it moves with phases 5 to 7. Phase 3 (mixture, product and
+`ProductMeasure`) is next.

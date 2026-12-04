@@ -346,7 +346,7 @@ class StructuredDistribution(ConditionalDistribution):
         return structured_graph(self)
 
     def __init__(self, data_type, fields, *, parameter_type=None, order=None,
-                 check_fixed=True, key=None):
+                 check_fixed=True):
         if not is_parameter_type(data_type):
             raise TypeError(
                 f"data_type must be a parameter dataclass, got {data_type!r}"
@@ -356,7 +356,6 @@ class StructuredDistribution(ConditionalDistribution):
         self.data_type = data_type
         self.parameter_type = parameter_type
         self.check_fixed = bool(check_fixed)
-        self.key = jax.random.key(0) if key is None else key
         self._supplied = dict(fields)
         self._explicit_order = None if order is None else list(order)
         self.fields = self._make_fields(self._supplied)
@@ -617,7 +616,7 @@ class StructuredDistribution(ConditionalDistribution):
         """A copy drawing the random units in ``order`` (dotted paths)."""
         return StructuredDistribution(
             self.data_type, self._supplied, parameter_type=self.parameter_type,
-            order=order, check_fixed=self.check_fixed, key=self.key,
+            order=order, check_fixed=self.check_fixed,
         )
 
     def given(self, parameter_type):
@@ -629,7 +628,6 @@ class StructuredDistribution(ConditionalDistribution):
         return StructuredDistribution(
             self.data_type, self._supplied, parameter_type=parameter_type,
             order=self._explicit_order, check_fixed=self.check_fixed,
-            key=self.key,
         )
 
     # ========================================================

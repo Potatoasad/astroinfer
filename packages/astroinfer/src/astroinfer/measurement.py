@@ -40,13 +40,8 @@ class MeasurementProcess(ConditionalDistribution):
         derived_parameters_single(theta)  -> dict of quantities computed
                                              from one theta
 
-    The base class handles batching, JAX keys, PE and display.
-
-    Every instance carries a JAX key, ``self.key`` (default
-    ``jax.random.key(0)``; keyword-only, so dataclass subclasses may declare
-    non-default fields). ``sample(theta)`` splits it and stores the new key,
-    so repeated calls give fresh noise; ``sample(theta, key)`` uses the given
-    key and leaves ``self.key`` untouched.
+    The base class handles batching, PE and display. ``sample`` always
+    takes an explicit key.
     """
 
     parameters = ()
@@ -99,10 +94,7 @@ class MeasurementProcess(ConditionalDistribution):
             processes take none.
 
         key:
-            None (default): use the internal key, ``self.key``, and advance it,
-            so every call draws fresh noise.
-            JAX key, int seed, or ``np.random.Generator``: use it as given;
-            ``self.key`` is not changed.
+            Required: a JAX key, int seed, or ``np.random.Generator``.
 
         If N is None:
             One observation per theta.

@@ -534,18 +534,16 @@ def _(camera, sources, src):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    Without `key=`, the camera uses a key of its own and advances it, so repeated calls give
-    different noise. `seed(n)` resets that key:
+    The camera stores no random state, so `key=` is required. The same key gives the same noise and
+    a different key gives different noise:
     """)
     return
 
 
 @app.cell
 def _(camera, src):
-    camera.seed(5)
-    _first, _second = camera.sample(src), camera.sample(src)
-    camera.seed(5)
-    _again = camera.sample(src)
+    _first, _second = camera.sample(src, key=5), camera.sample(src, key=6)
+    _again = camera.sample(src, key=5)
     float(_first.x_hat), float(_second.x_hat), float(_again.x_hat)
     return
 

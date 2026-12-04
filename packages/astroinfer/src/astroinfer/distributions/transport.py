@@ -554,8 +554,7 @@ class StructuredGenerativePopulation(PopulationModel):
     """
 
     def __init__(self, distribution, hyperparameter_type=None, external=(), *,
-                 conditioned_on=None, key=None):
-        super().__init__(**({} if key is None else {"key": key}))
+                 conditioned_on=None):
         conversion = _Conversion(distribution, hyperparameter_type, external)
         self.distribution = distribution
         self.model = conversion.model

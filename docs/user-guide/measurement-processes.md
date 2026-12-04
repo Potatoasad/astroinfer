@@ -138,30 +138,19 @@ The batch shape of the result is the batch shape of `theta`. `N=` adds a trailin
 camera.sample({"x": np.array([0.0, 0.1]), "flux": np.array([1.0, 2.0])}, key=1).batch_shape
 ```
 
-The `key` argument decides where the randomness comes from:
+The `key` argument decides where the randomness comes from, and it is required. A measurement
+process stores no random state of its own.
 
-| `key=` | randomness | changes `camera.key` |
-|---|---|---|
-| `None` (default) | the camera's own key, which is then advanced | yes |
-| an integer | `jax.random.key(key)` | no |
-| a JAX key | that key | no |
-| a NumPy `Generator` | a JAX key seeded from the generator | no (the generator advances) |
+| `key=` | randomness |
+|---|---|
+| an integer | `jax.random.key(key)` |
+| a JAX key | that key |
+| a NumPy `Generator` | a JAX key seeded from the generator (the generator advances) |
 
-Every measurement process carries a JAX key in `key`. Without `key=`, repeated calls give
-different noise. `seed(n)` resets the camera's key to `jax.random.key(n)`:
-
-```{code-cell} python
-camera.seed(5)
-first, second = camera.sample(src), camera.sample(src)
-camera.seed(5)
-again = camera.sample(src)
-float(first.x_hat), float(second.x_hat), float(again.x_hat)
-```
-
-An integer key gives the same draw every time:
+An integer key gives the same draw every time, and a different key gives a different draw:
 
 ```{code-cell} python
-float(camera.sample(src, key=7).x_hat), float(camera.sample(src, key=7).x_hat)
+float(camera.sample(src, key=7).x_hat), float(camera.sample(src, key=7).x_hat), float(camera.sample(src, key=8).x_hat)
 ```
 
 ## Evaluating the likelihood

@@ -143,11 +143,15 @@ spin_model.sample({"masses": masses, "hyper": hyper}, 0).batch_shape
 
 `log_prob` is another name for `logpdf`, as in NumPyro. Keyword arguments that are not condition
 names are passed unchanged to `sample_single` and `logpdf_single`, so the single methods can take
-settings as extra keywords. The `key=` argument behaves as it does for
-[measurement processes](measurement-processes.md#simulating-data): without it, the distribution
-uses its own key, `spin_model.key`, and advances it on every call.
+settings as extra keywords. The `key=` argument is required, as for
+[measurement processes](measurement-processes.md#simulating-data); a distribution stores no random
+state.
 
 ## Batching
+
+When the inputs have named batch axes, they align by name: same names pair, different names
+give every combination, and a missing axis is shared. [Named axes](named-axes.md) describes this,
+and it is the recommended way to batch. The rules in this section apply to batches without names.
 
 `sample` and `logpdf` apply the single methods to every element of a batch, following these
 rules:
@@ -219,7 +223,53 @@ fixed = given_masses.condition(hyper=hyper)
 fixed.sample(key=3, N=2).batch_shape, fixed.logpdf(spins).shape
 ```
 
-A bound distribution has its own key, split from the parent's when it is made.
+Binding only records the values, like `functools.partial`. It draws nothing, evaluates nothing
+and uses no randomness, so `spin_model.condition(...).logpdf(x)` and `spin_model.logpdf(x, ...)`
+give the same result.
+
+## Distributions as JAX values
+
+Distributions are immutable JAX pytrees. A field holding an array, a parameter object, a
+`NamedArray`, another distribution or a NumPyro distribution is a leaf that JAX traces; any other
+field, such as a Python number, a string or a function, is fixed configuration. Write fields that
+should change from call to call as `jnp` arrays. Because bound values are leaves, a function of
+the hyperparameters can be compiled once and called with new values without recompiling:
+
+```{code-cell} python
+@jax.jit
+def total_log_density(hyper):
+    return spin_model.condition(hyper=hyper).logpdf(spins, masses=masses).sum()
+
+total_log_density(hyper), jax.grad(total_log_density)(hyper).mu_chi
+```
+
+Do not assign to the attributes of a distribution after making it; make a new one instead.
+
+## Distribution-valued functions
+
+Sometimes the natural way to write a conditional distribution is a function that returns ONE
+distribution for ONE set of conditions. `ai.conditional_distribution` turns such a function into a
+conditional distribution, taking its sampling and density from the distribution the function
+returns:
+
+```{code-cell} python
+def spins_given(masses, hyper):
+    """Given ONE set of masses and ONE hyperparameter configuration, return ONE distribution."""
+    return spin_model.condition(masses=masses, hyper=hyper)
+
+spins_fn = ai.conditional_distribution(
+    spins_given, given={"masses": Masses, "hyper": Hyper}, returns=Spins
+)
+bool(jnp.allclose(
+    spins_fn.logpdf(spins, masses=masses, hyper=hyper),
+    spin_model.logpdf(spins, masses=masses, hyper=hyper),
+))
+```
+
+The function may return an astroinfer distribution with no free conditions or a NumPyro
+distribution. It is fixed configuration of the result, so it should not capture batched arrays
+from the surrounding code; pass those as conditions, so that they are batched and aligned like
+any other input.
 
 ## Structured distributions
 

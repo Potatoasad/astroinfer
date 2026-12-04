@@ -9,10 +9,21 @@ unbatched law:
 
 where the arguments follow the schema of each type (see
 :mod:`astroinfer.distributions.schema`); mapping parts arrive as keywords.
-The base class batches them, owns a JAX key, binds conditions
-(``.condition``) and draws the notebook display.
+The base class batches them through ``ai.map``, binds conditions
+(``.condition``) and draws the notebook display. Randomness is always
+explicit: ``sample`` takes a key, and nothing stores one.
 
-Batching rule: an argument is batched if it is a ``Parameters`` instance
+Distributions are immutable JAX pytrees. Fields holding arrays, parameter
+dataclasses, NamedArrays, other distributions or NumPyro distributions are
+dynamic leaves; every other field (numbers, strings, callables, types) is
+static configuration. Pass ``jnp`` arrays for values that should be traced.
+
+Batching rule with named axes: same names pair, different names cross,
+missing axes are shared (see :mod:`astroinfer.axes`). A distribution may
+itself carry batch axes (for example one returned by ``ai.map``); its
+methods then map over them too.
+
+Batching rule without names: an argument is batched if it is a ``Parameters`` instance
 (dicts and DataFrames are first coerced for arguments declared with a
 parameter type). Every other argument, such as a float, a plain array or a
 dict of hyperparameters, reaches every single call whole. Conditions
@@ -29,6 +40,7 @@ from math import prod
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from ..display import (
@@ -43,10 +55,6 @@ from ..display import (
 from .. import axes as _axes
 from ..parameters import Parameters
 from .schema import Schema, batch_shape
-
-
-def _default_key():
-    return jax.random.key(0)
 
 
 def _vmapped(fn, batch_shape, in_axes=0):
@@ -161,10 +169,136 @@ def over_batch(fn, values, shape, keys=None, sample_axes=()):
     return _vmapped(f, shape)(tuple(values[i] for i in idx), keys)
 
 
+# ============================================================
+# Distributions as pytrees
+# ============================================================
+
+class _Static:
+    """A static field value, compared by equality when possible, else identity."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __hash__(self):
+        try:
+            return hash(self.value)
+        except TypeError:
+            return id(self.value)
+
+    def __eq__(self, other):
+        if not isinstance(other, _Static):
+            return NotImplemented
+        if self.value is other.value:
+            return True
+        try:
+            return bool(self.value == other.value)
+        except Exception:  # noqa: BLE001 - arrays, unhashables
+            return False
+
+
+def _is_dynamic(value):
+    """True for values that hold numbers a JAX transformation should see."""
+    from numpyro.distributions import Distribution as _NumPyroDistribution
+
+    if isinstance(value, (jax.Array, np.ndarray, np.generic)):
+        return True
+    if _axes.is_unit(value) or isinstance(value, _NumPyroDistribution):
+        return True
+    if isinstance(value, (tuple, list, dict)):
+        leaves = jax.tree_util.tree_leaves(value, is_leaf=_axes.is_unit)
+        return any(_is_dynamic(v) for v in leaves)
+    return False
+
+
+def _refers_to(value, obj, depth=0):
+    """True if ``value`` contains ``obj`` itself (a cache pointing back)."""
+    if value is obj:
+        return True
+    if depth > 6:
+        return False
+    if isinstance(value, (tuple, list)):
+        return any(_refers_to(v, obj, depth + 1) for v in value)
+    if isinstance(value, dict):
+        return any(_refers_to(v, obj, depth + 1) for v in value.values())
+    return False
+
+
+def _flatten_distribution(obj):
+    """
+    Dynamic fields become children; the rest are static. Attributes that
+    contain the object itself (derived caches such as a structured
+    distribution's unit records) are static too.
+    """
+    d = obj.__dict__
+    names = sorted(d)
+    dyn = tuple(
+        n for n in names if _is_dynamic(d[n]) and not _refers_to(d[n], obj)
+    )
+    static = tuple((n, _Static(d[n])) for n in names if n not in dyn)
+    return tuple(d[n] for n in dyn), (dyn, static)
+
+
+def _unflatten_distribution(cls, aux, children):
+    dyn, static = aux
+    obj = object.__new__(cls)
+    for n, v in static:
+        obj.__dict__[n] = v.value
+    for n, v in zip(dyn, children):
+        obj.__dict__[n] = v
+    return obj
+
+
+def _register(cls):
+    jax.tree_util.register_pytree_node(
+        cls,
+        _flatten_distribution,
+        lambda aux, children: _unflatten_distribution(cls, aux, children),
+    )
+
+
+def _is_array(x):
+    return isinstance(x, (jax.Array, np.ndarray, np.generic))
+
+
 def _any_named(values):
     """True if any value has named batch axes."""
     return any(
         _axes.is_unit(v) and (_axes.layout_of(v) or _axes.AxisLayout()).ndim
+        for v in values
+    )
+
+
+def _split_context(context):
+    """``(shared, named)``: context values with named batch axes are aligned."""
+    named = {k: v for k, v in context.items() if _any_named((v,))}
+    shared = {k: v for k, v in context.items() if k not in named}
+    return shared, named
+
+
+def _named_union(values, what):
+    """Union of the named layouts of ``values``; unnamed batched values raise."""
+    layouts = []
+    for v in values:
+        lay = _axes.layout_of(v)
+        if lay is None:
+            raise _axes.AxisError(
+                f"Cannot {what} with both named and unnamed batched inputs; "
+                "name the unnamed axes with ai.with_axes"
+            )
+        layouts.append(lay)
+    return _axes.AxisLayout.union(*layouts, what=what)
+
+
+def _positional_names(shape, prefix="__pos"):
+    return tuple(f"{prefix}{k}" for k in range(len(shape)))
+
+
+def _name_positional(values, names):
+    """Give batched Parameters (already broadcast to ``names``) private names."""
+    return tuple(
+        v._with_names(names) if isinstance(v, Parameters) and v.batch_shape else v
         for v in values
     )
 
@@ -204,21 +338,16 @@ class ConditionalDistribution(RichDisplay):
                                        set of conditions
 
     The base class provides the batched ``sample``, ``logpdf`` (also
-    ``log_prob``), ``derived_parameters`` and ``condition``, owns a JAX key
-    and draws the notebook display. Extra keyword arguments that are not
-    schema names are forwarded unchanged (not batched) to the single
-    methods as context.
+    ``log_prob``), ``derived_parameters`` and ``condition``, and draws the
+    notebook display. Extra keyword arguments that are not schema names are
+    forwarded to the single methods as context: shared by every element,
+    unless they have named batch axes, in which case they are aligned like
+    the conditions.
 
-    Every instance carries a JAX key, ``self.key`` (default
-    ``jax.random.key(0)``; keyword-only, so dataclass subclasses may declare
-    non-default fields). ``sample`` without a key splits it and stores the
-    new key, so repeated calls give fresh draws; ``sample(..., key)`` uses
-    the given key and leaves ``self.key`` untouched.
+    Instances are immutable JAX pytrees (see the module docstring); do not
+    assign to their attributes after construction. ``sample`` always takes
+    an explicit key.
     """
-
-    key: Any = field(
-        default_factory=_default_key, kw_only=True, repr=False, compare=False
-    )
 
     data_type = None
     parameter_type = None
@@ -234,6 +363,7 @@ class ConditionalDistribution(RichDisplay):
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
+        _register(cls)
         try:
             out, cond = cls._output_type(cls), cls._condition_type(cls)
         except AttributeError:  # types that live on the instance
@@ -286,26 +416,144 @@ class ConditionalDistribution(RichDisplay):
     # Keys
     # ========================================================
 
-    def seed(self, seed: int):
-        """Reset the internal key to ``jax.random.key(seed)``."""
-        self.key = jax.random.key(int(seed))
-
-    def _next_key(self):
-        """Split the internal key: store one half, return the other."""
-        # Subclasses with their own __init__ may skip the dataclass one.
-        if "key" not in self.__dict__:
-            self.key = _default_key()
-        self.key, sub = jax.random.split(self.key)
-        return sub
-
-    def _resolve_key(self, key):
+    @staticmethod
+    def _resolve_key(key):
         if key is None:
-            return self._next_key()
+            raise TypeError(
+                "sample needs an explicit key: pass key=0 (an int seed) or a "
+                "jax.random.key"
+            )
         if isinstance(key, np.random.Generator):
             return jax.random.key(int(key.integers(0, 2**31)))
         if isinstance(key, (int, np.integer)):
             return jax.random.key(int(key))
         return key
+
+    # ========================================================
+    # Batch axes of the distribution itself
+    # ========================================================
+
+    @property
+    def batch_layout(self):
+        """``AxisLayout`` of this object's batch axes (empty for ONE distribution)."""
+        return self._ai_layout()
+
+    @property
+    def batch_axes(self):
+        return self._ai_layout().names
+
+    @property
+    def batch_shape(self):
+        return self._ai_layout().shape
+
+    @property
+    def batch_sizes(self):
+        return self._ai_layout().sizes
+
+    def _explicit_layout(self):
+        return self.__dict__.get("_axes") or _axes.AxisLayout()
+
+    def _dynamic_units(self):
+        children, _ = _flatten_distribution(self)
+        flat = jax.tree_util.tree_leaves(children, is_leaf=_axes.is_unit)
+        return [x for x in flat if _axes.is_unit(x)]
+
+    def _ai_layout(self):
+        layouts = [self._explicit_layout()]
+        for u in self._dynamic_units():
+            lay = u._ai_layout()
+            if lay is not None:
+                layouts.append(lay)
+        return _axes.AxisLayout.union(*layouts, what=type(self).__name__)
+
+    def _ai_batch_shape(self):
+        return self._ai_layout().shape
+
+    def _rebuild_children(self, fn_unit, fn_leaf, explicit):
+        """A copy with each dynamic unit and raw array leaf replaced, and
+        explicit axes ``explicit`` (None removes them)."""
+        children, (dyn, static) = _flatten_distribution(self)
+        new = []
+        for child in children:
+            flat, td = jax.tree_util.tree_flatten(child, is_leaf=_axes.is_unit)
+            new.append(td.unflatten([
+                fn_unit(x) if _axes.is_unit(x) else fn_leaf(x) for x in flat
+            ]))
+        static = tuple((n, v) for n, v in static if n != "_axes")
+        if explicit is not None and explicit.ndim:
+            static = static + (("_axes", _Static(explicit)),)
+        return _unflatten_distribution(type(self), (dyn, static), new)
+
+    def _ai_strip(self, names):
+        explicit = self._explicit_layout().names
+        leaf_names = []
+
+        def unit(x):
+            lay = x._ai_layout()
+            if lay is None or not lay.ndim:
+                leaf_names.extend([()] * len(jax.tree_util.tree_leaves(x)))
+                return x
+            stripped, ln = x._ai_strip(lay.names)
+            leaf_names.extend(ln)
+            return stripped
+
+        def leaf(x):
+            ok = _is_array(x) and np.ndim(x) >= len(explicit)
+            leaf_names.append(explicit if ok else ())
+            return x
+
+        return self._rebuild_children(unit, leaf, None), leaf_names
+
+    def _ai_restore(self, outer):
+        own = self._explicit_layout()
+        overlap = set(own.names) & set(outer.names)
+        if overlap:
+            raise _axes.AxisError(
+                f"A mapped function returned a distribution with axes "
+                f"{sorted(overlap)} that are also mapped axes; rename them"
+            )
+        explicit = _axes.AxisLayout(outer.names + own.names, outer.shape + own.shape)
+        return self._rebuild_children(
+            lambda x: x._ai_restore(outer), lambda x: x, explicit
+        )
+
+    def _ai_with_axes(self, axes):
+        if axes is None:
+            return self._rebuild_children(
+                lambda x: _axes.with_axes(x, None), lambda x: x, None
+            )
+        if self._dynamic_units() and any(
+            (u._ai_layout() or _axes.AxisLayout()).ndim for u in self._dynamic_units()
+        ):
+            raise _axes.AxisError(
+                f"{type(self).__name__} holds objects with named axes; rename "
+                "those objects instead"
+            )
+        leaves = [x for x in jax.tree_util.tree_leaves(self) if _is_array(x)]
+        if not leaves:
+            raise _axes.AxisError(f"{type(self).__name__} has no arrays to batch")
+        shape = tuple(np.shape(leaves[0])[:len(axes)])
+        for x in leaves:
+            if tuple(np.shape(x)[:len(axes)]) != shape or len(shape) != len(axes):
+                raise _axes.AxisError(
+                    f"Every array of {type(self).__name__} must lead with the "
+                    f"batch axes {axes}; got shapes "
+                    f"{[np.shape(v) for v in leaves]}"
+                )
+        return self._rebuild_children(
+            lambda x: x, lambda x: x, _axes.AxisLayout(axes, shape)
+        )
+
+    @classmethod
+    def _ai_stack(cls, objects, axis):
+        layouts = [o._ai_layout() for o in objects]
+        _axes.AxisLayout.union(*layouts, what="stack")
+        if axis in layouts[0]:
+            raise _axes.AxisError(f"stack: axis {axis!r} already exists")
+        stacked = jax.tree_util.tree_map(
+            lambda *xs: jnp.stack(jnp.broadcast_arrays(*xs)), *objects
+        )
+        return stacked._ai_restore(_axes.AxisLayout((axis,), (len(objects),)))
 
     @staticmethod
     def _split_key(rest, key):
@@ -329,10 +577,9 @@ class ConditionalDistribution(RichDisplay):
         positional argument after them is the key.
 
         key:
-            None (default): use the internal key, ``self.key``, and advance
-            it, so every call draws fresh values.
-            JAX key, int seed, or ``np.random.Generator``: use it as given;
-            ``self.key`` is not changed.
+            Required: a JAX key, an int seed or an ``np.random.Generator``.
+            Every batch element gets its own key, derived deterministically
+            from this one.
 
         N:
             None, an int or a tuple of ints. The output batch shape is the
@@ -352,59 +599,49 @@ class ConditionalDistribution(RichDisplay):
     def _sample(self, conds, key, N, context, axis=None):
         rng = self._resolve_key(key)
         schema = self._condition_schema()
-        conds = self._coerce_conditions(conds)
-        if axis is not None or _any_named(conds):
-            return self._sample_named(conds, rng, N, context, axis)
-        shape, axes = broadcast_batch(conds), sample_shape(N)
-        full = shape + axes
-        keys = (
-            jax.random.split(rng, prod(full)).reshape(full + rng.shape)
-            if full else rng
-        )
+        conds = tuple(self._coerce_conditions(conds))
+        shared, named_ctx = _split_context(context)
 
-        def one(values, k):
+        def one(me, k, values, ctx):
             return call_sample_single(
-                self.sample_single, schema, self._single_conditions(values),
-                k, **context,
+                me.sample_single, schema, me._single_conditions(values),
+                k, **shared, **ctx,
             )
 
-        return over_batch(one, broadcast_values(conds, shape), shape, keys, axes)
-
-    def _sample_named(self, conds, rng, N, context, axis):
-        """Sampling over named condition axes, plus a named sample axis."""
-        schema = self._condition_schema()
-        layout = _axes.AxisLayout.union(
-            *(_axes.layout_of(c) for c in conds if _axes.layout_of(c) is not None)
-        )
-        if any(_axes.layout_of(c) is None for c in conds):
-            raise _axes.AxisError(
-                "Cannot sample with both named and unnamed batched conditions; "
-                "name the unnamed axes with ai.with_axes"
-            )
-        if N is not None:
-            if axis is None:
-                raise _axes.AxisError(
-                    "Conditions have named axes, so name the sample axis too: "
-                    "sample(..., N=n, axis='draw')"
+        if axis is not None or _any_named((self,) + conds + tuple(named_ctx.values())):
+            layout = _named_union((self,) + conds + tuple(named_ctx.values()), "sample")
+            if N is not None:
+                if axis is None:
+                    raise _axes.AxisError(
+                        "The inputs have named axes, so name the sample axis "
+                        "too: sample(..., N=n, axis='draw')"
+                    )
+                if not isinstance(N, (int, np.integer)) or N < 1:
+                    raise ValueError(
+                        "With a named sample axis, N must be a positive integer"
+                    )
+                if axis in layout:
+                    raise _axes.AxisError(
+                        f"Sample axis {axis!r} is already an axis of the inputs"
+                    )
+                layout = _axes.AxisLayout(
+                    layout.names + (axis,), layout.shape + (int(N),)
                 )
-            if not isinstance(N, (int, np.integer)) or N < 1:
-                raise ValueError("With a named sample axis, N must be a positive integer")
-            if axis in layout:
-                raise _axes.AxisError(
-                    f"Sample axis {axis!r} is already an axis of the conditions"
-                )
-            layout = _axes.AxisLayout(layout.names + (axis,), layout.shape + (int(N),))
-        elif axis is not None:
-            raise ValueError("axis names the sample axis created by N; give N too")
-        keys = _named_keys(rng, layout)
+            elif axis is not None:
+                raise ValueError("axis names the sample axis made by N; give N too")
+            keys = _named_keys(rng, layout)
+            return _axes.map(one, self, keys, conds, named_ctx)
 
-        def one(k, *values):
-            return call_sample_single(
-                self.sample_single, schema, self._single_conditions(values),
-                k, **context,
-            )
-
-        return _axes.map(one, keys, *conds)
+        # Without names: conditions broadcast as in NumPy, and the sample
+        # axes N follow them. Private axis names carry this through ai.map.
+        shape, extra = broadcast_batch(conds), sample_shape(N)
+        full = shape + extra
+        if not full:
+            return one(self, rng, conds, {})
+        names = _positional_names(full)
+        conds = _name_positional(broadcast_values(conds, shape), names[:len(shape)])
+        keys = _named_keys(rng, _axes.AxisLayout(names, full))
+        return _axes._map(one, (self, keys, conds, {}), {}, positional_output=True)
 
     def logpdf(self, *args, outer=False, **kwargs):
         """
@@ -425,42 +662,48 @@ class ConditionalDistribution(RichDisplay):
             raise TypeError(
                 f"logpdf got {len(rest)} unexpected positional argument(s)"
             )
-        return self._evaluate(self.logpdf_single, data, conds, context, outer=outer)
+        return self._evaluate("logpdf_single", data, conds, context, outer=outer)
 
     def log_prob(self, *args, **kwargs):
         """Another name for ``logpdf``."""
         return self.logpdf(*args, **kwargs)
 
     def _evaluate(self, fn, data, conds, context, *, outer=False):
-        """``fn(*data, *conds, **context)`` over the combined batch shape."""
+        """``fn(*data, *conds, **context)`` over the combined batch axes.
+
+        ``fn`` is a method name or an unbound method; it is called on each
+        element of a batched distribution.
+        """
         out, cond = self._output_schema(), self._condition_schema()
-        data, conds = out.coerce(data), self._coerce_conditions(conds)
+        data = tuple(out.coerce(data))
+        conds = tuple(self._coerce_conditions(conds))
+        shared, named_ctx = _split_context(context)
+        name = fn if isinstance(fn, str) else fn.__name__
         n = len(data)
-        if _any_named(data + conds):
+
+        def one(me, values, ctx):
+            d_args, d_kwargs = out.arguments(values[:n])
+            c_args, c_kwargs = cond.arguments(me._single_conditions(values[n:]))
+            return getattr(me, name)(
+                *d_args, *c_args, **d_kwargs, **c_kwargs, **shared, **ctx
+            )
+
+        inputs = (self,) + data + conds + tuple(named_ctx.values())
+        if _any_named(inputs):
             if outer:
                 raise _axes.AxisError(
                     "outer=True is for unnamed batches; with named axes, "
                     "different names already give every combination"
                 )
+            _named_union(inputs, "evaluate")
+            return _axes.map(one, self, data + conds, named_ctx)
 
-            def named_one(*values):
-                d_args, d_kwargs = out.arguments(values[:n])
-                c_args, c_kwargs = cond.arguments(
-                    self._single_conditions(values[n:])
-                )
-                return fn(*d_args, *c_args, **d_kwargs, **c_kwargs, **context)
-
-            return _axes.map(named_one, *data, *conds)
         data, conds, shape = combine_batches(data, conds, outer=outer)
-
-        def one(values, _):
-            d_args, d_kwargs = out.arguments(values[:n])
-            c_args, c_kwargs = cond.arguments(
-                self._single_conditions(values[n:])
-            )
-            return fn(*d_args, *c_args, **d_kwargs, **c_kwargs, **context)
-
-        return over_batch(one, data + conds, shape)
+        if not shape:
+            return one(self, data + conds, {})
+        names = _positional_names(shape)
+        values = _name_positional(data + conds, names)
+        return _axes._map(one, (self, values, {}), {}, positional_output=True)
 
     def derived_parameters(self, *args, **kwargs):
         """
@@ -482,7 +725,7 @@ class ConditionalDistribution(RichDisplay):
                 f"derived_parameters got {len(rest)} unexpected positional "
                 "argument(s)"
             )
-        return self._evaluate(self.derived_parameters_single, (), conds, context)
+        return self._evaluate("derived_parameters_single", (), conds, context)
 
     def condition(self, *args, **kwargs):
         """
@@ -490,17 +733,16 @@ class ConditionalDistribution(RichDisplay):
 
         Takes the conditions as ``sample`` does. A mapping schema may be
         bound partially; the result is then conditional on the remaining
-        names. Other keywords are kept as context. The bound distribution
-        gets its own key, split from this one's.
+        names. Other keywords are kept as context. Conditioning only records
+        the values: it samples nothing, evaluates nothing and uses no
+        randomness, like ``functools.partial``.
         """
         values, context, rest = self._condition_schema().bind(
             args, kwargs, partial=True
         )
         if rest:
             raise TypeError("condition takes only the conditions")
-        return BoundConditionalDistribution(
-            self, values, context, key=self._next_key()
-        )
+        return BoundConditionalDistribution(self, values, context)
 
     # ========================================================
     # Rich notebook display
@@ -599,7 +841,7 @@ class ConditionalDistribution(RichDisplay):
         config = self._display_config()
         if config:
             lines.append(heading + kv_table(config))
-        elif shown := [f for f in fields(self) if f.name != "key"]:
+        elif shown := [f for f in fields(self)]:
             lines.append(heading)
             for f in shown:
                 lines.append(
@@ -612,6 +854,9 @@ class ConditionalDistribution(RichDisplay):
         return "".join(lines)
 
 
+_register(ConditionalDistribution)
+
+
 @dataclass(eq=False)
 class BoundConditionalDistribution(ConditionalDistribution):
     """
@@ -622,7 +867,6 @@ class BoundConditionalDistribution(ConditionalDistribution):
     for a mapping schema. The remaining names of a partially bound mapping
     schema are the conditions of this distribution. Calls go through the
     parent's public methods, so overrides of its batched methods apply.
-    The bound distribution has its own key.
     """
 
     parent: Any
@@ -682,6 +926,44 @@ class BoundConditionalDistribution(ConditionalDistribution):
         return self.parent.logpdf(
             *d_args, *c_args, **extra,
             **d_kwargs, **c_kwargs, **self.context, **context,
+        )
+
+    def _parent_values(self, free):
+        """The parent's condition values for one element, in its schema order."""
+        schema = self.parent._condition_schema()
+        if isinstance(self.bound, dict):
+            names = self._condition_schema().names
+            merged = {**self.bound, **dict(zip(names, free))}
+            return tuple(merged[n] for n in schema.names)
+        return tuple(self.bound)
+
+    def sample_single(self, *args, key, **kwargs):
+        """ONE draw from the parent with the bound values (which must be ONE each)."""
+        free, context, rest = self._condition_schema().bind(args, kwargs)
+        if rest:
+            raise TypeError("sample_single takes the free conditions and key=")
+        parent = self.parent
+        values = parent._single_conditions(
+            tuple(parent._coerce_conditions(self._parent_values(free)))
+        )
+        return call_sample_single(
+            parent.sample_single, parent._condition_schema(), values, key,
+            **self.context, **context,
+        )
+
+    def logpdf_single(self, *args, **kwargs):
+        """ONE log density from the parent with the bound values."""
+        out = self._output_schema()
+        data, kwargs, args = out.bind(args, kwargs)
+        free, context, rest = self._condition_schema().bind(args, kwargs)
+        parent = self.parent
+        values = parent._single_conditions(
+            tuple(parent._coerce_conditions(self._parent_values(free)))
+        )
+        d_args, d_kwargs = out.arguments(data)
+        c_args, c_kwargs = parent._condition_schema().arguments(values)
+        return parent.logpdf_single(
+            *d_args, *c_args, **d_kwargs, **c_kwargs, **self.context, **context
         )
 
     def derived_parameters(self, *args, **kwargs):

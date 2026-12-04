@@ -184,26 +184,43 @@ def _leaf_rank(x):
     return jnp.ndim(x) if isinstance(x, (Number, np.ndarray, np.generic, jax.Array)) else 0
 
 
-def _prepare_leaf(leaf, leaf_names, union):
-    """``(array, names)``: leaf with broadcast length-1 axes removed and the
-    remaining leading named axes in the order of ``union``."""
+def _prepare_leaf(leaf, leaf_names, union, mapped):
+    """
+    ``(array, names)`` for one leaf: broadcast length-1 axes among ``mapped``
+    removed, then the mapped axes first in the order of ``union``, then the
+    others in their own order.
+    """
     if not leaf_names:
         return leaf, ()
     leaf = jnp.asarray(leaf)
-    k = len(leaf_names)
     squeeze = tuple(
         i for i, n in enumerate(leaf_names)
-        if leaf.shape[i] == 1 and union.size(n) != 1
+        if n in mapped and leaf.shape[i] == 1 and union.size(n) != 1
     )
     if squeeze:
         leaf = jnp.squeeze(leaf, axis=squeeze)
         leaf_names = tuple(n for i, n in enumerate(leaf_names) if i not in squeeze)
-        k = len(leaf_names)
-    order = sorted(range(k), key=lambda i: union.index(leaf_names[i]))
+    k = len(leaf_names)
+    first = sorted(
+        (i for i in range(k) if leaf_names[i] in mapped),
+        key=lambda i: union.index(leaf_names[i]),
+    )
+    order = first + [i for i in range(k) if leaf_names[i] not in mapped]
     if order != list(range(k)):
         leaf = jnp.transpose(leaf, tuple(order) + tuple(range(k, leaf.ndim)))
         leaf_names = tuple(leaf_names[i] for i in order)
     return leaf, leaf_names
+
+
+class _Const:
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+
+def _is_array_leaf(x):
+    return isinstance(x, (Number, np.ndarray, np.generic, jax.Array))
 
 
 # ============================================================
@@ -216,22 +233,38 @@ def map(fn, *args, **kwargs):
     possibly batched arguments, evaluate the function over their aligned
     external batch axes and return the batched result.
 
-    Batched arguments are parameter dataclasses and NamedArrays (and other
-    objects implementing the alignment protocol), anywhere inside the
-    positional and keyword arguments. Each call of ``fn`` receives one
-    element of each: a parameter dataclass without batch axes, or the
-    array of a NamedArray's unnamed trailing axes. Everything else (Python
-    numbers, raw arrays, unbatched objects, callables) is shared by every
-    call unchanged; raw arrays are never mapped.
+    Batched arguments are parameter dataclasses, NamedArrays and batched
+    distributions (and other objects implementing the alignment protocol),
+    anywhere inside the positional and keyword arguments. Each call of
+    ``fn`` receives one element of each: an object without batch axes, or
+    the array of a NamedArray's unnamed trailing axes. Everything else
+    (Python numbers, raw arrays, unbatched objects, callables) is shared by
+    every call unchanged; raw arrays are never mapped.
 
     The result has the aligned axes leading every output: arrays become
-    NamedArrays, and returned NamedArrays or parameter dataclasses keep
-    their own axes after the mapped ones. Without batched arguments, ``fn``
-    is called once and its result returned unchanged.
+    NamedArrays, and returned NamedArrays, parameter dataclasses and
+    distributions keep their own axes after the mapped ones. Without
+    batched arguments, ``fn`` is called once and its result returned
+    unchanged.
 
     When no argument has axis names, batched parameter dataclasses
     broadcast positionally as in NumPy and the result carries no names.
     Mixing named and unnamed batched arguments is an error.
+    """
+    return _map(fn, args, kwargs)
+
+
+def _map(fn, args, kwargs, *, only=None, inner_names=True, positional_output=False):
+    """
+    The engine behind ``map``.
+
+    only:
+        Map over these axes only (None: every axis). Objects keep their
+        other axes; inside ``fn`` they still carry those names unless
+        ``inner_names`` is False.
+    positional_output:
+        Return the vmapped result without naming its axes (for callers that
+        use private axis names to express positional batching).
     """
     # Keyword values are flattened in the order given, not sorted by name,
     # so the output axes follow the order the caller wrote.
@@ -267,14 +300,18 @@ def map(fn, *args, **kwargs):
         unit_names = {
             i: temp[len(temp) - len(flat[i]._ai_batch_shape()):] for i in unnamed
         }
+        inner_names = False
     else:
         union = AxisLayout.union(*(layouts[i] for i in named))
         unit_names = {i: layouts[i].names for i in named}
 
-    mapped = sorted(unit_names)
-    pieces = {}            # unit index -> (stripped treedef, leaf slice)
+    mapped = union if only is None else union.select([n for n in union.names if n in only])
+    if not mapped.ndim:
+        return fn(*args, **kwargs)
+
+    pieces = {}            # unit index -> (stripped treedef, leaf slice, remaining names)
     leaves, leaf_names = [], []
-    for i in mapped:
+    for i in sorted(unit_names):
         stripped, names_per_leaf = flat[i]._ai_strip(unit_names[i])
         ls, td = jax.tree_util.tree_flatten(stripped)
         if len(ls) != len(names_per_leaf):
@@ -282,26 +319,40 @@ def map(fn, *args, **kwargs):
                 f"{type(flat[i]).__name__} reported {len(names_per_leaf)} leaf "
                 f"layouts for {len(ls)} leaves"
             )
-        start = len(leaves)
+        # Array leaves go through vmap; anything else (a callable inside a
+        # distribution, say) is passed unchanged by closure.
+        slots = []
         for leaf, ln in zip(ls, names_per_leaf):
-            leaf, ln = _prepare_leaf(leaf, ln, union)
-            leaves.append(leaf)
-            leaf_names.append(ln)
-        pieces[i] = (td, slice(start, len(leaves)))
+            if _is_array_leaf(leaf):
+                leaf, ln = _prepare_leaf(leaf, ln, union, mapped)
+                slots.append(len(leaves))
+                leaves.append(leaf)
+                leaf_names.append(ln)
+            else:
+                slots.append(_Const(leaf))
+        remaining = tuple(n for n in unit_names[i] if n not in mapped)
+        pieces[i] = (td, slots, remaining if inner_names else ())
 
     def body(*mapped_leaves):
         values = list(flat)
-        for i, (td, sl) in pieces.items():
-            values[i] = td.unflatten(mapped_leaves[sl])
+        for i, (td, slots, remaining) in pieces.items():
+            obj = td.unflatten([
+                s.value if isinstance(s, _Const) else mapped_leaves[s] for s in slots
+            ])
+            if remaining:
+                obj = with_axes(obj, remaining)
+            values[i] = obj
         a, k = treedef.unflatten(values)
         return fn(*a, **dict(zip(keys, k)))
 
     f = body
-    for name in reversed(union.names):
+    for name in reversed(mapped.names):
         in_axes = tuple(0 if name in ln else None for ln in leaf_names)
         f = jax.vmap(f, in_axes=in_axes)
     out = f(*leaves)
 
+    if positional_output:
+        return out
     if positional:
         def check(x):
             if is_unit(x) and (x._ai_layout() or AxisLayout()).ndim:
@@ -312,7 +363,7 @@ def map(fn, *args, **kwargs):
             return x
         jax.tree_util.tree_map(check, out, is_leaf=is_unit)
         return out
-    return restore(out, union)
+    return restore(out, mapped)
 
 
 def restore(out, outer: AxisLayout):

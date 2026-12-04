@@ -139,27 +139,22 @@ class BatchedPeak:
 BatchedPeak(centre=jnp.array([-0.5, 0.0, 0.5]), width=0.3).profile(grid).shape
 ```
 
-## `sample` without a key gives different noise every time
+## `sample` needs a key
 
-Calling `sample` twice with the same parameters gives two different measurements:
+Distributions and measurement processes store no random state, so `sample` without a key is an
+error:
 
 ```{code-cell} python
-float(camera.sample(src).x_hat), float(camera.sample(src).x_hat)
+:tags: [raises-exception]
+
+camera.sample(src)
 ```
 
-Without `key=`, a measurement process uses a JAX key that it stores in `camera.key` and advances
-it on every call. Pass `key=` for a reproducible draw, which leaves the stored key alone, or reset
-the stored key with `seed`:
+Passing the same key twice gives the same measurement. For fresh noise, pass a fresh key, for
+example by splitting one with `jax.random.split`:
 
 ```{code-cell} python
 float(camera.sample(src, key=3).x_hat), float(camera.sample(src, key=3).x_hat)
-```
-
-```{code-cell} python
-camera.seed(0)
-first = float(camera.sample(src).x_hat)
-camera.seed(0)
-first == float(camera.sample(src).x_hat)
 ```
 
 ## `logpdf` broadcasts batch shapes; it does not pair every combination
