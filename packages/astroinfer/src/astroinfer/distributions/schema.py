@@ -54,6 +54,17 @@ class Schema:
             return cls("tuple", t)
         return cls("single", (t,))
 
+    def __eq__(self, other):
+        if not isinstance(other, Schema):
+            return NotImplemented
+        return (self.kind, self.types, self.names) == (other.kind, other.types, other.names)
+
+    def __hash__(self):
+        try:
+            return hash((self.kind, self.types, self.names))
+        except TypeError:
+            return hash((self.kind, self.names))
+
     def __repr__(self):
         if self.kind == "mapping":
             return f"Schema(mapping, {dict(zip(self.names, self.types))})"

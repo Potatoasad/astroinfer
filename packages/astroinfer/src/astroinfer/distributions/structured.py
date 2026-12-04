@@ -168,6 +168,36 @@ class Joint(Block):
         return "(" + ", ".join(self.names) + ")"
 
 
+def _register_field(cls, dynamic, static=()):
+    """Field records are pytrees: their distributions and values are traced."""
+    def flatten(rec):
+        children = tuple(getattr(rec, n) for n in dynamic)
+        aux = tuple(
+            tuple(v) if isinstance(v, list) else v
+            for v in (getattr(rec, n) for n in static)
+        )
+        return children, aux
+
+    def unflatten(aux, children):
+        rec = object.__new__(cls)
+        for n, v in zip(dynamic, children):
+            rec.__dict__[n] = v
+        for n, v in zip(static, aux):
+            rec.__dict__[n] = list(v) if n == "on" else v
+        return rec
+
+    jax.tree_util.register_pytree_node(cls, flatten, unflatten)
+
+
+_register_field(NumPyroLeaf, ("distribution",))
+_register_field(CallableLeaf, (), ("fn",))
+_register_field(ConditionalLeaf, (), ("fn", "on"))
+_register_field(Fixed, ("value",))
+_register_field(Nested, ("distribution",))
+_register_field(Block, ("distribution",))
+_register_field(Joint, ("distribution",), ("names",))
+
+
 def _joint_type(data_type, names):
     """A parameter dataclass holding the fields ``names`` of ``data_type``."""
     from ..parameters import parameter, parameter_dataclass
@@ -497,16 +527,8 @@ class StructuredDistribution(ConditionalDistribution):
         self.check_fixed = bool(check_fixed)
         # Tuple keys are stored by their label, so that every dictionary
         # held here has string keys (JAX sorts them when flattening).
-        self._supplied = {k: v for k, v in fields.items() if not isinstance(k, tuple)}
-        self._joint_supplied = {
-            "(" + ", ".join(map(str, k)) + ")": v
-            for k, v in fields.items() if isinstance(k, tuple)
-        }
-        self._joint_keys = {
-            "(" + ", ".join(map(str, k)) + ")": k for k in fields if isinstance(k, tuple)
-        }
         self._explicit_order = None if order is None else list(order)
-        self.fields = self._make_fields(self._all_supplied())
+        self.fields = self._make_fields(dict(fields))
         self._adopted = None if parameter_type is not None else self._adopt()
         self._build()
 
@@ -515,8 +537,24 @@ class StructuredDistribution(ConditionalDistribution):
     # ========================================================
 
     def _all_supplied(self):
-        joints = {self._joint_keys[label]: v for label, v in self._joint_supplied.items()}
-        return {**self._supplied, **joints}
+        """The fields as ``distribution`` takes them, read from the records."""
+        out, seen = {}, set()
+        for name, rec in self.fields.items():
+            if isinstance(rec, Joint):
+                if id(rec) not in seen:
+                    seen.add(id(rec))
+                    out[rec.names] = rec.distribution.source
+            elif isinstance(rec, NumPyroLeaf):
+                out[name] = rec.distribution
+            elif isinstance(rec, CallableLeaf):
+                out[name] = rec.fn
+            elif isinstance(rec, ConditionalLeaf):
+                out[name] = rec
+            elif isinstance(rec, Fixed):
+                out[name] = rec.value
+            else:  # Nested, Block
+                out[name] = rec.distribution
+        return out
 
     def _where(self, name):
         return f"{self.data_type.__name__}.{name}"
@@ -784,6 +822,10 @@ class StructuredDistribution(ConditionalDistribution):
             self._order = self._sorted(self._default_order())
         else:
             self._order = self._check_order(self._explicit_order)
+        # Keep only the static structure of each unit: the records are read
+        # from the current fields (see _unit), so that traced values and new
+        # instances with equal structure compile the same way.
+        self._units = {p: u._replace(record=None, owner=None) for p, u in self._units.items()}
 
     def _sorted(self, order):
         """``order`` with every unit moved after the units it depends on."""
@@ -908,12 +950,27 @@ class StructuredDistribution(ConditionalDistribution):
         return self._unit(path).index
 
     def _unit(self, path):
+        """The unit at ``path``, with its record read from the current fields
+        (which may hold traced values inside ``ai.map``, ``jit`` or ``grad``)."""
         try:
-            return self._units[path]
+            u = self._units[path]
         except KeyError:
             raise KeyError(
                 f"{path!r} is not a random field of {self.data_type.__name__}"
             ) from None
+        return u._replace(record=self._record_at(path))
+
+    def _record_at(self, path):
+        """The field record at a unit path, found in the current fields."""
+        parts = path.split(".")
+        node = self
+        for part in parts[:-1]:
+            node = node.fields[part].distribution
+        last = parts[-1]
+        if last.startswith("("):
+            first = last[1:-1].split(",")[0].strip()
+            return node.fields[first]
+        return node.fields[last]
 
     def leaf_distribution(self, path, x, conditions=(), *, check=True):
         """
@@ -993,7 +1050,7 @@ class StructuredDistribution(ConditionalDistribution):
         """
         out = {}
         for path in self.random_paths():
-            u = self._units[path]
+            u = self._unit(path)
             rec = u.record
             if isinstance(rec, NumPyroLeaf):
                 out[path] = rec.distribution.support
@@ -1094,7 +1151,7 @@ class StructuredDistribution(ConditionalDistribution):
         conds = self._conditions(args, kwargs)
         x = dict(self._fixed)
         for path in self._order:
-            u = self._units[path]
+            u = self._unit(path)
             k = jax.random.fold_in(key, u.index)
             if isinstance(u.record, Block):
                 value = _block_call(
@@ -1112,7 +1169,7 @@ class StructuredDistribution(ConditionalDistribution):
         x = dict(self._fixed)
         total = 0.0
         for path in self._order:
-            u = self._units[path]
+            u = self._unit(path)
             v = self.unit_value(value, path)
             if isinstance(u.record, Block):
                 total = total + _block_call(
@@ -1136,7 +1193,7 @@ class StructuredDistribution(ConditionalDistribution):
 
         out = {}
         for path in self._order:
-            u = self._units[path]
+            u = self._unit(path)
             rec = u.record
             if isinstance(rec, Block):
                 d = rec.distribution
@@ -1190,7 +1247,7 @@ class StructuredDistribution(ConditionalDistribution):
             n = dims[path]
             piece = u[k:k + n]
             k += n
-            unit = self._units[path]
+            unit = self._unit(path)
             if isinstance(unit.record, Block):
                 value = _block_call(
                     unit.record.distribution, self._block_conditions(unit, conds),

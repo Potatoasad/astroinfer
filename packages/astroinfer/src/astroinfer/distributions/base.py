@@ -189,10 +189,7 @@ class _Static:
         self.value = value
 
     def __hash__(self):
-        try:
-            return hash(self.value)
-        except TypeError:
-            return id(self.value)
+        return _stable_hash(self.value)
 
     def __eq__(self, other):
         if not isinstance(other, _Static):
@@ -203,6 +200,25 @@ class _Static:
             return bool(self.value == other.value)
         except Exception:  # noqa: BLE001 - arrays, unhashables
             return False
+
+
+def _stable_hash(value, depth=0):
+    """A hash consistent with equality for nested static configuration:
+    containers hash by content, so equal configurations of two instances
+    hash alike (and jit does not recompile)."""
+    try:
+        return hash(value)
+    except TypeError:
+        pass
+    if depth > 8:
+        return hash(type(value).__name__)
+    if isinstance(value, dict):
+        return hash(tuple(sorted(
+            (repr(k), _stable_hash(v, depth + 1)) for k, v in value.items()
+        )))
+    if isinstance(value, (list, tuple)):
+        return hash(tuple(_stable_hash(v, depth + 1) for v in value))
+    return hash(type(value).__name__)
 
 
 def _is_dynamic(value):
