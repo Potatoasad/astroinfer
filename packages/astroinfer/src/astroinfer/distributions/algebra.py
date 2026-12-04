@@ -288,6 +288,8 @@ class ProductDistribution(ConditionalDistribution):
     ``jax.random.fold_in(key, i)``.
     """
 
+    _category = "Independent product"
+
     components: Any
 
     display_name = "Product"
@@ -460,6 +462,8 @@ class ProductMeasure(ConditionalDistribution):
     the kernel is a distribution. The product is normalized when both
     factors are.
     """
+
+    _category = "Product measure"
 
     outer: Any
     kernel: Any
@@ -659,6 +663,23 @@ class ProductMeasure(ConditionalDistribution):
             for label, c in items
         )
 
+    def _sector(self, label, m):
+        kind = getattr(m, "_sector_kind", lambda: "continuous")()
+        return f"{m._display_title()} ({kind})"
+
+    def _internal_layouts(self):
+        out = {"outer measure": self._sector("outer", self.outer)}
+        if self._mode == "function":
+            out["kernel"] = f"{_fn_name(self.kernel)} (a function of x)"
+        else:
+            out["kernel"] = self._sector("kernel", self.kernel)
+        return out
+
+    def _construction(self):
+        k = _fn_name(self.kernel) if self._mode == "function" else self.kernel._display_title()
+        return (f"Product of {self.outer._display_title()} and {k}, "
+                f"combined by {_fn_name(self.combine)}",)
+
     def _display_config(self):
         out = {
             "combine": _fn_name(self.combine),
@@ -794,6 +815,8 @@ class MixtureDistribution(ConditionalDistribution):
     with ``logsumexp``, so it is differentiable with respect to the
     weights, the logits and the conditions. A mixture has no transport.
     """
+
+    _category = "Mixture"
 
     components: Any
     weights: Any = None
@@ -1196,6 +1219,15 @@ class MixtureDistribution(ConditionalDistribution):
             )
         return _component_sections(self._items(), self._display_equations())
 
+    def _internal_layouts(self):
+        kind = "one batched distribution" if self._homogeneous else "listed components"
+        return {
+            "component axis": f"{self.axis} = {self._K}, consumed by the mixture ({kind})"
+        }
+
+    def _construction(self):
+        return (f"Mixture of {self._K} components along {self.axis!r}",)
+
     def _display_config(self):
         fn = self._weight_fn()
         name = "weights" if self.logits is None else "logits"
@@ -1208,7 +1240,7 @@ class MixtureDistribution(ConditionalDistribution):
                 shown = np.asarray(fn)
             except Exception:  # noqa: BLE001 - traced values
                 shown = "traced"
-        out = {"components": self._K, "component axis": self.axis, name: shown}
+        out = {name: shown}
         if self.support is not None:
             out["support"] = ", ".join(f"{p}: {v}" for p, v in self.support.items())
         return out

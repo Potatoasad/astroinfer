@@ -200,6 +200,8 @@ class JointFields(ConditionalDistribution):
         The conditions a callable source receives.
     """
 
+    _category = "Joint block"
+
     source: Any = None
     names: tuple = ()
     data_type: Any = None
@@ -447,6 +449,8 @@ class StructuredDistribution(ConditionalDistribution):
     (as ``Schema.bind`` returns it), and ``x`` a dictionary keyed by dotted
     paths from the root.
     """
+
+    _category = "Structured distribution"
 
     density_latex = r"\pi"
 

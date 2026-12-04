@@ -258,6 +258,8 @@ class PopulationModel(ConditionalDistribution):
     gradients for the whole batch.
     """
 
+    _category = "Population model"
+
     parameter_type = None
     hyperparameter_type = None
     differentiable_sample = True

@@ -48,6 +48,8 @@ class NumPyroDistribution(Distribution):
         are the shape of ONE value.
     """
 
+    _category = "NumPyro distribution"
+
     distribution: Any = None
     data_type = Any
 

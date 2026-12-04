@@ -182,6 +182,9 @@ Pre-existing problems found (also on `main`):
 
 - `package_tour/astroinfer_types.py` fails at `posterior[posterior["flux"] > 3.0]`: indexing a
   parameter object with a two-dimensional boolean mask raises `IndexError`.
+- `docs/sharp-bits.md`, section "`ai.infer` traces the model's arguments": the cell tagged
+  `raises-exception` (a plate sized by an integer model argument) runs without error, so the
+  section describes a failure that does not happen with the installed versions.
 
 ## Phase 3: mathematical composition (done)
 
@@ -243,8 +246,37 @@ Deviations and notes:
 9. Structured distributions store tuple-keyed entries by label, because JAX sorts dictionary keys
    when flattening and cannot compare a tuple with a string.
 
+## Phase 4: rich display foundation (done)
+
+Delivered:
+
+- `astroinfer.display.ObjectDescription` and `MethodDescription`, with `render_html` and
+  `render_markdown`. `RichDisplay.describe()` returns the description and both displays render it.
+- Without display code, a `RichDisplay` subclass shows its title, its category (the nearest
+  `_category` in its class hierarchy), the first paragraph of its class docstring, its dataclass
+  configuration, and the methods it implements with their signatures and docstrings: the base
+  class's `_contract_methods` it overrides and every public method defined in user code.
+- Distributions describe their output type, free and bound conditions, capabilities (the method
+  rows list only what is supported, and `.from_unit` appears with a transport), batch axes, owned
+  axes (a mixture's component axis, a product's outer measure and kernel) and construction steps
+  (condition, product, mixture). Every distribution base class has a category.
+- Tests: `tests/test_display_description.py` (8), including a check that displaying mixtures,
+  products, structured distributions and bound distributions calls none of their functions.
+- Documentation: a "Descriptions" section in `docs/user-guide/distributions.md`.
+
+Deviations and notes:
+
+1. Construction steps are derived from the objects a composite holds rather than stored, so they
+   add no state and cannot affect compilation. Numerical operations (discretize, reweight,
+   normalize, marginalize) will record theirs as static metadata in phase 5 and 6.
+2. A class that defines `_display_body` keeps its display as before (`Catalog`, `PosteriorData`,
+   the fits, `LatentSpace`); the automatic sections are used only without it.
+3. The Markdown rendering is a short summary (title, category, density, capabilities, batch
+   axes).
+4. Bound conditions are labelled "(bound condition)" in the display, where they were "(bound)".
+
 ## Next phases
 
 Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 `inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
-Phase 4 (rich display foundation) is next.
+Phase 5 (DiscreteMeasure, rules and integration) is next.

@@ -34,6 +34,7 @@ with the leading data axes, and the result then broadcasts with the data.
 ``d.logpdf(d.sample(c, N=n), c)`` always lines up.
 """
 import inspect
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from html import escape
 from math import prod
@@ -44,13 +45,15 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..display import (
+    MethodDescription,
+    ObjectDescription,
     RichDisplay,
-    details_open,
+    dataclass_configuration,
+    describe_value,
+    first_paragraph,
     html_value,
-    inline_math,
-    kv_table,
+    implemented_methods,
     math_block,
-    method_row,
 )
 from .. import axes as _axes
 from ..parameters import Parameters
@@ -949,20 +952,32 @@ class ConditionalDistribution(Measure):
         return self.density_latex + r"\!\left(" + out_tex + given + r"\right)"
 
     def _display_methods(self, cond_tex, out_tex) -> list[tuple[str, str, str]]:
-        """``(name, LaTeX signature, description)`` rows under "Methods"."""
+        """``(name, LaTeX signature, description)`` rows under "Methods".
+
+        Only methods whose capability the distribution has are listed.
+        """
+        caps = self.capabilities
         both = out_tex + (r",\," + cond_tex if cond_tex else "")
-        rows = [
-            (
+        rows = []
+        if "sample" in caps:
+            rows.append((
                 ".sample",
                 rf"({cond_tex})\longrightarrow {out_tex}",
                 "Draw samples",
-            ),
-            (
+            ))
+        if "logpdf" in caps:
+            rows.append((
                 ".logpdf",
                 rf"({both})\longrightarrow \mathrm{{jax.Array}}",
                 "Compute the log density",
-            ),
-        ]
+            ))
+        if "transport" in caps:
+            given = r",\," + cond_tex if cond_tex else ""
+            rows.append((
+                ".from_unit",
+                rf"(u{given})\longrightarrow {out_tex}",
+                "Map points of the unit hypercube to values",
+            ))
         if cond_tex:
             rows.append((
                 ".condition",
@@ -978,55 +993,93 @@ class ConditionalDistribution(Measure):
     def _display_math(self) -> str:
         return self._display_density(*self._display_tex())
 
-    def _repr_html_(self):
-        cond_tex, out_tex = self._display_tex()
+    # ========================================================
+    # Description
+    # ========================================================
 
-        lines = [
-            '<details' + details_open() + ' style="font-family:inherit;line-height:1.6">',
-            '<summary style="cursor:pointer;padding:0.25em 0">',
-            (
-                '<span style="display:inline-flex;'
-                'align-items:center;gap:0.45em">'
-            ),
-            '<strong>' + escape(self._display_title()) + ':</strong>',
-            inline_math(self._display_density(cond_tex, out_tex)),
-            '</span></summary>',
-            '<div style="padding:0.45em 0 0.5em 1.3em">',
-        ]
+    _contract_methods = (
+        "sample_single", "logpdf_single", "from_unit_single", "derived_parameters_single",
+    )
 
-        model = self._display_model()
-        if model:
-            lines.append(
-                '<div style="font-weight:600;margin-bottom:0.35em">Model</div>'
-                + model
-            )
+    def _display_category(self):
+        cat = super()._display_category()
+        if cat:
+            return cat
+        if self._condition_schema().kind == "none":
+            return "Distribution"
+        return "Conditional distribution"
 
-        lines.append(
-            '<div style="font-weight:600;margin:0.5em 0 0.35em 0">Methods</div>'
-        )
-        lines.extend(
-            method_row(*row) for row in self._display_methods(cond_tex, out_tex)
-        )
+    def _construction(self):
+        """Construction steps (strings), first to last; none by default."""
+        return ()
 
-        heading = (
-            '<div style="border-top:1px solid #8884;'
-            'padding-top:0.45em;margin-top:0.5em">'
-            '<strong>Configuration</strong></div>'
-        )
+    def _internal_layouts(self):
+        """``{label: text}`` for axes this object owns."""
+        return {}
+
+    def _describe_types(self):
+        out_t = self._output_type()
+        free = {}
+        schema = self._condition_schema()
+        for label, t in zip(schema.labels(), schema.types):
+            free[label] = _type_text(t)
+        return {"output": _type_text(out_t), "free": free, "bound": {}}
+
+    def _describe_doc(self):
+        cls = type(self)
+        if cls.__module__.split(".")[0] == "astroinfer" or not cls.__doc__:
+            return None
+        if cls.__doc__.startswith(cls.__name__ + "("):  # a dataclass's generated doc
+            return None
+        return first_paragraph(cls.__doc__) or None
+
+    def _describe_configuration(self):
         config = self._display_config()
-        if config:
-            lines.append(heading + kv_table(config))
-        elif shown := [f for f in fields(self)]:
-            lines.append(heading)
-            for f in shown:
-                lines.append(
-                    '<div style="margin:0.15em 0"><code>'
-                    + escape(f.name) + " = " + escape(repr(getattr(self, f.name)))
-                    + '</code></div>'
-                )
+        if not config:
+            config = dataclass_configuration(self, skip=("parameter_type", "data_type"))
+        return config
 
-        lines.append("</div></details>")
-        return "".join(lines)
+    def _describe_implementation(self):
+        return implemented_methods(self, self._contract_methods, ConditionalDistribution)
+
+    def describe(self) -> ObjectDescription:
+        """What this distribution is: types, conditions, capabilities, axes."""
+        cond_tex, out_tex = self._display_tex()
+        try:
+            layout = self._ai_layout()
+        except _axes.AxisError:
+            layout = None
+        caps = self.capabilities
+        return ObjectDescription(
+            title=self._display_title(),
+            category=self._display_category(),
+            math=self._display_density(cond_tex, out_tex),
+            doc=self._describe_doc(),
+            model_html=self._display_model(),
+            configuration=self._describe_configuration(),
+            capabilities=tuple(c for c in CAPABILITIES if c in caps),
+            missing=tuple(c for c in CAPABILITIES if c not in caps),
+            methods=tuple(
+                MethodDescription(*row) for row in self._display_methods(cond_tex, out_tex)
+            ),
+            implementation=self._describe_implementation(),
+            batch_layout=layout,
+            internal_layouts=self._internal_layouts(),
+            dependencies=self._describe_types(),
+            construction=self._construction(),
+        )
+
+
+def _type_text(t):
+    if t is None:
+        return "none"
+    if isinstance(t, tuple):
+        return "(" + ", ".join(map(_type_text, t)) + ")"
+    if isinstance(t, Mapping):
+        return "{" + ", ".join(f"{k}: {_type_text(v)}" for k, v in t.items()) + "}"
+    if t is Any:
+        return "any"
+    return getattr(t, "__name__", repr(t))
 
 
 _register(ConditionalDistribution)
@@ -1193,18 +1246,44 @@ class BoundConditionalDistribution(ConditionalDistribution):
         return self.parent._display_model()
 
     def _display_config(self):
+        return {**self.context, **self.parent._display_config()}
+
+    def _describe_doc(self):
+        return self.parent._describe_doc()
+
+    def _describe_configuration(self):
+        return {**self.context, **self.parent._describe_configuration()}
+
+    def _describe_implementation(self):
+        return self.parent._describe_implementation()
+
+    def _display_category(self):
+        return f"{self.parent._display_category()}, conditioned"
+
+    def _bound_items(self):
         if isinstance(self.bound, dict):
-            given = self.bound
-        else:
-            labels = self.parent._condition_schema().labels()
-            given = dict(zip(labels, self.bound))
-        shown = {
-            f"{name} (bound)": (
-                html_value(v._repr_html_()) if hasattr(v, "_repr_html_") else v
-            )
-            for name, v in given.items()
+            return dict(self.bound)
+        labels = self.parent._condition_schema().labels()
+        return dict(zip(labels, self.bound))
+
+    def _describe_types(self):
+        out = self.parent._describe_types()
+        bound = self._bound_items()
+        out["free"] = {n: t for n, t in out["free"].items() if n not in bound}
+        out["bound"] = {
+            n: html_value(v._repr_html_()) if hasattr(v, "_repr_html_") else describe_value(v)
+            for n, v in bound.items()
         }
-        return {**shown, **self.context, **self.parent._display_config()}
+        return out
+
+    def _internal_layouts(self):
+        return self.parent._internal_layouts()
+
+    def _construction(self):
+        names = ", ".join(self._bound_items())
+        return self.parent._construction() + (
+            f"{self.parent._display_title()} with {names} bound (condition)",
+        )
 
 
 @dataclass(eq=False)
@@ -1223,6 +1302,8 @@ class Distribution(ConditionalDistribution):
     A sampling-only or density-only distribution is valid; operations that
     need a missing capability raise ``CapabilityError``.
     """
+
+    _category = "Distribution"
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)

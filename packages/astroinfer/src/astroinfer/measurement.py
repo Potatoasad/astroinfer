@@ -44,6 +44,8 @@ class MeasurementProcess(ConditionalDistribution):
     takes an explicit key.
     """
 
+    _category = "Measurement process"
+
     parameters = ()
 
     density_latex = r"\mathcal{L}"

@@ -68,6 +68,8 @@ class DistributionFunction(ConditionalDistribution):
         The condition and output types; the output is one type.
     """
 
+    _category = "Distribution-valued function"
+
     fn: Callable = None
     parameter_type: Any = None
     data_type: Any = None

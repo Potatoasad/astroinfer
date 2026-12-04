@@ -832,6 +832,24 @@ ai.product(dist.Uniform(5.0, 100.0), three, combine=lambda m1, spins: spins).fro
 Subclass `ai.Distribution` instead of `ai.ConditionalDistribution` for a distribution with no
 conditions, as `BetaSpins` does.
 
+## Descriptions
+
+The display of a distribution is built from a description of the object, which `describe()`
+returns as an `ObjectDescription`. It holds the kind of object, the output type, the free and
+bound conditions, the capabilities, the batch axes and the axes the object owns (such as a
+mixture's component axis), the methods the class implements with the first paragraph of their
+docstrings, the configuration, and how the object was built from others:
+
+```{code-cell} python
+d = SpinsGivenMass().condition(Masses(m1=30.0, q=0.5))
+desc = d.describe()
+desc.category, desc.dependencies, desc.capabilities, desc.construction
+```
+
+All of it is read from the class, its docstrings, its capabilities and the objects it holds. A
+subclass needs no display code of its own, and displaying an object never calls its methods, so
+it never samples, evaluates a density or calls a function given as a field.
+
 ## Graphs
 
 `graph()` draws a distribution as a directed acyclic graph. It reads the definition of the
