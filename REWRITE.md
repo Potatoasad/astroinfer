@@ -439,8 +439,40 @@ Deviations and notes:
 3. Raw exports need a parameter type for the exported columns: the posterior's own type when the
    columns cover it, else `point_type=`.
 
+## Phase 9: scientific acceptance examples (partly done)
+
+Delivered as executable acceptance tests (`tests/test_acceptance_examples.py`, 5):
+
+- Ringdown: a two-mode damped-sinusoid amplitude model written for ONE set of quadratures,
+  marginalized with `GaussianQuadratic`. The log likelihood and posterior mean agree with the
+  Cholesky (`I + W^T W`) formula of notebook 08 to 1e-10 and 1e-8. Compiled on this laptop's CPU,
+  `GaussianQuadratic` takes 34 microseconds per call and the hand-written formula 22: the generic
+  rule builds the Hessian by automatic differentiation, which costs about 1.5 times the
+  specialized solve. Importance marginalization with the analytic posterior as proposal agrees to
+  1e-3, and a Laplace amplitude prior is rejected by `GaussianQuadratic` and integrated
+  numerically.
+- Selection: detection defined on the observed SNR; P(det | theta) by forward simulation against
+  the analytic `log_ndtr` form; alpha(Lambda) by Sobol integration and from found injections with
+  weights 1/(g N_generated) (not the number found), both against the closed form.
+- Zero-spin recovery: a structured population with the spin fixed at zero is a Dirac measure
+  (off-support values have zero mass, not a small density); common Sobol points shared by every
+  event; narrowing continuous spin populations converge to the Dirac result.
+- Event-informed proposal (example 4): an event mass proposal discretized and divided by its
+  density, reweighted by the mass population at Lambda, and combined with population spins by a
+  numerical product. The spin population's `logpdf_single` raises, and the evidence matches a
+  direct population Monte Carlo, so the spin density cancels by construction.
+
+Not done:
+
+- The GW notebooks (`GWMockCatMeasurement` proposal population, notebook 08 itself with NUTS over
+  the remnant), the GWTC-5 three-subpopulation and hybrid TGMM recoveries, injection recycling
+  through TGMM selection representations, and `TGMMFit.measure_single` (hybrid product exports).
+  These need the Julia TGMM backend, full-covariance truncated Gaussian overlaps and long
+  sampling runs.
+- Memory, gradient and accuracy benchmarks beyond the ringdown timing above.
+
 ## Next phases
 
 Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 `inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
-Phase 9 (scientific acceptance examples) is next.
+Phase 10 (polish and migration) is next; the open phase 9 items are listed above.
