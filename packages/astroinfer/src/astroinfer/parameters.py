@@ -893,7 +893,8 @@ class Parameters(RichDisplay):
     def _batch_symbols(self, batch):
         """LaTeX symbol per batch axis: its name if named, else n or n_k."""
         if self._axes is not None and len(self._axes) == len(batch):
-            return [latex_name(n) for n in self._axes]
+            from .axes import index_symbols
+            return index_symbols(self._axes)
         if len(batch) == 1:
             return ["n"]
         return [f"n_{k}" for k in range(len(batch))]
@@ -1021,9 +1022,11 @@ class Parameters(RichDisplay):
 
         # Batch dimension display.
         if batch:
+            named = self._axes if self._axes is not None and len(self._axes) == len(batch) else None
             tex = r",\quad ".join(
                 rf"{symbol} \in 1\ldots {length}"
-                for symbol, length in zip(symbols, batch)
+                + (r"\ (" + latex_name(str(named[k])) + ")" if named else "")
+                for k, (symbol, length) in enumerate(zip(symbols, batch))
             )
 
             rows.append(

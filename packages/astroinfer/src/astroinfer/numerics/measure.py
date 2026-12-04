@@ -514,27 +514,44 @@ class DiscreteMeasure(Measure):
     def _display_math(self):
         return r"\mu(dx) = \sum_i w_i\, \delta_{x_i}(dx)"
 
+    def _equation(self, batch, integ):
+        """The governing equation, with conventional index symbols."""
+        symbols = _axes.index_symbols(tuple(batch.names) + tuple(integ.names))
+        b, i = symbols[:batch.ndim], symbols[batch.ndim:]
+        theta = getattr(type(self._points), "_latex", None) or r"x"
+        sub = "".join(symbols)
+        mu = r"\mu" + (f"_{{{''.join(b)}}}" if b else "")
+        return (rf"\int (\cdot)\,d{mu} = \sum_{{{','.join(i)}}} w_{{{sub}}}\,"
+                rf"(\cdot)\left({theta}_{{{sub}}}\right)"), symbols
+
     def describe(self):
+        from ..display import html_table, math_block
+
+        model, extra, equation = "", {}, self._display_math()
         try:
-            batch = self.batch_layout
-            integ = self.integration_layout
-            internal = {"integration axes": format_layout(integ),
-                        "points per measure": str(self.n_points)}
+            batch, integ = self.batch_layout, self.integration_layout
+            equation, symbols = self._equation(batch, integ)
+            rows = []
+            for k, (name, size) in enumerate(zip(tuple(batch.names) + tuple(integ.names),
+                                                 batch.shape + integ.shape)):
+                kept = "retained" if k < batch.ndim else "reduced"
+                rows.append([_axes.axis_name(name), f"\\({symbols[k]}\\)", str(size), kept])
+            table = html_table(["axis", "index", "size", "integration"], rows)
+            model = math_block([equation]) + table
         except _axes.AxisError:
-            batch, internal = None, {}
-        model, extra = "", {}
+            pass
         if self._pending is None:
             pts, lw = self._named()
             try:
-                model = (section("Points", pts._repr_html_())
-                         + section("Log weights", array_node(lw)))
+                model += (section("Points", pts._repr_html_())
+                          + section("Log weights", array_node(lw)))
                 extra["log mass"] = html_value(array_node(self.log_mass))
             except Exception:  # noqa: BLE001 - traced values inside a transformation
-                model = ""
+                pass
         return ObjectDescription(
             title=self._display_title(),
             category=self._display_category(),
-            math=self._display_math(),
+            math=equation,
             model_html=model,
             configuration={
                 **extra,
@@ -545,8 +562,6 @@ class DiscreteMeasure(Measure):
             },
             capabilities=("sample",),
             missing=("logpdf", "transport"),
-            batch_layout=batch,
-            internal_layouts=internal,
             construction=self.history,
         )
 

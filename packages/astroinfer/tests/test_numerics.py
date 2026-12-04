@@ -401,7 +401,8 @@ def test_rule_descriptions():
     mu = ai.discretize(normal(), rule=ai.Sobol(N=16), key=0)
     d = mu.describe()
     assert d.category == "Discrete measure"
-    assert d.internal_layouts["integration axes"] == "node = 16"
+    assert r"\sum_{i} w_{i}" in d.math
+    assert "reduced" in d.model_html and "node" in d.model_html
     assert d.construction[0].startswith("Sobol: 16 points")
 
 
