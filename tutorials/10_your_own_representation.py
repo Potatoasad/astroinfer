@@ -508,7 +508,7 @@ def _(catalog, gauss_events, pe_priors, telescope):
               + "\n".join(f"| {c} | `{s}` |" for c, s in _rows)),
         mo.md(f"Setting `N = 200` changed the export, from {_points['before']} to "
               f"{_points['after']} points per event, without making any fit stale. "
-              f"The refit only touched {_refit}. Here is the catalog just before that refit "
+              f"The refit only touched {_refit}. Here is the catalog before that refit "
               "(expand *Events*):"),
         _snapshot,
     ])

@@ -550,7 +550,7 @@ def _():
     Given its distance, each star's luminosity has a posterior width of 0.02 dex, far inside
     $[-3, 5]$, so extending the remaining integral to the whole line changes it by less than
     rounding error. That integral has a Gaussian prior and a log likelihood quadratic in $\log_{10}L$,
-    which `ai.marginalize` with `rule=ai.GaussianQuadratic()` computes exactly. The marginal holds
+    which `ai.marginalize` with `rule=ai.GaussianQuadratic()` computes in closed form. The marginal holds
     the log evidence of each star and the Gaussian posterior of its luminosity; `ai.factor` adds
     the sum of the log evidences, and `ai.reconstruct` registers the posterior, from which
     `ai.infer` draws the luminosities after sampling.
