@@ -372,8 +372,44 @@ Deviations and notes:
    raises an `AxisError` that says so.
 6. The comparison of `GaussianQuadratic` with the ringdown QR implementation is left to phase 9.
 
+## Phase 7: inference interoperability (done)
+
+Delivered:
+
+- Named plates: a value sampled by `ai.sample` inside NumPyro plates gets the plates' names as
+  batch axes (counted from the right, as NumPyro does). Named observations and conditions of one
+  site are checked to have the same trailing axes and passed to NumPyro positionally.
+- `ai.factor` takes a `NamedArray`: no named axes left, or only axes named after the plates
+  around it, which then line up with them. Other named axes raise; nothing is summed silently.
+- `ai.reconstruct(name, distribution)`: does nothing during sampling; after sampling, `ai.infer`
+  runs the model at every retained draw and draws the value from the registered posterior
+  (exactly for analytic posteriors, by weighted resampling for a `DiscreteMeasure`). The value is
+  a field of theta. No NaN placeholders are involved.
+- `PosteriorData.named_theta`: theta with the sample dims as named batch axes. For `ai.infer`
+  posteriors, a `NamedFields` with one named object per root; roots sampled in plates come back
+  with their own type and the plate axes as named batch axes, so posterior prediction and
+  likelihoods align by name.
+- Structured distributions have a transport (the sequential inverse CDF of their fields in draw
+  order), so `ai.Sobol` and `ai.Quadrature` work on them.
+- Tests: `tests/test_inference_interop.py` (7): coin-flip posterior, named plates with named
+  data, NamedArray factors, analytic marginalization with reconstruction against the exact joint
+  Gaussian posterior, reconstruction from a Sobol posterior, a deterministic approximate target,
+  and named posterior prediction. The suite is 502 passed, 1 skipped; all tutorials run.
+- Documentation: "Named axes in models" and the integration functions with `ai.reconstruct` in
+  `docs/user-guide/numpyro-models.md`.
+
+Deviations and notes:
+
+1. `theta` itself keeps unnamed sample axes, so existing code is unchanged; the named view is
+   `named_theta`.
+2. A structured field given by a function of the conditions is assumed to return a distribution
+   with an inverse CDF when the structured distribution reports a transport; a field without one
+   raises when the transport is used. This is the one capability that cannot be checked without
+   calling user code.
+3. The older `ai.sample(..., marginalize=True)` machinery is kept beside `ai.reconstruct`.
+
 ## Next phases
 
 Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 `inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
-Phase 7 (inference interoperability) is next.
+Phase 8 (catalog integration) is next.

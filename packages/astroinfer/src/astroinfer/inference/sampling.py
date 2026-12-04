@@ -136,11 +136,14 @@ def _with_leading_axes(cls, axes, latex_axes=None):
             index_latex=symbols + spec.index_latex if spec.index_latex else (),
             support=spec.support,
         )
-    return parameter_dataclass(
+    out = parameter_dataclass(
         type(cls.__name__, (), namespace),
         name=cls._display_name,
         latex=cls._latex,
     )
+    # Remember the type and the axes, so a named view can undo this.
+    out._ai_origin = (cls, axes)
+    return out
 
 
 def _hyperparameter_posterior(

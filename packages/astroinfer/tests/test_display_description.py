@@ -203,7 +203,7 @@ def test_structured_display_shows_joint_blocks():
     p = XY.distribution({("x", "y"): dist.MultivariateNormal(jnp.zeros(2), jnp.eye(2))})
     desc = p.describe()
     assert desc.category == "Structured distribution"
-    assert desc.capabilities == ("sample", "logpdf")
+    assert desc.capabilities == ("sample", "logpdf", "transport")
     assert r"\left(x, y\right) \sim \mathrm{MultivariateNormal}" in desc.model_html
 
 

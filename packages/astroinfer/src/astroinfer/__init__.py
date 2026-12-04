@@ -51,7 +51,7 @@ from .inference import (
     run_sampler,
 )
 from .measurement import MeasurementProcess, Proposal
-from .modeling import factor, infer, sample
+from .modeling import factor, infer, reconstruct, sample
 from .parameters import (
     Parameters,
     ParameterSpec,
@@ -101,6 +101,7 @@ __all__ = [
     "model_graph",
     "factor",
     "infer",
+    "reconstruct",
     "sample",
     "CapabilityError",
     "Gaussian",

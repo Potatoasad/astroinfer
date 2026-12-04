@@ -258,8 +258,33 @@ class JointFields(ConditionalDistribution):
         return out(**values) if is_parameter_type(out) else values
 
     def _own_capabilities(self):
+        from .adapters import _transport_kind
+
         src = self._astroinfer()
-        return set(src.capabilities) - {"transport"} if src is not None else {"sample", "logpdf"}
+        if src is not None:
+            return set(src.capabilities)
+        caps = {"sample", "logpdf"}
+        if not isinstance(self.source, dist.Distribution) or _transport_kind(self.source):
+            caps.add("transport")
+        return caps
+
+    @property
+    def unit_dim(self):
+        src = self._astroinfer()
+        if src is not None:
+            return src.unit_dim
+        return len(self.names) if "transport" in self.capabilities else None
+
+    def from_unit_single(self, u, *conds, **context):
+        """Given ONE point of the unit cube, return ONE value of the fields."""
+        from .adapters import NumPyroDistribution
+
+        src = self._astroinfer()
+        if src is not None:
+            args, kwargs = src._condition_schema().arguments(conds)
+            return self._from_source(src.from_unit_single(u, *args, **kwargs, **context))
+        vec = NumPyroDistribution(distribution=self._numpyro(conds)).from_unit_single(u)
+        return self.data_type(**{n: vec[i] for i, n in enumerate(self.names)})
 
 
 def conditional(fn: Callable, on) -> ConditionalLeaf:
@@ -1099,6 +1124,89 @@ class StructuredDistribution(ConditionalDistribution):
             self.update_values(x, path, v)
         ok = self._fixed_ok(value, "")
         return total if ok is True else jnp.where(ok, total, -jnp.inf)
+
+    # ========================================================
+    # Transport
+    # ========================================================
+
+    def _unit_dims(self):
+        """``{path: uniform coordinates}`` per random unit in draw order, or None
+        when some unit has no transport or its size is not known in advance."""
+        from .adapters import NumPyroDistribution, _transport_kind
+
+        out = {}
+        for path in self._order:
+            u = self._units[path]
+            rec = u.record
+            if isinstance(rec, Block):
+                d = rec.distribution
+                n = d.unit_dim if "transport" in d.capabilities else None
+            elif isinstance(rec, NumPyroLeaf):
+                n = (NumPyroDistribution(distribution=rec.distribution).unit_dim
+                     if _transport_kind(rec.distribution) else None)
+            else:
+                # A function field: one coordinate for a scalar field. Its
+                # distribution must have an inverse CDF, checked when used.
+                n = None if u.spec.index else 1
+            if n is None:
+                return None
+            out[path] = n
+        return out
+
+    @property
+    def unit_dim(self):
+        dims = self._unit_dims()
+        return None if dims is None else sum(dims.values())
+
+    def _own_capabilities(self):
+        caps = super()._own_capabilities()
+        if self._unit_dims() is None:
+            caps.discard("transport")
+        return caps
+
+    def _capability_reason(self, capability):
+        if capability == "transport":
+            return (
+                "has a field without a known transport: a field with core axes "
+                "given by a function, a NumPyro distribution without an inverse "
+                "CDF, or a block without transport."
+            )
+        return None
+
+    def from_unit_single(self, u, *args, **kwargs):
+        """
+        Given ONE point of the unit cube and ONE set of conditions, return ONE
+        value: each random unit, in draw order, maps its own coordinates
+        through its inverse CDF given the units before it.
+        """
+        from .adapters import NumPyroDistribution
+
+        self._check_resolved()
+        dims = self._unit_dims()
+        conds = self._conditions(args, kwargs)
+        x = dict(self._fixed)
+        k = 0
+        for path in self._order:
+            n = dims[path]
+            piece = u[k:k + n]
+            k += n
+            unit = self._units[path]
+            if isinstance(unit.record, Block):
+                value = _block_call(
+                    unit.record.distribution, self._block_conditions(unit, conds),
+                    "from_unit_single", piece,
+                )
+            else:
+                d = self._leaf(unit, x, conds)
+                nd = NumPyroDistribution(distribution=d)
+                if "transport" not in nd.capabilities:
+                    raise TypeError(
+                        f"{self._where(path)}: {type(d).__name__} has no inverse CDF, "
+                        "so the field has no transport"
+                    )
+                value = nd.from_unit_single(piece)
+            self.update_values(x, path, value)
+        return self.assemble(x)
 
     def _fixed_ok(self, value, prefix):
         ok = True
