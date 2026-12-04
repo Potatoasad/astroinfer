@@ -24,11 +24,26 @@ The field names `batch_axes`, `batch_layout`, `batch_sizes`, `field`, `isel`, `r
 `CapabilityError` (a subclass of `NotImplementedError`) replaces the plain error raised when a
 method such as `logpdf_single` is missing.
 
+## Axes named automatically
+
+`sample(N=...)` with unbatched or named conditions now returns objects with an automatic `draw`
+axis, and other operations name the axes they make (`node`, `component`, `event`, `chain`,
+`item`). Objects derived from them keep the axis and pair with them. Two independent automatic
+axes with the same name raise an error when combined; rename one to cross them. `batch_axes`
+compares equal to the display names, so `theta.batch_axes == ("draw",)` holds.
+
 ## Unchanged behaviour without names
 
-Objects without axis names keep the positional NumPy broadcasting rules they had before, so
-existing models, tutorials and notebooks run as they did. Named and unnamed batched inputs cannot
-be mixed in one call; name the unnamed ones with `ai.with_axes(obj, (...))`.
+Objects built from plain arrays without names keep the positional NumPy broadcasting rules they
+had before, so existing models run as they did. When named and unnamed batched inputs meet, every
+input broadcasts by position and the result has no names.
+
+## Named arrays
+
+A `NamedArray` behaves as a JAX array: `jnp` and NumPyro functions accept it, `x[0]` and
+`x.sum()` work by position, and arithmetic with a plain array broadcasts by position. Code that
+called `.values` before passing a named array to `jnp` still works. Reductions without an axis now
+reduce every axis instead of raising.
 
 ## New ways to do old things
 

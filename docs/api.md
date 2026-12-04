@@ -37,10 +37,11 @@ Methods and properties of every parameter object:
 
 | name | summary |
 |---|---|
-| `NamedArray(values, axes=())` | An array whose leading axes have names; arithmetic aligns by name, reductions name their axis. |
+| `NamedArray(values, axes=())` | A JAX array whose leading axes have names. It works with `jnp`, NumPyro, `jit` and `grad` (returning plain arrays), indexes and reduces by position or by name (`x["event", 0]`, `x.isel(event=0)`, `x.sum("event")`), and aligns by name with other named arrays. |
+| `Axis(name, latex=None)` | An axis name with an optional index symbol for displays; a plain string works wherever an axis is expected. |
 | `map(fn, *args, **kwargs)` | Applies a function written for ONE object over the aligned named batch axes of its arguments. |
 | `with_axes(obj, names)` | Names (or, with None, unnames) the batch axes of an object. |
-| `stack(objects, axis)`, `concatenate(objects, axis)` | Stack along a new named axis; join along an existing one. |
+| `stack(objects, axis=None)`, `concatenate(objects, axis)` | Stack along a new axis (named `item` automatically if not given); join along an existing one. |
 | `contract(A, B, over)`, `log_contract(log_A, log_B, over)` | Sum of products, or log-sum-exp of sums, over named axes. |
 | `AxisLayout`, `AxisError` | Ordered axis names and sizes; the error for misaligned axes. |
 
@@ -73,11 +74,11 @@ Parameter objects take `batch_axes=` and have `batch_axes`, `batch_sizes`, `isel
 |---|---|
 | `Measure`, `Distribution` | Base classes: any measure; a distribution without conditions. `capabilities` lists `sample`, `logpdf`, `transport`. |
 | `mixture(components, weights=..., axis="component")` | A mixture consuming its component axis; components listed or batched along the axis. |
-| `product(outer, kernel, combine=..., split=None, on=None, rule=None, key=None)` | A `ProductMeasure` mu(dx) K(dy given x); with `rule`, the numerical product over a discrete outer measure. |
+| `product(outer, kernel, combine=..., split=None, on=None, rule=None, key=None, share_over=())` | A `ProductMeasure` mu(dx) K(dy given x); with `rule`, the numerical product over a discrete outer measure. |
 | `as_distribution(d)` | A NumPyro distribution as an astroinfer distribution. |
 | `DiscreteMeasure(points, log_weights, integration_axes)` | Weighted points; `from_samples`, `reweight`, `normalize`, `log_mass`, `integrate`, `log_integrate`, `sample`, `diagnostics`. |
 | `DiscretizationRule`, `MonteCarlo`, `Sobol`, `Quadrature`, `Importance`, `Stratified` | Rules turning ONE distribution into ONE discrete measure (`discretize_single`). |
-| `discretize(p, rule=..., key=None)` | Applies a rule over the batch axes of a distribution. |
+| `discretize(p, rule=..., key=None, share_over=())` | Applies a rule over the batch axes of a distribution; `share_over` names axes along which the base randomness is shared. `Sobol` and `Quadrature` stratify mixtures by themselves. |
 | `integrate(f, over=..., rule=None, key=None)`, `log_integrate(log_f, over=..., ...)` | Integrals over a discrete measure, or a distribution with a rule. |
 | `MarginalizationRule`, `Marginal`, `marginalize(log_f, over=..., rule=...)` | Rules receiving the integrand; the log integral and the normalized posterior. |
 | `GaussianQuadratic()` | Exact integral of a quadratic log integrand against a Gaussian. |
