@@ -41,7 +41,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax.scipy.special import logsumexp as _logsumexp
 
-from .display import RichDisplay, array_preview, inline_math, inline_row, latex_name
 
 __all__ = [
     "AxisError",
@@ -528,22 +527,25 @@ def _is_array_like(x):
 
 
 @jax.tree_util.register_pytree_node_class
-class NamedArray(RichDisplay):
+class NamedArray:
     """
-    An array whose leading axes have names.
+    A JAX array whose leading axes have names.
 
     ``NamedArray(values, axes=("event", "node"))``: the first ``len(axes)``
-    axes of ``values`` are named; any further trailing axes are unnamed
-    local axes (for example the components of one vector-valued result).
-    The named axes are external batch axes: arithmetic aligns them by name
-    and ``ai.map`` maps over them.
+    axes of ``values`` are named; any further trailing axes are unnamed. It
+    behaves as the array it wraps: shapes, positional indexing, reductions
+    and ``jnp`` or NumPyro functions work on it (the last return plain JAX
+    arrays). On top of that:
 
-    ``x.values`` leaves the named-array system; ``ai.NamedArray(array,
-    axes=...)`` re-enters it. There is no implicit conversion to a plain
-    array, so the names are never dropped silently.
+        x + y               aligns axes by name when both are NamedArrays
+        x + raw_array       broadcasts by position, as JAX would
+        x.isel(event=0)     selects by name; x["event", 0] does the same
+        x.sum("event")      reduces by name; x.sum(0) and x.sum() by position
+        x.transpose("draw", "event")
+        ai.map(f, x)        applies f per element and keeps the names
     """
 
-    _display_name = "NamedArray"
+    __array_priority__ = 100
 
     def __init__(self, values, axes=()):
         values = values if isinstance(values, jax.Array) else jnp.asarray(values)
@@ -654,6 +656,122 @@ class NamedArray(RichDisplay):
     # Axis manipulation
     # --------------------------------------------------------
 
+    # --------------------------------------------------------
+    # Array interface
+    # --------------------------------------------------------
+
+    def __jax_array__(self):
+        return self.values
+
+    def __array__(self, dtype=None, copy=None):
+        out = np.asarray(self.values)
+        return out.astype(dtype) if dtype is not None else out
+
+    @property
+    def size(self):
+        return int(np.prod(self.shape))
+
+    def __len__(self):
+        if not self.shape:
+            raise TypeError("len() of a 0-d array")
+        return self.shape[0]
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self[i]
+
+    def __float__(self):
+        return float(self.values)
+
+    def __int__(self):
+        return int(self.values)
+
+    def __complex__(self):
+        return complex(self.values)
+
+    def __index__(self):
+        return int(self.values)
+
+    def __bool__(self):
+        return bool(self.values)
+
+    def item(self):
+        return self.values.item()
+
+    def tolist(self):
+        return self.values.tolist()
+
+    def astype(self, dtype):
+        return NamedArray(self.values.astype(dtype), self.axes)
+
+    @property
+    def T(self):
+        """All axes reversed; the names follow when every axis is named."""
+        if len(self.axes) == self.ndim:
+            return NamedArray(self.values.T, tuple(reversed(self.axes)))
+        return self.values.T
+
+    def reshape(self, *shape):
+        """A reshaped plain array (names cannot follow a reshape), or self if unchanged."""
+        shape = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
+        out = self.values.reshape(shape)
+        return self if out.shape == self.shape else out
+
+    def ravel(self):
+        return self.values.ravel()
+
+    def _with_values(self, values, axes):
+        """A NamedArray if ``axes`` still name a leading run of ``values``."""
+        axes = tuple(axes)
+        if len(axes) > jnp.ndim(values):
+            return values
+        return NamedArray(values, axes)
+
+    # --------------------------------------------------------
+    # Indexing
+    # --------------------------------------------------------
+
+    def __getitem__(self, key):
+        if isinstance(key, Mapping):
+            return self.isel(**{str(k): v for k, v in key.items()})
+        if isinstance(key, tuple) and len(key) == 2 and isinstance(key[0], str):
+            return self.isel(**{key[0]: key[1]})
+        if isinstance(key, str):
+            raise AxisError(
+                f"Index by name with x[{key!r}, i] or x.isel({key}=i); x[{key!r}] alone "
+                "does not say which entries"
+            )
+        values = self.values[key]
+        return self._with_values(values, self._indexed_axes(key))
+
+    def _indexed_axes(self, key):
+        """Names of the leading axes after positional indexing with ``key``."""
+        key = key if isinstance(key, tuple) else (key,)
+        if any(k is Ellipsis for k in key):
+            i = next(j for j, k in enumerate(key) if k is Ellipsis)
+            consumed = sum(1 for k in key if k is not None and k is not Ellipsis)
+            key = key[:i] + (slice(None),) * (self.ndim - consumed) + key[i + 1:]
+        advanced = [k for k in key if _is_array_like(k) and jnp.ndim(k) > 0]
+        if len(advanced) > 1 or any(jnp.ndim(k) > 1 for k in advanced):
+            return ()
+        out, dim = [], 0
+        for k in key:
+            if k is None:
+                out.append(None)
+                continue
+            name = self.axes[dim] if dim < len(self.axes) else None
+            dim += 1
+            if isinstance(k, (int, np.integer)) or (_is_array_like(k) and jnp.ndim(k) == 0):
+                continue
+            out.append(name)
+        out += [self.axes[d] if d < len(self.axes) else None for d in range(dim, self.ndim)]
+        lead = []
+        for n in out:
+            if n is None:
+                break
+            lead.append(n)
+        return tuple(lead)
+
     def isel(self, **selections):
         """Select along named axes; an integer removes the axis."""
         layout = self.layout
@@ -661,15 +779,28 @@ class NamedArray(RichDisplay):
             layout.index(n)
         sel = normalize_selections(layout, selections)
         values, names = isel_leaf(self.values, self.axes, layout, sel)
-        return NamedArray(values, names)
+        return self._with_values(values, names)
 
     def transpose(self, *axes):
-        """Reorder the named axes; the unnamed trailing axes stay last."""
-        if sorted(axes) != sorted(self.axes):
+        """Reorder axes: by name (named axes only, unnamed ones stay last) or by position."""
+        if len(axes) == 1 and isinstance(axes[0], (tuple, list)):
+            axes = tuple(axes[0])
+        if not axes:
+            return self.T
+        if all(isinstance(a, (int, np.integer)) for a in axes):
+            values = jnp.transpose(self.values, axes)
+            names = [self.axes[a] if a < len(self.axes) else None for a in axes]
+            lead = []
+            for n in names:
+                if n is None:
+                    break
+                lead.append(n)
+            return self._with_values(values, lead)
+        if sorted(map(str, axes)) != sorted(map(str, self.axes)):
             raise AxisError(f"transpose needs a permutation of {self.axes}, got {axes}")
-        perm = tuple(self.axes.index(a) for a in axes)
+        perm = tuple(self.layout.index(a) for a in axes)
         perm += tuple(range(len(self.axes), self.ndim))
-        return NamedArray(jnp.transpose(self.values, perm), axes)
+        return NamedArray(jnp.transpose(self.values, perm), tuple(self.axes[p] for p in perm[:len(axes)]))
 
     def rename_axes(self, **mapping):
         """Rename axes; the values do not change."""
@@ -696,35 +827,75 @@ class NamedArray(RichDisplay):
     # Reductions
     # --------------------------------------------------------
 
-    def _reduce(self, fn, axis):
+    def _positions(self, axis):
         if axis is None:
-            raise AxisError("Name the axis to reduce, e.g. x.sum(axis='event')")
-        names = check_names(axis)
-        pos = tuple(self.layout.index(n) for n in names)
-        values = fn(self.values, axis=pos)
-        return NamedArray(values, tuple(a for a in self.axes if a not in names))
+            return tuple(range(self.ndim))
+        items = axis if isinstance(axis, (tuple, list)) else (axis,)
+        out = []
+        for a in items:
+            if isinstance(a, (int, np.integer)):
+                out.append(int(a) % self.ndim if self.ndim else 0)
+            else:
+                out.append(self.layout.index(a))
+        return tuple(out)
 
-    def sum(self, axis):
-        return self._reduce(jnp.sum, axis)
+    def _reduce(self, fn, axis, out=None, keepdims=False, **kw):
+        if out is not None:
+            raise TypeError("NamedArray reductions do not take out=")
+        pos = self._positions(axis)
+        values = fn(self.values, axis=pos, keepdims=keepdims, **kw)
+        if keepdims:
+            return self._with_values(values, self.axes)
+        # The named axes are leading, so those that remain are still leading.
+        names = tuple(a for i, a in enumerate(self.axes) if i not in pos)
+        return self._with_values(values, names)
 
-    def mean(self, axis):
-        return self._reduce(jnp.mean, axis)
+    def sum(self, axis=None, **kw):
+        return self._reduce(jnp.sum, axis, **kw)
 
-    def max(self, axis):
-        return self._reduce(jnp.max, axis)
+    def mean(self, axis=None, **kw):
+        return self._reduce(jnp.mean, axis, **kw)
 
-    def min(self, axis):
-        return self._reduce(jnp.min, axis)
+    def max(self, axis=None, **kw):
+        return self._reduce(jnp.max, axis, **kw)
 
-    def logsumexp(self, axis):
-        """log sum exp over the named axes, computed stably."""
+    def min(self, axis=None, **kw):
+        return self._reduce(jnp.min, axis, **kw)
+
+    def prod(self, axis=None, **kw):
+        return self._reduce(jnp.prod, axis, **kw)
+
+    def std(self, axis=None, **kw):
+        return self._reduce(jnp.std, axis, **kw)
+
+    def var(self, axis=None, **kw):
+        return self._reduce(jnp.var, axis, **kw)
+
+    def any(self, axis=None, **kw):
+        return self._reduce(jnp.any, axis, **kw)
+
+    def all(self, axis=None, **kw):
+        return self._reduce(jnp.all, axis, **kw)
+
+    def argmax(self, axis=None):
+        if axis is None:
+            return jnp.argmax(self.values)
+        return self._reduce(lambda v, axis, keepdims: jnp.argmax(v, axis=axis[0]), axis)
+
+    def argmin(self, axis=None):
+        if axis is None:
+            return jnp.argmin(self.values)
+        return self._reduce(lambda v, axis, keepdims: jnp.argmin(v, axis=axis[0]), axis)
+
+    def logsumexp(self, axis=None):
+        """log sum exp over the axes, computed stably."""
         return self._reduce(_logsumexp, axis)
 
-    def logmeanexp(self, axis):
-        """log mean exp over the named axes."""
-        names = check_names(axis)
-        n = int(np.prod([self.sizes[a] for a in names]))
-        return self.logsumexp(names) - np.log(n)
+    def logmeanexp(self, axis=None):
+        """log mean exp over the axes."""
+        pos = self._positions(axis)
+        n = int(np.prod([self.shape[p] for p in pos]))
+        return self.logsumexp(axis) - np.log(n)
 
     # --------------------------------------------------------
     # Elementwise operations
@@ -746,25 +917,33 @@ class NamedArray(RichDisplay):
     def exp(self):
         return NamedArray(jnp.exp(self.values), self.axes)
 
+    def clip(self, lower=None, upper=None):
+        return NamedArray(jnp.clip(self.values, lower, upper), self.axes)
+
     def __neg__(self):
         return NamedArray(-self.values, self.axes)
+
+    def __pos__(self):
+        return self
 
     def __abs__(self):
         return NamedArray(jnp.abs(self.values), self.axes)
 
+    def __invert__(self):
+        return NamedArray(~self.values, self.axes)
+
     def _binary(self, other, op, reverse=False):
         if isinstance(other, NamedArray):
             (a, b), names = align(self, other)
-        elif isinstance(other, Number) or (_is_array_like(other) and jnp.ndim(other) == 0):
-            a, b, names = self.values, other, self.axes
-        elif _is_array_like(other):
-            raise AxisError(
-                f"Cannot combine a NamedArray {self.axes} with a raw array of "
-                f"shape {jnp.shape(other)}; wrap it in ai.NamedArray(..., axes=...)"
-            )
-        else:
-            return NotImplemented
-        return NamedArray(op(b, a) if reverse else op(a, b), names)
+            return NamedArray(op(b, a) if reverse else op(a, b), names)
+        if isinstance(other, Number) or _is_array_like(other):
+            # Positional broadcasting, as JAX does; the names stay when the
+            # result keeps this array's leading axes.
+            out = op(other, self.values) if reverse else op(self.values, other)
+            if jnp.ndim(out) == self.ndim and tuple(jnp.shape(out)[: len(self.axes)]) == self.batch_shape:
+                return self._with_values(out, self.axes)
+            return out
+        return NotImplemented
 
     def __add__(self, o):
         return self._binary(o, jnp.add)
@@ -790,11 +969,29 @@ class NamedArray(RichDisplay):
     def __rtruediv__(self, o):
         return self._binary(o, jnp.true_divide, True)
 
+    def __floordiv__(self, o):
+        return self._binary(o, jnp.floor_divide)
+
+    def __mod__(self, o):
+        return self._binary(o, jnp.mod)
+
     def __pow__(self, o):
         return self._binary(o, jnp.power)
 
     def __rpow__(self, o):
         return self._binary(o, jnp.power, True)
+
+    def __and__(self, o):
+        return self._binary(o, jnp.logical_and)
+
+    def __or__(self, o):
+        return self._binary(o, jnp.logical_or)
+
+    def __matmul__(self, o):
+        return self.values @ (o.values if isinstance(o, NamedArray) else o)
+
+    def __rmatmul__(self, o):
+        return o @ self.values
 
     def __lt__(self, o):
         return self._binary(o, jnp.less)
@@ -808,44 +1005,27 @@ class NamedArray(RichDisplay):
     def __ge__(self, o):
         return self._binary(o, jnp.greater_equal)
 
-    __array_ufunc__ = None
-    __hash__ = object.__hash__
+    def __eq__(self, o):
+        return self._binary(o, jnp.equal)
 
-    def __bool__(self):
-        raise TypeError("The truth value of a NamedArray is ambiguous; use .values")
+    def __ne__(self, o):
+        return self._binary(o, jnp.not_equal)
+
+    __hash__ = object.__hash__
 
     # --------------------------------------------------------
     # Display
     # --------------------------------------------------------
 
     def __repr__(self):
-        core = f", core={self.core_shape}" if self.core_shape else ""
-        return f"NamedArray({self.layout}{core}, dtype={self.dtype})"
-
-    def _display_math(self):
-        if not self.axes:
-            return None
-        return r"\left(" + ",".join(latex_name(a) for a in self.axes) + r"\right)"
-
-    def _display_body(self):
-        rows = []
-        if self.axes:
-            rows.append(inline_row(
-                "<strong>Axes:</strong>",
-                inline_math(r",\quad ".join(
-                    rf"{latex_name(n)} \in 1\ldots {s}" for n, s in self.sizes.items()
-                )),
-            ))
-        if self.core_shape:
-            rows.append(inline_row(
-                "<strong>Unnamed trailing shape:</strong>",
-                "<code>" + str(self.core_shape) + "</code>",
-            ))
         try:
-            rows.append(array_preview(self.values))
-        except Exception:  # noqa: BLE001 - traced values have no preview
-            pass
-        return "".join(rows)
+            body = repr(self.values)
+        except Exception:  # noqa: BLE001 - tracers
+            body = f"Array(shape={self.shape}, dtype={self.dtype})"
+        if not self.axes:
+            return body
+        axes = ", ".join(f"{a}: {n}" for a, n in zip(self.axes, self.batch_shape))
+        return f"{body}\naxes: ({axes})"
 
 
 def align(*arrays):

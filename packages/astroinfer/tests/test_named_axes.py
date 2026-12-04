@@ -2,6 +2,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import numpyro.distributions as dist
 import pytest
 
 import astroinfer as ai
@@ -107,8 +108,13 @@ def test_named_array_scalars_and_raw_arrays():
     x = NamedArray(jnp.ones(3), ("event",))
     assert (2 * x + 1).axes == ("event",)
     assert (1 - x).axes == ("event",)
-    with pytest.raises(AxisError, match="raw array"):
-        x + jnp.ones(3)
+    # A raw array broadcasts by position, as in JAX, and the names stay.
+    y = x + jnp.arange(3.0)
+    assert y.axes == ("event",)
+    np.testing.assert_allclose(y.values, [1.0, 2.0, 3.0])
+    # A raw array that changes the shape gives a plain array.
+    z = x + jnp.ones((2, 3))
+    assert not isinstance(z, NamedArray) and z.shape == (2, 3)
 
 
 def test_named_array_reductions_and_selection():
@@ -122,8 +128,10 @@ def test_named_array_reductions_and_selection():
     assert x.isel(event=0).axes == ("node",)
     assert x.isel(event=slice(0, 2)).sizes == {"event": 2, "node": 4}
     assert x.isel(node=np.array([0, 3])).sizes == {"event": 3, "node": 2}
-    with pytest.raises(AxisError, match="Name the axis"):
-        x.sum(axis=None)
+    # Positional reductions, as for jax.Array.
+    assert float(x.sum()) == 66.0
+    assert x.mean(axis=0).axes == ("node",)
+    assert x.sum(axis=1).axes == ("event",)
     with pytest.raises(IndexError):
         x.isel(event=3)
 
@@ -157,12 +165,56 @@ def test_named_array_apply_must_be_elementwise():
         x.apply(jnp.sum)
 
 
-def test_named_array_has_no_implicit_conversion():
-    x = NamedArray(jnp.ones(3), ("event",))
-    with pytest.raises(TypeError):
-        bool(x)
-    with pytest.raises(TypeError):
-        x[0]
+def test_named_array_behaves_like_a_jax_array():
+    x = NamedArray(jnp.arange(6.0).reshape(2, 3), ("experiment", "draw"))
+    assert x.shape == (2, 3) and x.ndim == 2 and x.size == 6
+    assert x[0].axes == ("draw",)
+    assert x[:, 1].axes == ("experiment",)
+    assert x.T.axes == ("draw", "experiment")
+    assert x.reshape(-1).shape == (6,)
+    assert x["draw", 1].axes == ("experiment",)
+    assert x[{"experiment": 0}].axes == ("draw",)
+    assert x.transpose("draw", "experiment").axes == ("draw", "experiment")
+    # JAX and NumPy functions take it and return plain arrays.
+    assert type(jnp.exp(x)) is not NamedArray
+    np.testing.assert_allclose(jnp.sum(x, axis=1), [3.0, 12.0])
+    np.testing.assert_allclose(jnp.linalg.norm(x), np.linalg.norm(np.arange(6.0)), rtol=1e-6)
+    assert np.asarray(x).shape == (2, 3)
+    assert float(x[1, 2]) == 5.0 and bool(x[0, 1])
+    # NumPyro distributions take it as a parameter or a value.
+    assert dist.Normal(x, 1.0).batch_shape == (2, 3)
+    assert dist.Normal(0.0, 1.0).log_prob(x).shape == (2, 3)
+    # ai.map keeps the names that jnp functions drop.
+    assert ai.map(jnp.exp, x).axes == ("experiment", "draw")
+    # Named alignment for two NamedArrays; positional broadcasting with jnp.add.
+    h = NamedArray(jnp.ones(4), ("hyper",))
+    assert (x + h).axes == ("experiment", "draw", "hyper")
+    assert jnp.add(x, jnp.ones(3)).shape == (2, 3)
+
+
+def test_named_array_repr_is_the_array_repr():
+    x = NamedArray(jnp.arange(3.0), ("event",))
+    text = repr(x)
+    assert text.startswith("Array([0., 1., 2.]") and text.endswith("axes: (event: 3)")
+    assert repr(x.sum()) == repr(jnp.asarray(3.0, dtype=x.dtype))
+    from astroinfer.display import array_node
+    assert "axes: (event: 3)" in array_node(x)
+
+
+def test_named_array_under_jit_and_grad():
+    traces = []
+
+    @jax.jit
+    def f(a):
+        traces.append(1)
+        return (a * 2).sum("draw")
+
+    x = NamedArray(jnp.ones((2, 3)), ("event", "draw"))
+    assert f(x).axes == ("event",)
+    f(NamedArray(jnp.zeros((2, 3)), ("event", "draw")))
+    assert len(traces) == 1
+    g = jax.grad(lambda v: (NamedArray(v, ("e", "d")) ** 2).sum().values)(jnp.ones((2, 3)))
+    np.testing.assert_allclose(g, 2.0)
 
 
 # ============================================================

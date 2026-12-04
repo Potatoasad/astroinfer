@@ -13,7 +13,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from .. import axes as _axes
-from ..display import ObjectDescription, describe_value, format_layout, html_value, section
+from ..display import (
+    ObjectDescription, array_node, describe_value, format_layout, html_value, section,
+)
 from ..distributions.base import Measure, _named_keys
 
 
@@ -521,8 +523,8 @@ class DiscreteMeasure(Measure):
             pts, lw = self._named()
             try:
                 model = (section("Points", pts._repr_html_())
-                         + section("Log weights", lw._repr_html_()))
-                extra["log mass"] = html_value(self.log_mass._repr_html_())
+                         + section("Log weights", array_node(lw)))
+                extra["log mass"] = html_value(array_node(self.log_mass))
             except Exception:  # noqa: BLE001 - traced values inside a transformation
                 model = ""
         return ObjectDescription(

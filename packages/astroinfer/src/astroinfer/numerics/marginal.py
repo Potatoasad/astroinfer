@@ -73,10 +73,10 @@ class Marginal(RichDisplay, AxisPytree):
             layout = self._ai_layout()
         except _axes.AxisError:
             layout = None
-        from ..display import html_value, section
+        from ..display import array_node, html_value, section
         post = self.posterior
         try:
-            value = html_value(self.log_value._repr_html_())
+            value = html_value(array_node(self.log_value))
             model = section("Posterior", post._repr_html_()) if post is not None else ""
         except Exception:  # noqa: BLE001 - traced values inside a transformation
             value, model = describe_value(self.log_value.values), ""

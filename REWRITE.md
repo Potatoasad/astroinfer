@@ -511,3 +511,33 @@ Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 `inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
 The open items are the phase 9 GW and TGMM examples (with `TGMMFit.measure_single` and
 full-covariance truncated Gaussian overlaps), and the phase 10 deprecations that depend on them.
+
+## Named axes rework (in progress)
+
+Requested after review: array first, metadata second.
+
+1. `NamedArray` becomes a thin array wrapper: no `RichDisplay`; `repr` is the JAX array repr plus
+   an `axes:` line; `__jax_array__`/`__array__` so `jnp` and NumPyro functions accept it
+   (returning plain arrays); positional indexing, reductions, `.T`, `.reshape` as for
+   `jax.Array`; named operations `isel`, `sum(axis="name")`, `transpose("a", "b")`,
+   `x["name", i]`. `x + y` aligns by name when both are named; with a raw array it broadcasts
+   by position (as JAX would) and keeps the names when the shape is unchanged.
+2. `Axis(name, latex=None)`: optional; a plain string is an explicit name. Operations that make
+   an axis without a name give it an automatic one (`draw`, `node`, `component`, `event`,
+   `chain`) with a hidden identity. Inherited axes keep their identity, so
+   `telescope.logpdf(telescope.sample(theta), theta)` pairs. Alignment: same identity pairs,
+   different names cross, and two different axes with the same name raise an error that says
+   to rename one (never a silent pairing or product). Objects with unnamed batch axes keep the
+   positional rules; mixing them with axes falls back to positional broadcasting.
+3. Identities are deterministic for a concrete key (a hash of the operation, key and size), so
+   recreating the same object does not recompile a jitted function; inside a trace they come
+   from a counter.
+4. Display indices: conventional symbols (event e, component k, node i, draw j, chain c, others
+   by first letter), collisions resolved within an equation; `Axis(latex=...)` overrides.
+   `DiscreteMeasure` shows its equation, an axis table (index, size, retained or reduced),
+   points and weights.
+5. `Sobol` stratifies mixtures automatically; `share_over=` in `ai.discretize` and
+   `ai.product(..., rule=...)` shares the base randomness along the named axes (keys are not
+   split along them), so physical samples still carry those axes.
+6. Tutorials: introductory ones use no explicit axis names; names appear where they solve a
+   problem.
