@@ -395,178 +395,24 @@ def capability_error(obj, capability, purpose):
     return CapabilityError("\n".join(lines))
 
 
-class Measure(RichDisplay):
+class AxisPytree:
     """
-    A measure over values of ``data_type``: the common interface of
-    distributions, discrete measures and products.
+    Mixin making instances immutable JAX pytrees that take part in named
+    alignment (see :mod:`astroinfer.axes`).
 
-    ``normalized`` says whether the total mass is one. ``capabilities`` is
-    the set of computations the object supports, among ``"sample"``,
-    ``"logpdf"`` and ``"transport"`` (a map from the unit hypercube). Users
-    rarely subclass ``Measure`` directly; subclass ``Distribution`` or
-    ``ConditionalDistribution`` instead.
+    Fields holding arrays, parameter objects, NamedArrays, other such
+    objects or NumPyro distributions are dynamic; every other field is
+    static configuration. The batch axes are the union of the explicit axes
+    (set by ``ai.map``, ``ai.stack`` or ``ai.with_axes``) and the named axes
+    of the objects held. Distributions and numerical rules use it.
     """
-
-    normalized = True
-
-    def _own_capabilities(self):
-        return set()
-
-    def _capability_children(self, capability):
-        """``[(label, child)]`` whose ``capability`` this object needs."""
-        return []
-
-    def _capability_reason(self, capability):
-        """A sentence explaining why ``capability`` is missing, or None."""
-        return None
-
-    @property
-    def capabilities(self):
-        """frozenset of the supported computations."""
-        return frozenset(self._own_capabilities())
-
-    def _require(self, capability, purpose):
-        if capability not in self.capabilities:
-            raise capability_error(self, capability, purpose)
-
-
-@dataclass(eq=False)
-class ConditionalDistribution(Measure):
-    """
-    Conditional distribution p(x | c).
-
-    Subclasses define:
-        data_type                   the output x (None, type, tuple or mapping)
-        parameter_type              the conditions c (None for no conditions)
-        sample_single(*conditions, key=key)  -> one x
-        logpdf_single(*data, *conditions)    -> log p(x | c), a scalar
-
-    Optionally:
-        derived_parameters_single(*conditions)
-                                    -> dict of quantities computed from one
-                                       set of conditions
-
-    The base class provides the batched ``sample``, ``logpdf`` (also
-    ``log_prob``), ``derived_parameters`` and ``condition``, and draws the
-    notebook display. Extra keyword arguments that are not schema names are
-    forwarded to the single methods as context: shared by every element,
-    unless they have named batch axes, in which case they are aligned like
-    the conditions.
-
-    Instances are immutable JAX pytrees (see the module docstring); do not
-    assign to their attributes after construction. ``sample`` always takes
-    an explicit key.
-    """
-
-    data_type = None
-    parameter_type = None
-
-    density_latex = "p"
-    _output_symbol = "x"
-    _condition_symbol = r"\theta"
-
-    def graph(self):
-        """The DAG of this distribution: its conditions and outputs (see astroinfer.graph)."""
-        from ..graph import distribution_graph
-        return distribution_graph(self)
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         _register(cls)
-        try:
-            out, cond = cls._output_type(cls), cls._condition_type(cls)
-        except AttributeError:  # types that live on the instance
-            return
-        _check_names(Schema.from_type(out), Schema.from_type(cond))
 
     # ========================================================
-    # Types and schemas
-    # ========================================================
-
-    def _output_type(self):
-        return self.data_type
-
-    def _condition_type(self):
-        return self.parameter_type
-
-    def _output_schema(self):
-        return Schema.from_type(self._output_type())
-
-    def _condition_schema(self):
-        return Schema.from_type(self._condition_type())
-
-    def _coerce_conditions(self, values):
-        """Conditions as the batching code sees them."""
-        return self._condition_schema().coerce(values)
-
-    def _single_conditions(self, values):
-        """One element's conditions as the single methods receive them."""
-        return values
-
-    # ========================================================
-    # Unbatched law: implemented by the user
-    # ========================================================
-
-    def sample_single(self, *conditions, key, **context):
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement sample_single"
-        )
-
-    def logpdf_single(self, *args, **kwargs):
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement logpdf_single"
-        )
-
-    def derived_parameters_single(self, *conditions, **context):
-        """Quantities computed from one set of conditions; none by default."""
-        return {}
-
-    # Optional transport: a map from the unit hypercube. ``unit_dim`` is the
-    # number of uniform coordinates ONE value needs.
-    unit_dim = None
-
-    def from_unit_single(self, u, *conditions, **context):
-        """Given ONE point ``u`` of the unit hypercube (shape ``(unit_dim,)``)
-        and ONE set of conditions, return ONE value, such that uniform ``u``
-        gives this distribution."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement from_unit_single"
-        )
-
-    # ========================================================
-    # Capabilities
-    # ========================================================
-
-    def _own_capabilities(self):
-        cls, base = type(self), ConditionalDistribution
-        caps = set()
-        if cls.sample_single is not base.sample_single or cls.sample is not base.sample:
-            caps.add("sample")
-        if cls.logpdf_single is not base.logpdf_single or cls.logpdf is not base.logpdf:
-            caps.add("logpdf")
-        if cls.from_unit_single is not base.from_unit_single:
-            caps.add("transport")
-        return caps
-
-    # ========================================================
-    # Keys
-    # ========================================================
-
-    @staticmethod
-    def _resolve_key(key):
-        if key is None:
-            raise TypeError(
-                "sample needs an explicit key: pass key=0 (an int seed) or a "
-                "jax.random.key"
-            )
-        if isinstance(key, np.random.Generator):
-            return jax.random.key(int(key.integers(0, 2**31)))
-        if isinstance(key, (int, np.integer)):
-            return jax.random.key(int(key))
-        return key
-
-    # ========================================================
-    # Batch axes of the distribution itself
+    # Batch axes
     # ========================================================
 
     @property
@@ -695,6 +541,177 @@ class ConditionalDistribution(Measure):
         )
         return stacked._ai_restore(_axes.AxisLayout((axis,), (len(objects),)))
 
+
+
+class Measure(RichDisplay):
+    """
+    A measure over values of ``data_type``: the common interface of
+    distributions, discrete measures and products.
+
+    ``normalized`` says whether the total mass is one. ``capabilities`` is
+    the set of computations the object supports, among ``"sample"``,
+    ``"logpdf"`` and ``"transport"`` (a map from the unit hypercube). Users
+    rarely subclass ``Measure`` directly; subclass ``Distribution`` or
+    ``ConditionalDistribution`` instead.
+    """
+
+    normalized = True
+
+    def _own_capabilities(self):
+        return set()
+
+    def _capability_children(self, capability):
+        """``[(label, child)]`` whose ``capability`` this object needs."""
+        return []
+
+    def _capability_reason(self, capability):
+        """A sentence explaining why ``capability`` is missing, or None."""
+        return None
+
+    @property
+    def capabilities(self):
+        """frozenset of the supported computations."""
+        return frozenset(self._own_capabilities())
+
+    def _require(self, capability, purpose):
+        if capability not in self.capabilities:
+            raise capability_error(self, capability, purpose)
+
+
+@dataclass(eq=False)
+class ConditionalDistribution(Measure, AxisPytree):
+    """
+    Conditional distribution p(x | c).
+
+    Subclasses define:
+        data_type                   the output x (None, type, tuple or mapping)
+        parameter_type              the conditions c (None for no conditions)
+        sample_single(*conditions, key=key)  -> one x
+        logpdf_single(*data, *conditions)    -> log p(x | c), a scalar
+
+    Optionally:
+        derived_parameters_single(*conditions)
+                                    -> dict of quantities computed from one
+                                       set of conditions
+
+    The base class provides the batched ``sample``, ``logpdf`` (also
+    ``log_prob``), ``derived_parameters`` and ``condition``, and draws the
+    notebook display. Extra keyword arguments that are not schema names are
+    forwarded to the single methods as context: shared by every element,
+    unless they have named batch axes, in which case they are aligned like
+    the conditions.
+
+    Instances are immutable JAX pytrees (see the module docstring); do not
+    assign to their attributes after construction. ``sample`` always takes
+    an explicit key.
+    """
+
+    data_type = None
+    parameter_type = None
+
+    density_latex = "p"
+    _output_symbol = "x"
+    _condition_symbol = r"\theta"
+
+    def graph(self):
+        """The DAG of this distribution: its conditions and outputs (see astroinfer.graph)."""
+        from ..graph import distribution_graph
+        return distribution_graph(self)
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        try:
+            out, cond = cls._output_type(cls), cls._condition_type(cls)
+        except AttributeError:  # types that live on the instance
+            return
+        _check_names(Schema.from_type(out), Schema.from_type(cond))
+
+    # ========================================================
+    # Types and schemas
+    # ========================================================
+
+    def _output_type(self):
+        return self.data_type
+
+    def _condition_type(self):
+        return self.parameter_type
+
+    def _output_schema(self):
+        return Schema.from_type(self._output_type())
+
+    def _condition_schema(self):
+        return Schema.from_type(self._condition_type())
+
+    def _coerce_conditions(self, values):
+        """Conditions as the batching code sees them."""
+        return self._condition_schema().coerce(values)
+
+    def _single_conditions(self, values):
+        """One element's conditions as the single methods receive them."""
+        return values
+
+    # ========================================================
+    # Unbatched law: implemented by the user
+    # ========================================================
+
+    def sample_single(self, *conditions, key, **context):
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement sample_single"
+        )
+
+    def logpdf_single(self, *args, **kwargs):
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement logpdf_single"
+        )
+
+    def derived_parameters_single(self, *conditions, **context):
+        """Quantities computed from one set of conditions; none by default."""
+        return {}
+
+    # Optional transport: a map from the unit hypercube. ``unit_dim`` is the
+    # number of uniform coordinates ONE value needs.
+    unit_dim = None
+
+    def from_unit_single(self, u, *conditions, **context):
+        """Given ONE point ``u`` of the unit hypercube (shape ``(unit_dim,)``)
+        and ONE set of conditions, return ONE value, such that uniform ``u``
+        gives this distribution."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement from_unit_single"
+        )
+
+    # ========================================================
+    # Capabilities
+    # ========================================================
+
+    def _own_capabilities(self):
+        cls, base = type(self), ConditionalDistribution
+        caps = set()
+        if cls.sample_single is not base.sample_single or cls.sample is not base.sample:
+            caps.add("sample")
+        if cls.logpdf_single is not base.logpdf_single or cls.logpdf is not base.logpdf:
+            caps.add("logpdf")
+        if cls.from_unit_single is not base.from_unit_single:
+            caps.add("transport")
+        return caps
+
+    # ========================================================
+    # Keys
+    # ========================================================
+
+    @staticmethod
+    def _resolve_key(key):
+        if key is None:
+            raise TypeError(
+                "sample needs an explicit key: pass key=0 (an int seed) or a "
+                "jax.random.key"
+            )
+        if isinstance(key, np.random.Generator):
+            return jax.random.key(int(key.integers(0, 2**31)))
+        if isinstance(key, (int, np.integer)):
+            return jax.random.key(int(key))
+        return key
+
     @staticmethod
     def _split_key(rest, key):
         if len(rest) > 1 or (rest and key is not None):
@@ -819,6 +836,10 @@ class ConditionalDistribution(Measure):
         broadcast with the conditions' batch axes as in NumPy.
         """
         self._require("transport", f"{self._display_title()}.from_unit")
+        if type(u).__name__ == "SeedBank":
+            if u.kind != "unit":
+                raise TypeError("from_unit needs a SeedBank of unit-cube points")
+            u = u.values
         schema = self._condition_schema()
         conds, context, rest = schema.bind(args, kwargs)
         if rest:
@@ -1082,7 +1103,6 @@ def _type_text(t):
     return getattr(t, "__name__", repr(t))
 
 
-_register(ConditionalDistribution)
 
 
 @dataclass(eq=False)

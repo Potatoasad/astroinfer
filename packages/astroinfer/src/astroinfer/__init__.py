@@ -17,6 +17,7 @@ Layout (each layer only imports the ones above it):
     representations  Fit/Fitter protocol, registry, the built-in raw representation
     catalog       Catalog of per-event posteriors and their representations
     detection     detection triggers P(detected | d) and injection tables
+    numerics      DiscreteMeasure, discretization rules, integrate, log_integrate
 """
 from . import detection, generative, marginal, representations
 from .axes import AxisError, AxisLayout, NamedArray, concatenate, map, stack, with_axes
@@ -59,6 +60,19 @@ from .parameters import (
     parameter,
     parameter_dataclass,
 )
+from .numerics import (
+    DiscreteMeasure,
+    DiscretizationRule,
+    Importance,
+    MonteCarlo,
+    Quadrature,
+    SeedBank,
+    Sobol,
+    Stratified,
+    discretize,
+    integrate,
+    log_integrate,
+)
 from .population import PopulationModel
 from .posterior import PosteriorData
 from .representations import RawFit, RawSamples, register
@@ -77,6 +91,17 @@ __all__ = [
     "infer",
     "sample",
     "CapabilityError",
+    "DiscreteMeasure",
+    "DiscretizationRule",
+    "Importance",
+    "MonteCarlo",
+    "Quadrature",
+    "SeedBank",
+    "Sobol",
+    "Stratified",
+    "discretize",
+    "integrate",
+    "log_integrate",
     "Distribution",
     "Measure",
     "MixtureDistribution",

@@ -1,0 +1,290 @@
+---
+kernelspec:
+  name: python3
+  display_name: Python 3
+---
+
+# Integration
+
+```{code-cell} python
+:tags: [remove-cell]
+
+get_ipython().display_formatter.formatters["text/markdown"].enabled = False
+import astroinfer.display
+astroinfer.display.set_options(expanded=True)
+```
+
+Most numbers in hierarchical inference are integrals: an evidence, a selection fraction, an
+expectation under a population. astroinfer computes them in two steps. A *discretization rule*
+turns a distribution into a *discrete measure*, a set of weighted points, and integration sums an
+integrand over those points. The rule never sees the integrand, so one set of points serves many
+integrands.
+
+```{code-cell} python
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+from jax.scipy.special import ndtri
+from jax.scipy.stats import norm
+
+import astroinfer as ai
+from astroinfer import parameter_dataclass
+
+jax.config.update("jax_enable_x64", True)
+
+
+@parameter_dataclass
+class Star:
+    flux: float
+
+
+@dataclass(eq=False)
+class LogNormalFlux(ai.Distribution):
+    """ONE star's flux, log-normally distributed."""
+
+    mu: jax.Array = None
+    sigma: jax.Array = None
+    data_type = Star
+    unit_dim = 1
+
+    def sample_single(self, key):
+        return Star(flux=jnp.exp(self.mu + self.sigma * jax.random.normal(key)))
+
+    def logpdf_single(self, star):
+        return norm.logpdf(jnp.log(star.flux), self.mu, self.sigma) - jnp.log(star.flux)
+
+    def from_unit_single(self, u):
+        return Star(flux=jnp.exp(self.mu + self.sigma * ndtri(u[0])))
+
+
+population = LogNormalFlux(mu=jnp.asarray(0.0), sigma=jnp.asarray(0.5))
+```
+
+`LogNormalFlux` implements all three capabilities: sampling, a density, and a transport from the
+unit interval, the inverse CDF.
+
+## Discrete measures
+
+A `DiscreteMeasure` is $\mu(dx) = \sum_i w_i\,\delta_{x_i}(dx)$. It holds points, log weights
+($-\infty$ for a zero weight) and the names of its *integration axes*, the axes that integration
+sums over. Any other axis of the points is an external batch axis. The measure is not necessarily
+normalized and not necessarily made by sampling:
+
+```{code-cell} python
+points = Star(flux=jnp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]), batch_axes=("event", "node"))
+mu = ai.DiscreteMeasure(points, log_weights=jnp.log(jnp.array([0.2, 0.3, 0.5])),
+                        integration_axes=("node",))
+mu.batch_axes, mu.integration_axes, mu.log_mass
+```
+
+The log weights here are a raw array along the integration axis `node`; a `NamedArray` may carry
+more axes. `log_mass` is the log of the total weight, one value per event, here 0 because the
+weights sum to one. `DiscreteMeasure.from_samples(points, integration_axes=...)` gives every point
+the weight $1/N$, which is right for unweighted draws.
+
+`integrate(f)` computes $\sum_i w_i f(x_i)$ and `log_integrate(g)` computes
+$\log \sum_i w_i\, e^{g(x_i)}$, stably. Both reduce the integration axes and keep the others:
+
+```{code-cell} python
+mu.integrate(lambda s: s.flux).values, mu.log_integrate(lambda s: -s.flux).values
+```
+
+The mean fluxes of the two events are 2.3 and 5.3. `log_integrate` is the log of an integral of
+an exponential, not the integral of a log; for the latter use `integrate` with a log integrand.
+
+`reweight` multiplies the weights by $e^{g(x)}$, from a function of one point or from values
+already computed. It changes no point and does not normalize. Values with a new named axis give
+one measure per entry of that axis:
+
+```{code-cell} python
+tilt = ai.NamedArray(jnp.array([0.0, -0.5]), axes=("hyper",))
+tilted = mu.reweight(log_values=ai.map(lambda s, a: a * s.flux, mu.points, tilt))
+tilted.batch_sizes, tilted.log_mass.values
+```
+
+`normalize()` divides by the total mass. A measure whose total mass is zero has no normalized
+form: outside `jax.jit` this raises, and under `jit` the weights of such a measure become NaN.
+
+A zero weight contributes exactly zero to every sum, even where the integrand is NaN or infinite.
+This is what padded points rely on. A NaN at a point with positive weight is not hidden; it makes
+the integral NaN. With every weight zero, `integrate` gives 0 and `log_integrate` gives $-\infty$.
+
+`sample(key, N, axis)` resamples the points in proportion to their weights, and `diagnostics()`
+gives the total mass, the number of points with nonzero weight, the effective sample size
+$(\sum w)^2 / \sum w^2$, the largest normalized weight and the number of invalid weights. The
+effective sample size describes the weights; it is not an error estimate of an integral.
+
+## Discretization rules
+
+`ai.discretize(p, rule=..., key=...)` applies a rule to a distribution. Here are 2048 Monte Carlo
+draws and 2048 Sobol points, each used to estimate the mean flux, whose exact value is
+$e^{\sigma^2/2} = 1.1331$:
+
+```{code-cell} python
+mc = ai.discretize(population, rule=ai.MonteCarlo(N=2048), key=0)
+qmc = ai.discretize(population, rule=ai.Sobol(N=2048), key=0)
+mc.integrate(lambda s: s.flux).values, qmc.integrate(lambda s: s.flux).values
+```
+
+The Monte Carlo estimate is 1.1469 and the Sobol estimate 1.1315. The rule owns its axis name,
+`node` by default, so `discretize` takes none. A random rule needs a key; a deterministic one,
+such as `ai.Quadrature`, ignores it.
+
+The built-in rules are:
+
+- `ai.MonteCarlo(N, axis)`: N independent draws, weights $1/N$. Needs sampling.
+- `ai.Sobol(N, axis, randomize="shift")`: N Sobol points pushed through the transport, weights
+  $1/N$. N must be a power of two. The points come from the host and depend only on N and the
+  distribution's `unit_dim`; the key draws one random shift of all of them. `randomize="none"`
+  uses fixed points.
+- `ai.Quadrature(nodes, family, axis)`: a tensor-product Gauss-Legendre or midpoint rule on the
+  unit cube, pushed through the transport. `axis` is one name for the flattened grid, or one name
+  per dimension.
+- `ai.Importance(proposal, rule)`: discretizes the proposal with `rule` and multiplies the weights
+  by $p(x)/q(x)$. The weights are not normalized; call `normalize()` for the self-normalized
+  estimator.
+- `ai.Stratified(rule)`: for a mixture, discretizes each component with `rule` and weights it by
+  its mixture probability. The mixture's component axis becomes an integration axis.
+
+A rule states the capabilities it needs. Sobol and quadrature need a transport, and a
+distribution without one raises `ai.CapabilityError` naming the part to blame. No rule falls back
+to another.
+
+### Writing a rule
+
+A rule is a class with one method, `discretize_single`, written for ONE distribution and ONE key.
+`ai.MonteCarlo` is implemented as follows:
+
+```{code-cell} python
+@dataclass(eq=False)
+class MyMonteCarlo(ai.DiscretizationRule):
+    """N independent draws with equal weights."""
+
+    N: int = 1000
+    axis: str = "node"
+
+    requires = ("sample",)
+
+    def discretize_single(self, p, key):
+        """Given ONE sampleable distribution and ONE key, return ONE equal-weight measure."""
+        points = p.sample(N=self.N, axis=self.axis, key=key)
+        return ai.DiscreteMeasure.from_samples(points, integration_axes=(self.axis,))
+
+
+ai.discretize(population, rule=MyMonteCarlo(N=4096), key=1).integrate(lambda s: s.flux).values
+```
+
+`ai.discretize` maps the rule over the batch axes of the distribution, gives each element its own
+key and checks `requires` before running it. The display of a rule lists its configuration and
+the docstring of `discretize_single`, with no display code:
+
+```{code-cell} python
+MyMonteCarlo(N=4096)
+```
+
+## Batches of distributions
+
+A distribution with named batch axes is discretized element by element, with independent
+randomness, and the axes stay external. Here are three populations with different widths:
+
+```{code-cell} python
+widths = ai.NamedArray(jnp.array([0.25, 0.5, 1.0]), axes=("hyper",))
+populations = ai.map(lambda s: LogNormalFlux(mu=jnp.asarray(0.0), sigma=s), widths)
+measures = ai.discretize(populations, rule=ai.Sobol(N=1024), key=2)
+measures.batch_sizes, measures.integrate(lambda s: s.flux).values
+```
+
+The estimates are 1.0314, 1.1322 and 1.6617, against exact values $e^{\sigma^2/2}$ of 1.0317,
+1.1331 and 1.6487. The widest population has the heaviest tail and the largest error. A rule's own fields may also
+carry named axes. An `ai.Importance` rule whose proposal has an `event` axis, for example, uses
+each event's proposal for that event.
+
+## Shared base points
+
+Each batch element gets its own key, so the Sobol points above differ between the three widths.
+To reuse the same base points everywhere, which gives common random numbers, make them once and
+push them through each distribution with `from_unit`:
+
+```{code-cell} python
+bank = ai.Sobol(N=1024, axis="node").base_points(dimension=1, key=0)
+fluxes = populations.from_unit(bank)
+fluxes.batch_sizes
+```
+
+The bank's `node` axis and the populations' `hyper` axis have different names, so they cross:
+every population sees the same 1024 points.
+
+## Integrals inside inference
+
+With a fixed key, a Sobol estimate is a deterministic and differentiable function of the
+population's parameters. That is what a gradient-based sampler such as NUTS needs: the same
+target at every evaluation. Here is the log evidence of three flux measurements, under a
+population with an unknown log-mean:
+
+```{code-cell} python
+fluxes_seen = jnp.array([0.8, 1.3, 1.1])
+
+
+@jax.jit
+def log_evidence(mu):
+    p = LogNormalFlux(mu=mu, sigma=jnp.asarray(0.5))
+    return ai.log_integrate(
+        lambda s: jnp.sum(norm.logpdf(fluxes_seen, s.flux, 0.2)),
+        over=p, rule=ai.Sobol(N=1024), key=0,
+    ).values
+
+
+log_evidence(0.0), jax.grad(log_evidence)(0.0)
+```
+
+The log evidence at $\mu = 0$ is $-1.059$ and its derivative 0.180. Calling `log_evidence` again
+with another value of $\mu$ reuses the compiled function and the same base points.
+
+`ai.integrate` and `ai.log_integrate` take a discrete measure directly, or a distribution with a
+`rule=`. A continuous distribution without a rule raises, because no rule is chosen silently. A
+discrete measure with a rule also raises, because it would be discretized again.
+
+Fixed randomness is not enough for every integrand. A sharp detection threshold, a categorical
+choice of mixture component or a transport with jumps makes the estimate discontinuous in the
+parameters, and its gradient then misses those jumps. For mixtures, `ai.Stratified` keeps the
+component of every point fixed, so the estimate is smooth in the mixture weights.
+
+## Numerical products
+
+A product measure whose outer measure is discrete can be discretized one kernel at a time.
+`ai.product(outer, kernel, combine=..., rule=..., key=...)` applies `rule` to the kernel at every
+outer point and multiplies the weights. The result has both sets of integration axes:
+
+```{code-cell} python
+@parameter_dataclass
+class Observed:
+    star: Star
+    noise: Star
+
+
+class NoiseGivenStar(ai.ConditionalDistribution):
+    parameter_type = Star
+    data_type = Star
+    unit_dim = 1
+
+    def sample_single(self, star, key):
+        return Star(flux=0.1 * star.flux * jax.random.normal(key))
+
+    def logpdf_single(self, noise, star):
+        return norm.logpdf(noise.flux, 0.0, 0.1 * star.flux)
+
+    def from_unit_single(self, u, star):
+        return Star(flux=0.1 * star.flux * ndtri(u[0]))
+
+
+stars = ai.discretize(population, rule=ai.Sobol(N=256, axis="star_node"), key=0)
+joint = ai.product(stars, NoiseGivenStar(), combine=Observed,
+                   rule=ai.Sobol(N=64, axis="noise_node"), key=1)
+joint.integration_axes, joint.integrate(lambda o: o.noise.flux ** 2).values
+```
+
+The mean squared noise is 0.0161, close to $0.01\,E[f^2] = 0.01\,e^{2\sigma^2} = 0.0165$. Without
+`rule=`, `ai.product(stars, NoiseGivenStar(), combine=Observed)` stays a lazy product, and
+`ai.integrate(..., over=joint, rule=...)` discretizes it the same way. The outer measure must
+already be discrete: a continuous outer measure is never discretized silently.

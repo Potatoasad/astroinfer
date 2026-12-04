@@ -476,9 +476,16 @@ class ProductMeasure(ConditionalDistribution):
     def __post_init__(self):
         if not callable(self.combine):
             raise TypeError("combine must be a callable or a parameter type")
-        self.outer = as_distribution(self.outer, "The outer measure")
-        _check_component("The outer measure", self.outer)
-        outer_type = self.outer._output_type()
+        from ..numerics.measure import DiscreteMeasure
+
+        if isinstance(self.outer, DiscreteMeasure):
+            self._discrete_outer = True
+            outer_type = type(self.outer.points)
+        else:
+            self._discrete_outer = False
+            self.outer = as_distribution(self.outer, "The outer measure")
+            _check_component("The outer measure", self.outer)
+            outer_type = self.outer._output_type()
         kernel = self.kernel
         remaining = None
         if isinstance(kernel, ConditionalDistribution) or not callable(kernel):
@@ -514,8 +521,9 @@ class ProductMeasure(ConditionalDistribution):
         self._mode = mode
         if self.split is None and is_parameter_type(self.combine):
             self.split = _field_split(self.combine)
+        outer_schema = Schema("none") if self._discrete_outer else self.outer._condition_schema()
         self._conditions = _union([
-            ("the outer measure", self.outer._condition_schema()),
+            ("the outer measure", outer_schema),
             ("the kernel", Schema.from_type(remaining)),
         ])
         self._kernel_conditions = remaining
@@ -583,7 +591,7 @@ class ProductMeasure(ConditionalDistribution):
 
     @property
     def unit_dim(self):
-        if self._mode == "function":
+        if self._mode == "function" or self._discrete_outer:
             return None
         a, b = self.outer.unit_dim, self.kernel.unit_dim
         return None if a is None or b is None else a + b
@@ -614,7 +622,12 @@ class ProductMeasure(ConditionalDistribution):
             out.append((f"Kernel: {self.kernel._display_title()}", self.kernel))
         return out
 
+    def _kernel_label(self):
+        return _fn_name(self.kernel) if self._mode == "function" else self.kernel._display_title()
+
     def _own_capabilities(self):
+        if self._discrete_outer:
+            return set()
         caps = {"sample", "logpdf", "transport"}
         for _, c in self._factors():
             caps &= set(c.capabilities)
@@ -625,9 +638,14 @@ class ProductMeasure(ConditionalDistribution):
         return caps
 
     def _capability_children(self, capability):
-        return self._factors()
+        return [] if self._discrete_outer else self._factors()
 
     def _capability_reason(self, capability):
+        if self._discrete_outer:
+            return (
+                "has a discrete outer measure; integrate it with ai.integrate or "
+                "ai.product(..., rule=...), which discretizes the kernel at every point."
+            )
         if capability == "logpdf" and self.split is None:
             return (
                 "assembles its value with a function that has no inverse; "
@@ -652,7 +670,8 @@ class ProductMeasure(ConditionalDistribution):
 
     def _display_density(self, cond_tex, out_tex):
         lhs = super()._display_density(cond_tex, out_tex)
-        return lhs + " = " + _factor_tex(self.outer) + r"\, " + self._kernel_tex()
+        outer = r"\mu(x)" if self._discrete_outer else _factor_tex(self.outer)
+        return lhs + " = " + outer + r"\, " + self._kernel_tex()
 
     def _display_model(self):
         items = [("outer measure", self.outer)]
@@ -1142,7 +1161,7 @@ class MixtureDistribution(ConditionalDistribution):
             return (
                 "has no transport: choosing a component is a discontinuous "
                 "function of the uniform coordinates. Integrate over the "
-                "components explicitly (stratify by component) instead."
+                "components explicitly with ai.Stratified(rule=...) instead."
             )
         return None
 

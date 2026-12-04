@@ -49,6 +49,7 @@ project:
         - file: user-guide/named-axes.md
         - file: user-guide/measurement-processes.md
         - file: user-guide/distributions.md
+        - file: user-guide/integration.md
         - file: user-guide/numpyro-models.md
         - file: user-guide/marginalization.md
         - file: user-guide/population-models.md

@@ -272,6 +272,10 @@ def _map(fn, args, kwargs, *, only=None, inner_names=True, positional_output=Fal
     flat, treedef = jax.tree_util.tree_flatten(
         (args, tuple(kwargs[k] for k in keys)), is_leaf=is_unit
     )
+    # A NamedArray without named axes is ONE value: pass its array.
+    flat = [x.values if isinstance(x, NamedArray) and not x.axes else x for x in flat]
+    args, kw = treedef.unflatten(flat)
+    kwargs = dict(zip(keys, kw))
     units = [i for i, x in enumerate(flat) if is_unit(x)]
     layouts = {i: flat[i]._ai_layout() for i in units}
     named = [i for i in units if layouts[i] is not None and layouts[i].ndim]

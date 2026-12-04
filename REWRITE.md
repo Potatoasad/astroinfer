@@ -275,8 +275,58 @@ Deviations and notes:
    axes).
 4. Bound conditions are labelled "(bound condition)" in the display, where they were "(bound)".
 
+## Phase 5: discrete measures and numerical integration (done)
+
+Delivered (package `astroinfer/numerics`):
+
+- `DiscreteMeasure(points, log_weights, integration_axes)`: weighted points with external and
+  integration axes; `from_samples`, `log_mass`, `reweight` (a function of ONE point or named
+  values, which may add axes), `normalize` (with a validity policy), `integrate`,
+  `log_integrate`, weighted resampling (`sample`), `diagnostics()`, stacking and concatenation,
+  pytree registration and the alignment protocol (so `ai.map` can return one per element).
+- `DiscretizationRule` with `discretize_single(p, key)`, `requires` and `stochastic`; the
+  built-in `MonteCarlo`, `Sobol`, `Quadrature`, `Importance` and `Stratified`; `ai.discretize`,
+  which maps a rule over the batch axes of the distribution and of the rule's own fields, with an
+  independent key per element, after checking capabilities with path errors.
+- `SeedBank` and `rule.base_points(dimension, key)` for shared base points; `from_unit` accepts a
+  bank.
+- `ai.integrate` and `ai.log_integrate` over a discrete measure, or a distribution with an
+  explicit rule; the numerical product `ai.product(discrete_outer, kernel, combine=...,
+  rule=..., key=...)`.
+- `AxisPytree`, the pytree and named-axis machinery of distributions, moved into a mixin that
+  rules share.
+- Tests: `tests/test_numerics.py` (24), covering the phase 5 acceptance list, including masking of
+  NaN and infinite values at zero weights, all-zero measures, extreme log weights, Monte Carlo,
+  Sobol and quadrature convergence, exact Gauss-Legendre polynomial integration, independent and
+  shared randomness, event-specific importance proposals, stratified mixtures (with a gradient
+  in the weights), nested integration axes, and a fixed-key Sobol evidence under `jit` and `grad`
+  that compiles once. The suite is 481 passed, 1 skipped.
+- Documentation: `docs/user-guide/integration.md`.
+
+Deviations and notes:
+
+1. `Sobol` requires N to be a power of two. The Sobol points are computed on the host from N and
+   `unit_dim` (both static); randomization is one uniform shift modulo 1 drawn from the key (a
+   Cranley-Patterson rotation), which works under `jit`. Owen scrambling is not offered.
+   `randomize="none"` uses the points shifted by 1/(2N).
+2. `Quadrature` offers `gauss_legendre` and `midpoint` on the unit cube, pushed through the
+   transport. Rules with signed weights are not provided. Gauss-Legendre through an inverse CDF
+   with infinite tails converges slowly.
+3. The points of a `DiscreteMeasure` need named axes. Its capabilities are `sample` (weighted
+   resampling) only.
+4. `normalize()` raises outside `jit` for a measure with zero, infinite or NaN mass; under `jit`
+   (and with `on_invalid="nan"`) such a measure's weights become NaN.
+5. A `NamedArray` without named axes now reaches a function mapped by `ai.map` as its plain array,
+   like one element of a named array.
+6. `Stratified` handles ONE mixture, unconditioned or bound, with listed or batched components; it
+   does not recurse into nested mixtures.
+7. A lazy `ProductMeasure` with a discrete outer measure has no capabilities of its own; it is
+   integrated with a rule for the kernel.
+8. `ai.log_integrate(..., rule=MarginalizationRule)` is wired to `marginalize`, which arrives in
+   phase 6.
+
 ## Next phases
 
 Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 `inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
-Phase 5 (DiscreteMeasure, rules and integration) is next.
+Phase 6 (direct and analytic marginalization) is next.
