@@ -9,7 +9,7 @@ Bayesian inference, but not JAX or astroinfer.
 | # | example | topics |
 |---|---|---|
 | 1 | [Is this coin rigged?](examples/01_coin_flips.ipynb) | parameter types, a first `MeasurementProcess`, `sample`, `logpdf` and `PE` |
-| 2 | [The lighthouse](examples/02_lighthouse.ipynb) | batch and core axes, indexing, JAX gradients, supports and `LatentSpace` |
+| 2 | [The lighthouse](examples/02_lighthouse.ipynb) | batch, core and named axes, indexing, JAX gradients, supports and `LatentSpace`, corner plots |
 | 3 | [A transiting planet](examples/03_transit.ipynb) | methods on a data class, `as_posterior=True`, posterior predictive checks |
 | 4 | [The doctor's office](examples/04_doctors_office.ipynb) | `PosteriorData`, derived parameters, custom displays |
 | 5 | [The coin mint](examples/05_coin_mint.ipynb) | population models with `astroinfer.generative`, writing your own leaf |

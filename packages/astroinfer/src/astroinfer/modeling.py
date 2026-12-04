@@ -556,14 +556,23 @@ def _positional(name, obs, conds):
     named = [lay for lay in layouts if lay is not None and lay.ndim]
     if not named:
         return obs, conds
+    from .axes import Axis
+
+    def explicit(a):
+        return not (isinstance(a, Axis) and a.automatic)
+
     longest = max(named, key=lambda lay: lay.ndim)
     for lay in named:
-        if longest.names[longest.ndim - lay.ndim:] != lay.names:
-            raise AxisError(
-                f"{name}: inside a NumPyro model, named inputs must have the same "
-                f"trailing axes in the same order (as plates give them); got "
-                f"{longest.names} and {lay.names}"
-            )
+        # Plates are positional: axes line up from the right. Only two names
+        # chosen by the user that disagree at one position are an error;
+        # automatic names (an automatic draw axis, say) follow the position.
+        for a, b in zip(reversed(longest.names), reversed(lay.names)):
+            if explicit(a) and explicit(b) and str(a) != str(b):
+                raise AxisError(
+                    f"{name}: inside a NumPyro model, named inputs must have the same "
+                    f"trailing axes in the same order (as plates give them); got "
+                    f"{longest.labels} and {lay.labels}"
+                )
 
     def strip(v):
         if isinstance(v, Parameters) and (layout_of(v) or ()) and layout_of(v).ndim:

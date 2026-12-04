@@ -188,52 +188,54 @@ coin = Coin(p=0.7)
 coin
 ```
 
-We ask the measurement process to run the 50-flip experiment 1000 times for this coin, and get
-back a batch of data:
+We ask the measurement process to run the 50-flip experiment 1000 times for this coin:
 
 ```{code-cell} python
 d = experiment.sample(coin, N=1000, key=0)
 d
 ```
 
-`d` is one `Flips` object that holds all 1000 experiments. Its `heads` field is a 1000 by 50
-array of `True` and `False`, with one row per experiment and one column per flip.
-
-The likelihood works on the whole batch, and returns one value of $\log\mathcal{L}(d\mid\theta)$
-for each of the 1000 experiments:
+`d` is one `Flips` object that holds all 1000 experiments: the display lists their batch axis,
+named `draw` automatically, and the core axis `flip` of each experiment. The likelihood works on
+the whole batch, and returns one value of $\log\mathcal{L}(d\mid\theta)$ per experiment:
 
 ```{code-cell} python
 log_like = experiment.logpdf(d, coin)
-log_like.shape
+log_like
 ```
 
 `sample_single` and `logpdf_single` were written for one experiment. astroinfer applies them to
-batches of any shape with `jax.vmap` and manages the random keys.
+batches of any shape and manages the random keys.
 
 Parameter estimation samples the posterior of $p$ with NUTS. Here we give it the first
-experiment, `d[0]`, and a uniform prior on $p$:
+experiment and a uniform prior on $p$:
 
 ```{code-cell} python
 priors = {"p": dist.Uniform(0, 1)}
-posterior = experiment.PE(d[0], priors, seed=0)
-posterior["p"].mean()
+posterior = experiment.PE(d[0], priors, seed=0, as_posterior=True)
+posterior
 ```
 
-The posterior is much narrower than the prior after 50 flips:
+After 50 flips, 33 of them heads, the posterior is much narrower than the prior, and its 90%
+interval, 0.54 to 0.76, contains the true $p = 0.7$:
 
 ```{code-cell} python
-p_grid = jnp.linspace(0.001, 0.999, 200)
-prior_density = jnp.exp(priors["p"].log_prob(p_grid))
-
-fig, ax = plt.subplots(figsize=(6, 2.8))
-ax.hist(posterior["p"], bins=40, density=True, color="#418FC5",
-        label="posterior")
-ax.plot(p_grid, prior_density, color="#E0A348", lw=2, label="prior")
-ax.axvline(coin.p, color="#17243D", ls="--", label="true $p$")
-ax.set(xlabel="probability of heads $p$", ylabel="density",
-       title="Prior and posterior of $p$ from the first experiment")
-ax.legend();
+prior = Coin.distribution(p=priors["p"])
+ai.corner_plot([prior.sample(key=1, N=4000), posterior.theta, coin],
+               labels=["prior", "posterior", "true coin"])
 ```
+
+The evidence of each experiment, $\int \mathcal{L}(d\mid p)\,\pi(p)\,dp$, is an integral over the
+prior. `ai.discretize` turns the prior into 1024 weighted Sobol points, and `log_integrate` sums
+the likelihood over them, for the first ten experiments at once:
+
+```{code-cell} python
+nodes = ai.discretize(prior, rule=ai.Sobol(N=1024), key=0)
+nodes.log_integrate(log_values=experiment.logpdf(d[:10], nodes.points))
+```
+
+The points have an automatic `node` axis and the experiments their `draw` axis, so every
+experiment meets every point, and the integral reduces `node`: one evidence per experiment.
 
 :::{dropdown} Imports for this example
 ```{literalinclude} snippets/coin_flip.py
@@ -394,24 +396,14 @@ uniform priors that span a range of periods, transit times and radii:
 priors = {"period": dist.Uniform(2, 4), "t0": dist.Uniform(0, 2),
           "radius": dist.Uniform(0, 0.3)}
 posterior = telescope.PE(lightcurve, priors, seed=0, as_posterior=True)
+posterior
 ```
 
-`posterior.theta` holds the samples as a batch of `Planet` objects, indexed by chain and draw;
-`stack_samples()` merges those two axes into one. The radius and the period against each other,
-and the time of first transit, with the true values:
+`posterior.theta` holds the samples as a batch of `Planet` objects, indexed by chain and draw. A
+corner plot shows every pair of parameters, with the true planet as a star:
 
 ```{code-cell} python
-samples = posterior.stack_samples().theta
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 3.2), layout="constrained")
-ax1.scatter(samples.period, samples.radius, s=2, alpha=0.2, color="#418FC5")
-ax1.plot(truth.period, truth.radius, "x", ms=10, mew=2, color="#E0A348")
-ax1.set(xlabel="orbital period $P$ [days]",
-        ylabel="planet radius $R_p$ [stellar radii]",
-        title="Posterior samples of $P$ and $R_p$")
-ax2.hist(samples.t0, bins=50, color="#418FC5")
-ax2.axvline(truth.t0, color="#E0A348", lw=2)
-ax2.set(xlabel="time of first transit $T_0$ [days]", ylabel="samples",
-        title="Posterior of $T_0$");
+ai.corner_plot([posterior.theta, truth], labels=["posterior", "true planet"])
 ```
 
 For the posterior predictive, `posterior_predictive` draws noiseless light curves from 100
@@ -513,12 +505,12 @@ Population model $\pi(\theta\mid\Lambda)$
 :::
 
 $\log_{10}L$ follows a normal distribution truncated to $[-3, 5]$, and the distance is uniform
-between 0.5 and 2 kpc. The variable names match the fields of `Star`, and the hyperparameter
-names are the keys of $\Lambda$.
+between 0.5 and 2 kpc. The population is a distribution over `Star`, given field by field, and
+conditioned on the hyperparameters, a `Hyper`.
 
 ```{literalinclude} snippets/star_population.py
 :start-after: --- population
-:end-before: --- theta
+:end-before: --- measurement
 :language: python
 ```
 
@@ -629,7 +621,7 @@ The measured log flux and parallax of one star.
 
 ```{literalinclude} snippets/star_population.py
 :start-after: --- data
-:end-before: --- measurement
+:end-before: --- population
 :language: python
 ```
 
@@ -641,10 +633,11 @@ We draw 200 stars from the population with $\mu_L = 0$ and $\sigma_L = 0.7$ and 
 one. `population.sample` returns a dictionary of arrays, and `Star.from_dict` turns it into a
 batch of 200 `Star` objects:
 
+We draw 200 stars from the population and measure them:
+
 ```{code-cell} python
-Lambda_true = {"mu_L": 0.0, "sigma_L": 0.7}
-draws = population.sample(Lambda_true, key=jax.random.key(0), shape=(200,))
-stars = Star.from_dict(draws)
+Lambda_true = Hyper(mu_L=0.0, sigma_L=0.7)
+stars = population.sample(Lambda_true, key=0, N=200)
 
 telescope = Telescope(sigma_log_flux=0.2, sigma_parallax=0.3)
 data = telescope.sample(stars, key=1)
@@ -655,57 +648,49 @@ Nearby stars have large parallaxes, and the measured flux falls with distance, w
 that comes from the spread of luminosities:
 
 ```{code-cell} python
-fig, ax = plt.subplots(figsize=(6, 3.2))
-ax.scatter(data.parallax, data.log_flux, s=8, color="#418FC5")
-ax.set(xlabel=r"measured parallax $\hat\varpi$ [mas]",
-       ylabel=r"measured $\log_{10}\hat F$",
-       title="Measured parallax and log flux of 200 stars");
+ai.corner_plot(data)
 ```
 
-`population_inference` samples $\Lambda$ with NUTS. For each star, the likelihood of $\Lambda$
-integrates over the unknown $\theta$ with 2000 Monte Carlo draws from the population:
+The likelihood of $\Lambda$ for one star integrates over its unknown $\theta$,
+$\int \mathcal{L}(d\mid\theta)\,\pi(\theta\mid\Lambda)\,d\theta$. In a NumPyro model,
+`ai.discretize` turns the population at the current $\Lambda$ into 2048 Sobol points, the same
+points at every step because the key is fixed, and `log_integrate` sums each star's likelihood
+over them, one log integral per star. The stars are independent, so the model adds them:
 
 ```{code-cell} python
-hyper_priors = {"mu_L": dist.Uniform(-2, 2), "sigma_L": dist.Uniform(0.1, 2)}
-posterior = telescope.population_inference(data, population, hyper_priors,
-                                           N=2000, seed=0)
+hyperprior = Hyper.distribution(mu_L=dist.Uniform(-2, 2), sigma_L=dist.Uniform(0.1, 2))
+
+
+def model(data):
+    L = ai.sample("Lambda", hyperprior)
+    nodes = ai.discretize(population.condition(L), rule=ai.Sobol(N=2048), key=0)
+    log_Z = nodes.log_integrate(log_values=telescope.logpdf(data, nodes.points))
+    ai.factor("stars", log_Z.sum())
+
+
+posterior = ai.infer(model, data, seed=0, summary=False)
 posterior.summary()
 ```
 
-The posterior gives $\mu_L = 0.05 \pm 0.06$ and $\sigma_L = 0.74 \pm 0.04$, within one standard
-deviation of the true values of 0 and 0.7.
-
-On the left are the posterior samples of $\Lambda$. On the right, each line is the population
-distribution $\pi(\log_{10}L\mid\Lambda)$ for one of 100 posterior samples, drawn over a
-histogram of the true luminosities of the 200 stars, which the analysis never saw:
+The posterior gives $\mu_L = 0.08 \pm 0.06$ and $\sigma_L = 0.75 \pm 0.04$, within two standard
+deviations of the true values of 0 and 0.7:
 
 ```{code-cell} python
-samples = posterior.stack_samples().to_dataframe()
-hyper = samples.sample(100, random_state=0)
-mu, sigma = hyper["mu_L"].to_numpy(), hyper["sigma_L"].to_numpy()
-grid = jnp.linspace(-3, 3, 200)
-pdfs = jnp.exp(dist.TruncatedNormal(mu[:, None], sigma[:, None], low=-3.0,
-                                    high=5.0).log_prob(grid))
+ai.corner_plot([posterior.theta.Lambda, Lambda_true], labels=["posterior", "true values"])
+```
 
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 3.2), layout="constrained")
-ax1.scatter(samples["mu_L"], samples["sigma_L"], s=2,
-            alpha=0.2, color="#418FC5")
-ax1.plot(Lambda_true["mu_L"], Lambda_true["sigma_L"], "x", ms=10, mew=2,
-         color="#E0A348")
-ax1.set(xlabel=r"$\mu_L$", ylabel=r"$\sigma_L$",
-        title=r"Posterior samples of $\Lambda$")
-ax2.hist(stars.log_L, bins=25, density=True, color="#E8EDF3",
-         edgecolor="#8592a6", label=r"true $\log_{10}L$")
-ax2.plot(grid, pdfs.T, color="#418FC5", alpha=0.1)
-ax2.set(xlabel=r"$\log_{10}L$", ylabel="density",
-        title="Inferred population and true luminosities")
-ax2.legend();
+Drawing one star from the population at each posterior sample of $\Lambda$ gives the inferred
+population, which we compare with the 200 true stars, which the analysis never saw:
+
+```{code-cell} python
+inferred = population.sample(posterior.named_theta.Lambda, key=2)
+ai.corner_plot([inferred, stars], labels=["inferred population", "true stars"])
 ```
 
 :::{dropdown} Imports for this example
 ```{literalinclude} snippets/star_population.py
 :start-after: --- imports
-:end-before: --- population
+:end-before: --- theta
 :language: python
 ```
 :::
@@ -1002,73 +987,63 @@ population
 ```
 
 We draw 400 systems with $\mu_R = 2$ and $\sigma_R = 0.8$, observe them and keep the
-detections. With `.given(Hyper)`, the hyperparameters are the first argument of `sample`:
+detections. With `.given(Hyper)`, the hyperparameters are the first
+argument of `sample`:
 
 ```{code-cell} python
 truth = Hyper(mu_R=2.0, sigma_R=0.8)
 systems = population.sample(truth, key=0, N=400)
-
 survey = TransitSurvey()
 observed = survey.sample(systems, key=1)
 detected = trigger.detect(observed, np.random.default_rng(2))
 data = observed[detected]
-int(detected.sum())
+data
 ```
 
-The survey finds 161 of the 400 planets. The detected planets are larger on average,
-2.6 Earth radii against 2.1 for all 400, and few of the small ones on long orbits
-are found:
+The survey finds 161 of the 400 planets. The detected planets are larger on average, 2.6 Earth
+radii against 2.1 for all 400, and few of the small ones on long orbits are found:
 
 ```{code-cell} python
-fig, ax = plt.subplots(figsize=(6, 3.2), layout="constrained")
-planets = systems.planet
-ax.scatter(planets.period[~detected], planets.radius[~detected], s=6,
-           color="#C9D2DE", label="missed")
-ax.scatter(planets.period[detected], planets.radius[detected], s=6,
-           color="#418FC5", label="detected")
-ax.set(xlabel="orbital period $P$ [days]", ylabel="planet radius $R_p$ [Earth radii]",
-       title="Period and radius of 400 simulated planets")
-ax.legend(loc="upper right");
+ai.corner_plot([systems[~detected].planet, systems[detected].planet],
+               labels=["missed", "detected"], fields=["period", "radius"])
 ```
 
 Because the catalog holds only detected planets, each event's likelihood has to be divided by
 the fraction $\alpha(\Lambda)$ of the population that the survey would detect. Here the
 probability of detecting a system follows from its expected SNR,
-$P(\mathrm{det}\mid\theta) = \Phi(\rho(\theta) - 7)$, so $\alpha(\Lambda)$ is the average of that probability over draws
-from the population. `as_generative` converts the population into one that draws from a fixed
-bank of uniform numbers, so the same bank gives draws at every $\Lambda$ and the average is a
-smooth, differentiable function of $\Lambda$:
+$P(\mathrm{det}\mid\theta) = \Phi(\rho(\theta) - 7)$, so $\alpha(\Lambda)$ is the integral of that
+probability over the population. `ai.integrate` computes it at 4096 Sobol points pushed through
+the population; with a fixed key the points are the same at every $\Lambda$, so the estimate is
+a smooth, differentiable function of $\Lambda$:
 
 ```{code-cell} python
-bank = population.as_generative(hyperparameter_type=Hyper)
-seeds = bank.make_seeds(jax.random.key(5), N=4000)
-
 def alpha(L):
-    draws = bank.sample(L, seeds=seeds)
-    return norm.cdf(survey.snr(draws) - trigger.threshold).mean()
+    return ai.integrate(lambda s: norm.cdf(survey.snr(s) - trigger.threshold),
+                        over=population.condition(L), rule=ai.Sobol(N=4096), key=5)
 
-alpha(truth), jax.grad(alpha)(truth)
+alpha(truth), jax.grad(lambda L: alpha(L).values)(truth)
 ```
 
-The survey detects a fraction 0.35 of the population at the true $\Lambda$, and
-`jax.grad` returns the derivatives as a `Hyper`: raising $\mu_R$ by one Earth radius raises
-$\alpha$ by about 0.31. Over a grid of $\mu_R$ the estimate is a smooth curve, because the
-bank does not change:
+The survey detects a fraction 0.355 of the population at the true $\Lambda$, and `jax.grad`
+returns the derivatives as a `Hyper`: raising $\mu_R$ by one Earth radius raises $\alpha$ by
+about 0.32. A `Hyper` with a named axis of 50 values of $\mu_R$ gives the whole curve in one
+call, one value per entry of the `grid` axis:
 
 ```{code-cell} python
-mu_grid = jnp.linspace(0.5, 4.0, 50)
-alphas = jax.vmap(lambda mu: alpha(Hyper(mu_R=mu, sigma_R=0.8)))(mu_grid)
+grid = Hyper(mu_R=jnp.linspace(0.5, 4.0, 50), sigma_R=0.8, batch_axes=("grid",))
+alphas = alpha(grid)
 
 fig, ax = plt.subplots(figsize=(5, 3), layout="constrained")
-ax.plot(mu_grid, alphas, color="#418FC5")
+ax.plot(grid.mu_R, alphas.values, color="#418FC5")
 ax.set(xlabel=r"$\mu_R$ [Earth radii]", ylabel=r"$\alpha(\Lambda)$",
        title=r"Detected fraction against $\mu_R$, with $\sigma_R = 0.8$");
 ```
 
 The hierarchical model is an ordinary NumPyro model. `ai.sample` draws $\Lambda$ from a
 structured hyperprior and, inside a plate over the catalog, one `System` per planet from the
-population; the observed `ai.sample` adds $\log\mathcal{L}(d_i\mid\theta_i)$; and `ai.factor`
-adds the selection term $-E\log\alpha(\Lambda)$ when a bank is passed:
+population; the observed `ai.sample` adds $\log\mathcal{L}(d_i\mid\theta_i)$;
+and `ai.factor` adds the selection term $-E\log\alpha(\Lambda)$, with $\log\alpha$ computed by
+`ai.log_integrate`:
 
 :::{div}
 :class: landing-code
@@ -1085,43 +1060,30 @@ adds the selection term $-E\log\alpha(\Lambda)$ when a bank is passed:
 ```{code-cell} python
 settings = dict(seed=0, num_warmup=500, num_samples=1000, summary=False,
                 mcmc_kwargs={"progress_bar": False})
-corrected = ai.infer(survey_model, data, survey, bank=bank, seeds=seeds,
-                     **settings)
+corrected = ai.infer(survey_model, data, survey, selection=True, **settings)
 naive = ai.infer(survey_model, data, survey, **settings)
-corrected.theta
+corrected
 ```
 
-`corrected.theta` holds a `Hyper` for $\Lambda$ and a `System` for each detected planet, with
-the planets along a core axis named after the plate. Without the selection term the posterior
-gives $\mu_R = 2.66 \pm 0.05$ and $\sigma_R = 0.59 \pm 0.04$, the population of the detected
-planets. With it, $\mu_R = 1.73 \pm 0.41$ and $\sigma_R = 0.90 \pm 0.16$, within one standard
-deviation of the true 2 and 0.8. On the right, each line is the radius distribution for one of 50 posterior samples:
+`corrected.theta` holds a `Hyper` for $\Lambda$ and a `System` for each detected planet. Without
+the selection term the posterior gives $\mu_R = 2.66 \pm 0.05$ and $\sigma_R = 0.59 \pm 0.04$, the
+population of the detected planets. With it, $\mu_R = 1.95 \pm 0.22$ and
+$\sigma_R = 0.82 \pm 0.10$, within one standard deviation of the true 2 and 0.8:
 
 ```{code-cell} python
-grid = jnp.linspace(0.5, 6.0, 200)
+ai.corner_plot([naive.theta.Lambda, corrected.theta.Lambda, truth],
+               labels=["without selection term", "with selection term", "true values"])
+```
 
-def radius_pdfs(posterior, n=50):
-    L = posterior.stack_samples().theta.Lambda[:n]
-    return jnp.exp(dist.TruncatedNormal(L.mu_R[:, None], L.sigma_R[:, None],
-                                        low=0.5, high=6.0).log_prob(grid))
+Drawing one planet from the population at each posterior sample shows the inferred radius
+distributions against the true one:
 
-true_pdf = jnp.exp(dist.TruncatedNormal(2.0, 0.8, low=0.5, high=6.0).log_prob(grid))
-analyses = [("without selection term", naive, "#8592a6"),
-            ("with selection term", corrected, "#418FC5")]
-
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 3.2), layout="constrained")
-for label, posterior, color in analyses:
-    L = posterior.stack_samples().theta.Lambda
-    ax1.scatter(L.mu_R, L.sigma_R, s=2, alpha=0.2, color=color)
-    ax2.plot(grid, radius_pdfs(posterior).T, color=color, alpha=0.15)
-    ax2.plot([], [], color=color, label=label)
-ax1.plot(truth.mu_R, truth.sigma_R, "x", ms=10, mew=2, color="#E0A348")
-ax1.set(xlabel=r"$\mu_R$", ylabel=r"$\sigma_R$",
-        title=r"Posterior samples of $\Lambda$")
-ax2.plot(grid, true_pdf, color="#E0A348", lw=2, ls="--", label="true population")
-ax2.set(xlabel=r"planet radius $R_p$ [Earth radii]", ylabel="density",
-        title="Inferred and true radius distributions")
-ax2.legend(fontsize=8);
+```{code-cell} python
+ai.corner_plot([population.sample(naive.named_theta.Lambda, key=6).planet,
+                population.sample(corrected.named_theta.Lambda, key=7).planet,
+                population.sample(truth, key=8, N=2000).planet],
+               labels=["without selection term", "with selection term", "true population"],
+               fields=["radius"])
 ```
 
 The corrected posterior is wider than the naive one, because the catalog holds few small
@@ -1362,8 +1324,8 @@ spin_population
 ```
 
 We draw 2000 binaries with $m_t = 35$. `.condition` binds the hyperparameters, which leaves a
-distribution of the spins given the masses, and the masses are a batch that `sample` maps
-over:
+distribution of the spins given the masses, and the masses are a batch that `sample` maps over,
+so the spins inherit their `draw` axis:
 
 ```{code-cell} python
 truth = Hyper(m_t=35.0)
@@ -1378,15 +1340,17 @@ spread over $[-1, 1]$. The mean of $\cos t$ is 0.87 for binaries below 20 solar 
 and 0.00 above 60:
 
 ```{code-cell} python
-m_grid = jnp.linspace(5, 80, 200)
+ai.corner_plot(Binary(masses=masses, spins=spins), fields=["masses.m1", "spins.cos_tilt", "spins.chi"])
+```
 
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 3.2), layout="constrained")
-ax1.scatter(masses.m1, spins.cos_tilt, s=3, alpha=0.4, color="#418FC5")
-ax1.set(xlabel="primary mass $m_1$", ylabel=r"$\cos t$",
-        title="Mass and spin tilt of 2000 binaries")
-ax2.plot(m_grid, dynamical_fraction(m_grid, truth.m_t), color="#E0A348", lw=2)
-ax2.set(xlabel="primary mass $m_1$", ylabel=r"$\eta(m_1)$",
-        title="Fraction of isotropic spins");
+The fraction of binaries in the isotropic subpopulation rises through $m_t$:
+
+```{code-cell} python
+m_grid = jnp.linspace(5, 80, 200)
+fig, ax = plt.subplots(figsize=(5, 3), layout="constrained")
+ax.plot(m_grid, dynamical_fraction(m_grid, truth.m_t), color="#E0A348", lw=2)
+ax.set(xlabel="primary mass $m_1$", ylabel=r"$\eta(m_1)$",
+       title="Fraction of isotropic spins");
 ```
 
 The detector observes the first 300. `Binary(masses=..., spins=...)` assembles the nested
@@ -1396,6 +1360,7 @@ objects from the two batches:
 detector = Detector()
 binaries = Binary(masses=masses[:300], spins=spins[:300])
 data = detector.sample(binaries, key=2)
+data
 ```
 
 The model draws $m_t$, then, for every event, the masses and the spins given the masses and
@@ -1416,26 +1381,27 @@ over the two components, so the component of each binary is never a sampled vari
 posterior = ai.infer(spin_model, data, detector, seed=0, num_warmup=500,
                      num_samples=1000, summary=False,
                      mcmc_kwargs={"progress_bar": False})
-m_t = posterior.stack_samples().theta.Lambda.m_t
-float(m_t.mean()), float(m_t.std())
+posterior
 ```
 
-The posterior gives $m_t = 33.1 \pm 1.6$, against the true 35. Each line on the right is
-$\eta(m_1)$ for one of 50 posterior samples:
+The posterior gives $m_t = 33.1 \pm 1.6$, against the true 35:
 
 ```{code-cell} python
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8, 3.2), layout="constrained")
-ax1.hist(m_t, bins=40, color="#418FC5")
-ax1.axvline(truth.m_t, color="#E0A348", lw=2)
-ax1.set(xlabel="transition mass $m_t$", ylabel="samples",
-        title="Posterior of $m_t$")
-ax2.plot(m_grid, dynamical_fraction(m_grid[:, None], m_t[:50]), color="#418FC5",
-         alpha=0.15)
-ax2.plot(m_grid, dynamical_fraction(m_grid, truth.m_t), color="#E0A348", lw=2,
-         ls="--", label="true fraction")
-ax2.set(xlabel="primary mass $m_1$", ylabel=r"$\eta(m_1)$",
-        title="Inferred fraction of isotropic spins")
-ax2.legend(fontsize=8);
+ai.corner_plot([posterior.theta.Lambda, truth], labels=["posterior", "true value"])
+```
+
+Each line is $\eta(m_1)$ for one of 50 posterior samples:
+
+```{code-cell} python
+m_t = posterior.stack_samples().theta.Lambda.m_t
+fig, ax = plt.subplots(figsize=(5, 3), layout="constrained")
+ax.plot(m_grid, dynamical_fraction(m_grid[:, None], m_t[:50]), color="#418FC5",
+        alpha=0.15)
+ax.plot(m_grid, dynamical_fraction(m_grid, truth.m_t), color="#E0A348", lw=2,
+        ls="--", label="true fraction")
+ax.set(xlabel="primary mass $m_1$", ylabel=r"$\eta(m_1)$",
+       title="Inferred fraction of isotropic spins")
+ax.legend(fontsize=8);
 ```
 
 [Distributions over parameter types](user-guide/distributions.md) covers mixtures and
@@ -1594,8 +1560,9 @@ Once the two methods are filled in, the rest works as in the other examples:
 measurement = MyMeasurement(n_readings=100, noise=0.1)
 theta = MyParameters(x=1.0, ys=jnp.array([0.2, 0.5, 0.9]))
 
-d = measurement.sample(theta, N=1000, key=0)   # a batch of 1000 data sets
-measurement.logpdf(d, theta)                   # 1000 values of log L(d | theta)
+d = measurement.sample(theta, N=1000, axis="dataset", key=0)  # 1000 data sets along "dataset"
+measurement.logpdf(d, theta)          # log L(d | theta), one value per data set
+ai.corner_plot(theta)                 # theta as one point; pass posteriors to compare
 ```
 
 :::{dropdown} Imports for this example
@@ -1613,10 +1580,12 @@ measurement.logpdf(d, theta)                   # 1000 values of log L(d | theta)
 ## Beyond one object
 
 The same measurement process is the starting point for population inference. A population
-model $\pi(\theta\mid\Lambda)$ describes how $\theta$ is spread over many objects, and
-astroinfer samples the hyperparameters $\Lambda$ from a batch of measurements, with a selection
-term when only some objects are detected. The posteriors of single objects can be kept in a
-`Catalog`, which saves them to disk and exports them as arrays for a population analysis.
+model $\pi(\theta\mid\Lambda)$ describes how $\theta$ is spread over many objects. Each object's
+likelihood of $\Lambda$ is an integral over the population, which `ai.discretize`,
+`ai.log_integrate` and `ai.marginalize` compute, and a selection term is another integral when
+only some objects are detected. The posteriors of single objects can be kept in a `Catalog`,
+which saves them to disk and exports them as measures along an `event` axis for a population
+analysis.
 
 ## Where to go next
 
