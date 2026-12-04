@@ -1021,7 +1021,7 @@ def alpha(L):
     return ai.integrate(lambda s: norm.cdf(survey.snr(s) - trigger.threshold),
                         over=population.condition(L), rule=ai.Sobol(N=4096), key=5)
 
-alpha(truth), jax.grad(lambda L: alpha(L).values)(truth)
+alpha(truth), jax.grad(alpha)(truth)
 ```
 
 The survey detects a fraction 0.355 of the population at the true $\Lambda$, and `jax.grad`
@@ -1034,7 +1034,7 @@ grid = Hyper(mu_R=jnp.linspace(0.5, 4.0, 50), sigma_R=0.8, batch_axes=("grid",))
 alphas = alpha(grid)
 
 fig, ax = plt.subplots(figsize=(5, 3), layout="constrained")
-ax.plot(grid.mu_R, alphas.values, color="#418FC5")
+ax.plot(grid.mu_R, alphas, color="#418FC5")
 ax.set(xlabel=r"$\mu_R$ [Earth radii]", ylabel=r"$\alpha(\Lambda)$",
        title=r"Detected fraction against $\mu_R$, with $\sigma_R = 0.8$");
 ```

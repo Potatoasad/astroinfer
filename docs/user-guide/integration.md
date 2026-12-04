@@ -182,7 +182,7 @@ class MyMonteCarlo(ai.DiscretizationRule):
         return ai.DiscreteMeasure.from_samples(points, integration_axes=(self.axis,))
 
 
-ai.discretize(population, rule=MyMonteCarlo(N=4096), key=1).integrate(lambda s: s.flux).values
+ai.discretize(population, rule=MyMonteCarlo(N=4096), key=1).integrate(lambda s: s.flux)
 ```
 
 `ai.discretize` maps the rule over the batch axes of the distribution, gives each element its own
@@ -266,7 +266,7 @@ def log_evidence(mu):
     return ai.log_integrate(
         lambda s: jnp.sum(norm.logpdf(fluxes_seen, s.flux, 0.2)),
         over=p, rule=ai.Sobol(N=1024), key=0,
-    ).values
+    )
 
 
 log_evidence(0.0), jax.grad(log_evidence)(0.0)

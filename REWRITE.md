@@ -512,7 +512,7 @@ Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 The open items are the phase 9 GW and TGMM examples (with `TGMMFit.measure_single` and
 full-covariance truncated Gaussian overlaps), and the phase 10 deprecations that depend on them.
 
-## Named axes rework (in progress)
+## Named axes rework (done)
 
 Requested after review: array first, metadata second.
 
@@ -541,3 +541,26 @@ Requested after review: array first, metadata second.
    split along them), so physical samples still carry those axes.
 6. Tutorials: introductory ones use no explicit axis names; names appear where they solve a
    problem.
+
+Delivered as planned above (commits ec66230 to the tutorial commit), with these notes:
+
+1. A `NamedArray` with no named axes left (a full reduction, an unbatched integral) is a plain
+   JAX array, so `jax.grad` accepts it; JAX refuses pytree or `__jax_array__` outputs there.
+   `Marginal.log_value` stays a `NamedArray`, so its batch axes survive `ai.map`.
+2. An automatic axis equals its display name (`x.batch_axes == ("draw",)`), and alignment
+   compares identities with `same_axis`. Inside NumPyro models, automatic names follow the
+   plates' positions; plain NumPyro sites sampled in plates come back as NamedArrays named after
+   the plates.
+3. Independently made discrete measures stack: their integration axes, which must have the
+   same names, line up by position.
+4. `DiscreteMeasure` methods take plain arrays aligned by position (batch axes, then
+   integration axes, right-aligned).
+5. Recompilation: passing objects with fresh automatic axes to a jitted function compiles once
+   per new identity; a concrete key gives the same identity again. Named axes avoid it.
+6. Known limits found while restyling the tutorials: a structured distribution built inside
+   `ai.map` with NumPyro fields that depend on the mapped values leaks tracers (its field
+   records are static); a mixture of components whose leaf supports differ needs `support=`;
+   `GenerativeModel` populations are not distributions that `ai.integrate` accepts.
+
+Tests: `tests/test_axis_identity.py` (8) and new `NamedArray` tests in `tests/test_named_axes.py`.
+The suite is 525 passed, 1 skipped; every tutorial, user-guide page and the landing page run.
