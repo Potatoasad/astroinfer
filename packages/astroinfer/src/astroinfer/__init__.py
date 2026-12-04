@@ -87,7 +87,7 @@ from .numerics import (
 )
 from .population import PopulationModel
 from .posterior import PosteriorData
-from .representations import RawFit, RawSamples, register
+from .representations import BaseFit, BaseFitter, RawFit, RawSamples, register
 
 __all__ = [
     "AxisError",
@@ -151,6 +151,8 @@ __all__ = [
     "PopulationModel",
     "PosteriorData",
     "Proposal",
+    "BaseFit",
+    "BaseFitter",
     "RawFit",
     "RawSamples",
     "RichDisplay",

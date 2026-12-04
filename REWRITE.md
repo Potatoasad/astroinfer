@@ -471,8 +471,27 @@ Not done:
   sampling runs.
 - Memory, gradient and accuracy benchmarks beyond the ringdown timing above.
 
+## Phase 10: polish and migration (started)
+
+Delivered:
+
+- `docs/migration.md`: the breaking changes (explicit keys, immutable pytree distributions,
+  reserved field names, `CapabilityError`), what is unchanged without names, a table of new ways to
+  do old things, and the legacy interfaces that are kept.
+- `docs/api.md`: sections for named axes and for measures, rules and integration, and the new
+  entries for `reconstruct`, `named_theta`, `Catalog.measure` and `BaseFit.measure_single`.
+- `ai.BaseFit` and `ai.BaseFitter` are exported at the top level, completing the vocabulary of
+  section 31 (every name in it now exists).
+
+Not done, by the rule of the specification that legacy machinery stays until its replacement has
+reproduced its results: no deprecation of `PopulationLikelihood`, `Proposal`, the
+`marginalize=True` conjugacy registry, generative seed banks or `dataproduct()`; no change of
+package boundaries. Duplicated batching still lives in `modeling.py` (NumPyro site broadcasting),
+`marginal.py`, `inference/likelihoods.py` and `distributions/transport.py`.
+
 ## Next phases
 
 Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 `inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
-Phase 10 (polish and migration) is next; the open phase 9 items are listed above.
+The open items are the phase 9 GW and TGMM examples (with `TGMMFit.measure_single` and
+full-covariance truncated Gaussian overlaps), and the phase 10 deprecations that depend on them.
