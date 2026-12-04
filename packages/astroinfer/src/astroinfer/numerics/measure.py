@@ -71,7 +71,7 @@ class DiscreteMeasure(Measure):
     _category = "Discrete measure"
 
     def __init__(self, points, log_weights, integration_axes, *, normalized=False,
-                 history=()):
+                 history=(), info=None):
         integration_axes = _axes.check_names(integration_axes, "integration axes")
         if not integration_axes:
             raise ValueError("A DiscreteMeasure needs at least one integration axis")
@@ -114,21 +114,27 @@ class DiscreteMeasure(Measure):
         self.integration_axes = integration_axes
         self._normalized = bool(normalized)
         self.history = tuple(history)
+        self._info = tuple(sorted((info or {}).items()))
         self._pending = None
+
+    @property
+    def info(self):
+        """Export metadata (target, normalization, representation, events), if any."""
+        return dict(self._info)
 
     # --------------------------------------------------------
     # Pytree and alignment
     # --------------------------------------------------------
 
     def tree_flatten(self):
-        aux = (self.integration_axes, self._normalized, self.history, self._pending)
+        aux = (self.integration_axes, self._normalized, self.history, self._pending, self._info)
         return (self._points, self._log_weights), aux
 
     @classmethod
     def tree_unflatten(cls, aux, children):
         obj = object.__new__(cls)
         obj._points, obj._log_weights = children
-        obj.integration_axes, obj._normalized, obj.history, obj._pending = aux
+        obj.integration_axes, obj._normalized, obj.history, obj._pending, obj._info = aux
         return obj
 
     def _named(self, extra=()):
@@ -171,8 +177,8 @@ class DiscreteMeasure(Measure):
         ws, wln = lw._ai_strip(wl.names)
         out = object.__new__(type(self))
         out._points, out._log_weights = ps, ws
-        out.integration_axes, out._normalized, out.history = (
-            self.integration_axes, self._normalized, self.history,
+        out.integration_axes, out._normalized, out.history, out._info = (
+            self.integration_axes, self._normalized, self.history, self._info,
         )
         out._pending = (
             tuple(n for n in pl.names if n not in self.integration_axes),
@@ -213,7 +219,7 @@ class DiscreteMeasure(Measure):
         lw = _axes.stack([o.log_weights for o in objects], axis)
         return cls(pts, lw, first.integration_axes,
                    normalized=all(o._normalized for o in objects),
-                   history=first.history + (f"Stacked along {axis!r}",))
+                   history=first.history + (f"Stacked along {axis!r}",), info=first.info)
 
     @classmethod
     def _ai_concatenate(cls, objects, axis):
@@ -232,6 +238,7 @@ class DiscreteMeasure(Measure):
         out.integration_axes = self.integration_axes
         out._normalized = self._normalized if normalized is None else normalized
         out.history = self.history + ((step,) if step else ())
+        out._info = self._info
         out._pending = None
         return out
 
@@ -343,7 +350,7 @@ class DiscreteMeasure(Measure):
 
     def _rebuilt(self, pts, lw, step, normalized=False):
         return type(self)(pts, lw, self.integration_axes, normalized=normalized,
-                          history=self.history + (step,))
+                          history=self.history + (step,), info=self.info)
 
     def normalize(self, *, on_invalid="raise"):
         """
@@ -515,6 +522,7 @@ class DiscreteMeasure(Measure):
                 "point type": describe_value(type(self._points)),
                 "normalized": "yes" if self._normalized else "not known",
                 "diagnostics": "diagnostics(): log_mass, n_nonzero, ess, max_weight, n_invalid",
+                **{k: describe_value(v) for k, v in self._info},
             },
             capabilities=("sample",),
             missing=("logpdf", "transport"),

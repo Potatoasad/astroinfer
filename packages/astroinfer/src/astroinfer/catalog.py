@@ -370,6 +370,64 @@ class Catalog(RichDisplay):
             )
         return fitter.fit_type.stack(products)
 
+    def measure(
+        self,
+        *,
+        representation: str = RAW,
+        target: str,
+        N: int | None = None,
+        seed: int | None = None,
+        eventnames: Sequence[str] | None = None,
+        allow_stale: bool = False,
+        axis: str = "event",
+        **options,
+    ):
+        """
+        The events as a batch of measures along ``axis`` (``"event"``).
+
+        For each event the fit is resolved and checked to be current (a
+        stale fit raises unless ``allow_stale``; nothing is refitted here),
+        export options are taken from the fitter's current settings
+        (``dataproduct_options``) and overridden by ``N`` and ``options``,
+        and ``fit.measure_single`` builds ONE measure. The measures are then
+        stacked with the fit type's ``stack_measures``. The result is a batch
+        of event measures, not their product: each event is integrated on
+        its own, and the model combines the log integrals.
+        """
+        fitter = self.fitter(representation)
+        names = self.eventnames if eventnames is None else list(eventnames)
+        if len(names) != len(set(names)):
+            raise ValueError("eventnames contains duplicates")
+        base_seed = self.seed if seed is None else int(seed)
+        missing = [e for e in names if e not in self._fits[representation]]
+        if missing:
+            raise KeyError(
+                f"Missing {representation!r} fits for {missing}; "
+                f"call catalog.fit({representation!r})"
+            )
+        if representation != RAW and not allow_stale:
+            stale = [e for e in names if self.is_stale(e, representation)]
+            if stale:
+                raise ValueError(
+                    f"{representation!r} fits are stale for {stale}; refit with "
+                    f"catalog.fit({representation!r}) or pass allow_stale=True"
+                )
+        measures = []
+        for e in names:
+            opts = dict(fitter.dataproduct_options(e))
+            opts.update(options)
+            if N is not None:
+                opts["N"] = int(N)
+            fit = self._fits[representation][e]
+            measures.append(fit.measure_single(
+                self.posterior(e), target=target, seed=event_seed(base_seed, e), **opts
+            ))
+        out = fitter.fit_type.stack_measures(measures, axis=axis)
+        info = getattr(out, "_info", None)
+        if info is not None:
+            out._info = tuple(sorted({**dict(info), "events": tuple(names)}.items()))
+        return out
+
     # ========================================================
     # Saving and loading
     # ========================================================

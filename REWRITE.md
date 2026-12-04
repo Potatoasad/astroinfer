@@ -408,8 +408,39 @@ Deviations and notes:
    calling user code.
 3. The older `ai.sample(..., marginalize=True)` machinery is kept beside `ai.reconstruct`.
 
+## Phase 8: catalog integration (done)
+
+Delivered:
+
+- `BaseFit.targets`, `BaseFit.measure_single(source, *, target, N, seed, **options)` (rejects
+  unsupported targets) and `BaseFit.stack_measures(measures, axis="event")`, which stacks
+  compatible measures and pads discrete measures of different sizes with zero-weight copies of an
+  existing point (finite placeholders).
+- `RawFit.measure_single`: `"posterior"` (equal weights, normalized) and `"likelihood"` (weights
+  1/(N pi), relative normalization, or absolute with `evidence=True` and
+  `metadata["log_evidence"]`), with `point_type=` for column subsets.
+- `Catalog.measure(representation=..., target=..., N=..., **options)`: resolves fits, refuses
+  missing and stale ones (never refits), takes export settings from the fitter's
+  `dataproduct_options`, and stacks along `event`.
+- `DiscreteMeasure.info`: static export metadata (representation, target, normalization, columns,
+  events), shown in the display.
+- Tests: `tests/test_catalog_measure.py` (6): posterior and likelihood exports, absolute and
+  relative normalization, catalog batches with population recycling checked against the raw data
+  product, reproducibility, ragged padding, a fitted representation whose export setting does not
+  stale its fits while a fit setting does, and save/load equality. The suite is 508 passed.
+- Documentation: "Events as measures" in `docs/user-guide/catalogs.md`.
+
+Deviations and notes:
+
+1. `TGMMFit.measure_single` (the hybrid TGMM export of section 26) is not implemented; it needs
+   full-covariance truncated Gaussians and Julia, and belongs to phase 9.
+2. Export metadata lives in `DiscreteMeasure.info`; other measures (an `ai.Gaussian` from a fit)
+   carry none.
+3. Raw exports need a parameter type for the exported columns: the posterior's own type when the
+   columns cover it, else `point_type=`.
+
 ## Next phases
 
 Batching duplicated outside the engine remains in `modeling.py`, `marginal.py`,
 `inference/likelihoods.py` and `distributions/transport.py`; it moves with phases 5 to 7.
-Phase 8 (catalog integration) is next.
+Phase 9 (scientific acceptance examples) is next.
