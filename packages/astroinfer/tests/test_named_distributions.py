@@ -59,8 +59,7 @@ def test_named_sample_axis():
     # Without axis=, the sample axis is named automatically.
     auto = CoinFlips().sample(coins, key=0, N=3)
     assert auto.batch_sizes == {"experiment": 2, "draw": 3}
-    # Automatic: its display name is "draw", but it is not the user's axis "draw".
-    assert not ai.axes.same_axis(auto.batch_axes[1], "draw")
+    assert auto.batch_axes[1].automatic
 
 
 def test_unbatched_condition_with_named_sample_axis():
@@ -108,10 +107,12 @@ def test_unnamed_path_is_unchanged():
     assert not isinstance(out, ai.NamedArray)
 
 
-def test_named_and_unnamed_mix_is_positional():
+def test_unnamed_input_takes_the_one_named_axis():
     d = experiments(4)
     lp = CoinFlips().logpdf(d, Coin(p=jnp.linspace(0.2, 0.8, 4)))
-    assert not isinstance(lp, ai.NamedArray) and lp.shape == (4,)
+    assert lp.axes == ("experiment",)
+    with pytest.raises(AxisError, match="ambiguous"):
+        CoinFlips().logpdf(d, Coin(p=jnp.ones((4, 2))))
     with pytest.raises(AxisError, match="outer"):
         CoinFlips().logpdf(d, Coin(p=jnp.array([0.5]), batch_axes=("h",)), outer=True)
 

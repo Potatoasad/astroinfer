@@ -486,11 +486,10 @@ class DiscreteMeasure(Measure):
         ``draw`` axis by default). This draws from the weighted points
         themselves; it is not a continuous density.
         """
-        from ..distributions.base import ConditionalDistribution, _key_seed
+        from ..distributions.base import ConditionalDistribution
         rng = ConditionalDistribution._resolve_key(key)
         if axis is None:
-            axis = _axes.Axis.auto(_axes.free_name("draw", self.batch_layout.names),
-                                   seed=_key_seed(rng, ("resample", int(N))))
+            axis = _axes.Axis.auto(_axes.free_name("draw", self.batch_layout.names))
         pts, _ = self._named()
         lw = self._full_log_weights()
         batch = self.batch_layout
@@ -561,7 +560,7 @@ class DiscreteMeasure(Measure):
         theta = getattr(type(self._points), "_latex", None) or r"x"
         sub = "".join(symbols)
         mu = r"\mu" + (f"_{{{''.join(b)}}}" if b else "")
-        return (rf"\int (\cdot)\,d{mu} = \sum_{{{','.join(i)}}} w_{{{sub}}}\,"
+        return (rf"\int (\cdot)\,d{mu} = \sum_{{{','.join(i)}}} w_{{{sub}}} \times "
                 rf"(\cdot)\left({theta}_{{{sub}}}\right)"), symbols
 
     def describe(self):

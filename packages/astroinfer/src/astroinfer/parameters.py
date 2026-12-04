@@ -308,7 +308,7 @@ class Parameters(RichDisplay):
         clash = set(names) & self._core_names()
         if clash:
             raise AxisError(
-                f"Batch axis names {sorted(clash)} are core axes of "
+                f"Batch axis names {sorted(map(str, clash))} are core axes of "
                 f"{type(self).__name__}; use different names"
             )
         for name, child in self._nested_children():
@@ -343,16 +343,20 @@ class Parameters(RichDisplay):
         longest = max((c._axes for c in named), key=len)
         shape = self.batch_shape
         ok = len(longest) == len(shape)
+        # Unnamed parts take the name only when it is the one named axis
+        # (as in axes.name_like); otherwise the alignment is ambiguous.
+        single = len(longest) == 1
         for _, c in children:
             if c._axes:
                 ok &= tuple(longest[len(longest) - len(c._axes):]) == c._axes
             else:
-                ok &= not c.batch_shape
+                ok &= not c.batch_shape or (single and c.batch_shape == shape)
         nested = self.nested_types()
         for f in fields(self):
             if f.name not in nested and getattr(self, f.name) is not None:
                 spec = self.field_specs()[f.name]
-                ok &= jnp.ndim(getattr(self, f.name)) <= len(spec.index)
+                extra = jnp.ndim(getattr(self, f.name)) - len(spec.index)
+                ok &= extra <= 0 or (single and extra == 1)
         if not ok:
             raise AxisError(
                 f"Cannot infer the batch axes of {type(self).__name__} from its "
@@ -385,7 +389,7 @@ class Parameters(RichDisplay):
         overlap = set(inner) & set(outer.names)
         if overlap:
             raise AxisError(
-                f"A mapped function returned batch axes {sorted(overlap)} that are "
+                f"A mapped function returned batch axes {sorted(map(str, overlap))} that are "
                 "also mapped axes; rename them"
             )
 
@@ -487,7 +491,7 @@ class Parameters(RichDisplay):
     def transpose_axes(self, *axes):
         """Reorder the named batch axes."""
         layout = self._named_layout("transpose_axes")
-        if sorted(axes) != sorted(layout.names):
+        if sorted(map(str, axes)) != sorted(map(str, layout.names)):
             raise AxisError(
                 f"transpose_axes needs a permutation of {layout.names}, got {axes}"
             )

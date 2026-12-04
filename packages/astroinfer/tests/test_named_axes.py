@@ -256,8 +256,11 @@ def test_names_inferred_from_named_children():
     m = Mass(m1=jnp.ones(3), q=0.5, batch_axes=("event",))
     b = Binary(mass=m, spin=Spin(chi=0.0))
     assert b.batch_axes == ("event",)
+    # An unnamed field whose batch shape is the one named axis takes its name.
+    assert Node(mass=m, responsibility=jnp.ones((3, 2))).batch_axes == ("event",)
+    grid = Mass(m1=jnp.ones((3, 4)), q=0.5, batch_axes=("event", "hyper"))
     with pytest.raises(AxisError, match="infer"):
-        Node(mass=m, responsibility=jnp.ones((3, 2)))
+        Node(mass=grid, responsibility=jnp.ones((3, 4, 2)))
     n = Node(mass=m, responsibility=jnp.ones((3, 2)), batch_axes=("mass_node",))
     assert n.mass.batch_axes == ("mass_node",)
 
@@ -329,9 +332,11 @@ def test_named_arithmetic_aligns():
     assert out.batch_sizes == {"event": 3, "hyper": 2}
     assert (m - m).batch_axes == ("event",)
     assert (2.0 * m).batch_axes == ("event",)
-    # Named and unnamed inputs broadcast by position, and the result is unnamed.
+    # An unnamed input of the same length takes the one named axis.
     mixed = m + Mass(m1=jnp.ones(3), q=jnp.ones(3))
-    assert mixed.batch_shape == (3,) and mixed.batch_axes is None
+    assert mixed.batch_axes == ("event",)
+    with pytest.raises(AxisError, match="ambiguous"):
+        out + Mass(m1=jnp.ones(3), q=jnp.ones(3))
 
 
 def test_broadcast_keeps_names_when_rank_is_unchanged():
@@ -441,7 +446,9 @@ def test_map_rejects_collisions_and_ambiguity():
     with pytest.raises(AxisError, match="also mapped"):
         ai.map(lambda x: NamedArray(jnp.ones(2), ("event",)), b)
     mixed = ai.map(lambda x, y: x.mass.m1 + y.m1, b, Mass(m1=jnp.ones(3), q=jnp.ones(3)))
-    assert not isinstance(mixed, NamedArray) and mixed.shape == (3,)
+    assert mixed.axes == ("event",)
+    with pytest.raises(AxisError, match="ambiguous"):
+        ai.map(lambda x, y: x.mass.m1 + y.m1, b, Mass(m1=jnp.ones(4), q=jnp.ones(4)))
     with pytest.raises(AxisError, match="size"):
         ai.map(lambda x, y: x.mass.m1 + y, b, NamedArray(jnp.ones(4), ("event",)))
     with pytest.raises(AxisError, match="unnamed batch axes"):

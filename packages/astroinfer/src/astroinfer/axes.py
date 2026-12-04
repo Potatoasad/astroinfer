@@ -32,7 +32,6 @@ right alignment within one object); a leaf axis of length 1 where its owner
 has a longer axis is broadcast inside the owner.
 """
 import builtins
-import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Number
@@ -62,8 +61,6 @@ class AxisError(ValueError):
 # AxisLayout
 # ============================================================
 
-_AUTO_COUNTER = itertools.count(1)
-
 #: Conventional index symbols for display, by axis name.
 INDEX_SYMBOLS = {
     "experiment": "e", "event": "e", "component": "k", "node": "i", "draw": "j",
@@ -74,48 +71,42 @@ INDEX_SYMBOLS = {
 
 class Axis:
     """
-    A batch axis: a name, an optional LaTeX index symbol and an identity.
+    A batch axis name, with an optional LaTeX index symbol.
 
-    An axis named by the user (``"event"`` or ``Axis("event", latex="e")``)
-    is identified by its name: every axis called ``"event"`` is the same axis,
-    so objects with it pair element by element. An axis made automatically by
-    an operation (the ``draw`` axis of ``sample(N=...)``, the ``node`` axis of
-    a rule) also carries a hidden identity. Objects derived from it keep the
-    identity and pair with it; an independent axis with the same name is a
-    different axis, and combining the two raises an error instead of pairing
-    them by accident. The LaTeX symbol is display only.
+    An axis is identified by its name: axes with the same name pair element
+    by element, and axes with different names form every combination. A plain
+    string works wherever an axis is expected; ``Axis`` adds the index symbol
+    used in displays (``Axis("event", latex="e")``).
+
+    Operations that make an axis without being given a name (the ``draw``
+    axis of ``sample(N=...)``, the ``node`` axis of a rule) mark it as
+    automatic. The mark is deterministic metadata: it does not change how
+    the axis aligns, except inside NumPyro models, where an automatic name
+    follows the position of the plates.
     """
 
-    __slots__ = ("name", "latex", "uid")
+    __slots__ = ("name", "latex", "automatic")
 
-    def __init__(self, name, latex=None, uid=None):
+    def __init__(self, name, latex=None, automatic=False):
         if not isinstance(name, str) or not name:
             raise AxisError(f"Axis names must be non-empty strings, got {name!r}")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "latex", latex)
-        object.__setattr__(self, "uid", uid)
+        object.__setattr__(self, "automatic", bool(automatic))
 
     def __setattr__(self, key, value):
         raise AttributeError("Axis is immutable")
 
     @classmethod
-    def auto(cls, name, seed=None, latex=None):
-        """An automatic axis. With ``seed`` (hashable) the identity is
-        deterministic, so rebuilding the same object gives the same axis."""
-        uid = ("seed", hash((name, seed))) if seed is not None else ("n", next(_AUTO_COUNTER))
-        return cls(name, latex, uid)
-
-    @property
-    def automatic(self):
-        return self.uid is not None
+    def auto(cls, name, latex=None):
+        """An axis named by an operation rather than by the user."""
+        return cls(name, latex, automatic=True)
 
     def __eq__(self, other):
-        # An axis equals its display name, so ``x.batch_axes == ("draw",)``
-        # reads naturally. Alignment compares identities with same_axis.
         if isinstance(other, str):
             return self.name == other
         if isinstance(other, Axis):
-            return self.name == other.name and self.uid == other.uid
+            return self.name == other.name
         return NotImplemented
 
     def __hash__(self):
@@ -125,17 +116,15 @@ class Axis:
         return self.name
 
     def __repr__(self):
-        return repr(self.name) if self.uid is None else f"{self.name}"
+        return repr(self.name)
 
     def __reduce__(self):
-        return (Axis, (self.name, self.latex, self.uid))
+        return (Axis, (self.name, self.latex, self.automatic))
 
 
 def same_axis(a, b):
-    """Whether ``a`` and ``b`` are the same axis (names and identities)."""
-    ua = a.uid if isinstance(a, Axis) else None
-    ub = b.uid if isinstance(b, Axis) else None
-    return axis_name(a) == axis_name(b) and ua == ub
+    """Whether ``a`` and ``b`` are the same axis: they have the same name."""
+    return axis_name(a) == axis_name(b)
 
 
 def axis_name(a):
@@ -144,10 +133,24 @@ def axis_name(a):
 
 
 def axis_key(a):
-    """An axis as stored: a plain string for a user-named axis without LaTeX."""
-    if isinstance(a, Axis) and a.uid is None and a.latex is None:
+    """An axis as stored: a plain string unless it carries LaTeX or the automatic mark."""
+    if isinstance(a, Axis) and not a.automatic and a.latex is None:
         return a.name
     return a
+
+
+def name_like(obj, layout):
+    """An unnamed batched object given the axis of ``layout`` when that is
+    unambiguous: ``layout`` has one axis and ``obj`` one batch axis of the
+    same length. Otherwise an ``AxisError`` asking for names."""
+    shape = tuple(obj._ai_batch_shape())
+    if layout.ndim == 1 and shape == layout.shape:
+        return with_axes(obj, layout.names)
+    raise AxisError(
+        f"An input with unnamed batch axes of shape {shape} meets named axes "
+        f"({layout}); which axes pair is ambiguous. Name its axes with "
+        "ai.with_axes(obj, (...)) or batch_axes=(...)."
+    )
 
 
 def free_name(base, taken):
@@ -279,9 +282,7 @@ class AxisLayout:
         """
         Every axis of the layouts, in order of first occurrence.
 
-        The same axis must have the same size everywhere. Two different axes
-        with the same name (two independent automatic ``draw`` axes, say) are
-        an error: they would otherwise pair or cross by accident.
+        Axes with the same name pair and must have the same size.
         """
         where = f" in {what}" if what else ""
         names, shape, by_label = [], [], {}
@@ -290,19 +291,11 @@ class AxisLayout:
                 label = axis_name(n)
                 if label in by_label:
                     i = by_label[label]
-                    if not same_axis(names[i], n):
-                        raise AxisError(
-                            f"Two different axes are both called {label!r}{where}: they "
-                            "come from independent operations (two separate samples, "
-                            "say). Name one explicitly (axis=...) or rename it with "
-                            ".rename_axes(...) to cross them, or derive both from the "
-                            "same object to pair them."
-                        )
                     if shape[i] != s:
                         raise AxisError(
                             f"Axis {label!r} has size {shape[i]} in one input and {s} in "
-                            f"another{where}. The same axis pairs element by element and "
-                            "must have equal sizes."
+                            f"another{where}. Axes with the same name pair element by "
+                            "element and must have equal sizes."
                         )
                     continue
                 by_label[label] = len(names)
@@ -436,13 +429,14 @@ def _map(fn, args, kwargs, *, only=None, inner_names=True, positional_output=Fal
     unnamed = [i for i in units if layouts[i] is None]
 
     if named and unnamed:
-        # Some inputs have axis names and some do not: drop the names and
-        # broadcast every input by position, as plain arrays would.
-        for i in named:
-            flat[i] = with_axes(flat[i], None)
+        # Unnamed batched inputs meet named ones: give them the one named axis
+        # if that is unambiguous, otherwise ask for names (never drop them).
+        union = AxisLayout.union(*(layouts[i] for i in named))
+        for i in unnamed:
+            flat[i] = name_like(flat[i], union)
             layouts[i] = flat[i]._ai_layout()
-        unnamed = [i for i in units if layouts[i] is None]
-        named = []
+        named = named + unnamed
+        unnamed = []
     if not named and not unnamed:
         return fn(*args, **kwargs)
 
@@ -783,7 +777,7 @@ class NamedArray:
         overlap = set(outer.names) & set(self.axes)
         if overlap:
             raise AxisError(
-                f"A mapped function returned axes {sorted(overlap)} that are also "
+                f"A mapped function returned axes {sorted(map(str, overlap))} that are also "
                 "mapped axes; rename them"
             )
         return NamedArray(self.values, outer.names + self.axes)

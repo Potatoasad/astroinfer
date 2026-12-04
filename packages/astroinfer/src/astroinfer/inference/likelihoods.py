@@ -156,9 +156,10 @@ class PopulationLikelihood:
         """theta_ij ~ q_Lambda(theta | d_i) from the fixed key, batch (E, N)."""
         if self.proposal is None:
             raise ValueError("No proposal was given to this likelihood.")
-        return self.proposal.sample(
-            self.data, self.key, N=self.N, Lambda=Lambda
-        )
+        theta = self.proposal.sample(self.data, self.key, N=self.N, Lambda=Lambda)
+        # This likelihood works by position (an (E, N) grid), so it drops
+        # the names of the draws.
+        return _unnamed(theta)
 
     def log_likelihood_at(self, theta):
         """log L(d_i | theta_ij) for draws theta of batch shape (E, N)."""
@@ -277,3 +278,10 @@ class JointPopulationLikelihood:
             jnp.sum(self.measurement.logpdf(self.data, theta))
             + jnp.sum(self.population.logpdf(theta, Lambda))
         )
+
+
+def _unnamed(x):
+    from ..axes import layout_of, with_axes
+
+    lay = layout_of(x) if hasattr(type(x), "_ai_strip") else None
+    return with_axes(x, None) if lay is not None and lay.ndim else x

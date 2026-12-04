@@ -56,22 +56,35 @@ def test_unnamed_sampling_pairs_by_inheritance():
     )
 
 
-def test_independent_automatic_axes_do_not_pair_or_cross():
+def test_matching_automatic_names_pair_and_renaming_crosses():
     a = population.sample(L, N=100, key=0)
     b = Telescope().sample(population.sample(L, N=100, key=1), key=2)
-    with pytest.raises(ai.AxisError, match="Two different axes are both called 'draw'"):
-        Telescope().logpdf(b, a)
-    # Naming one of them explicitly crosses them.
-    crossed = Telescope().logpdf(b.rename_axes({b.batch_axes[0]: "other"}), a)
+    # Both have an automatic axis called "draw": they pair, as arrays would by position.
+    assert Telescope().logpdf(b, a).shape == (100,)
+    # A different name crosses them.
+    crossed = Telescope().logpdf(b.rename_axes({"draw": "other"}), a)
     assert crossed.shape == (100, 100)
+    assert a.batch_axes[0].automatic
 
 
-def test_automatic_identities_are_deterministic():
-    a = population.sample(L, N=50, key=3)
-    b = population.sample(L, N=50, key=3)
-    assert same_axis(a.batch_axes[0], b.batch_axes[0])
-    c = population.sample(L, N=50, key=4)
-    assert not same_axis(a.batch_axes[0], c.batch_axes[0])
+def test_new_axes_are_renamed_within_an_object():
+    stars = population.sample(L, N=4, key=0)
+    data = Telescope().sample(stars, key=1, N=3)
+    assert data.batch_axes == ("draw", "draw_1")
+
+
+def test_plain_jit_does_not_recompile_for_new_samples():
+    traces = []
+
+    @jax.jit
+    def mean_log_l(theta, data):
+        traces.append(1)
+        return Telescope().logpdf(data, theta).mean()
+
+    for k in range(3):
+        theta = population.sample(L, N=50, key=k)
+        mean_log_l(theta, Telescope().sample(theta, key=k + 10))
+    assert len(traces) == 1
 
 
 def test_explicit_names_still_pair_and_cross():

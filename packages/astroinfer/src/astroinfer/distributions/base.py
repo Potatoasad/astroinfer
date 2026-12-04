@@ -59,6 +59,7 @@ from ..display import (
     math_block,
     method_row,
 )
+from .. import _closures
 from .. import axes as _axes
 from ..parameters import Parameters
 from .schema import Schema, batch_shape
@@ -241,6 +242,8 @@ def _refers_to(value, obj, depth=0):
         return True
     if depth > 6:
         return False
+    if _closures.is_function(value):
+        return any(_refers_to(v, obj, depth + 1) for v in _closures._cells(value))
     if isinstance(value, (tuple, list)):
         return any(_refers_to(v, obj, depth + 1) for v in value)
     if isinstance(value, dict):
@@ -257,10 +260,11 @@ def _flatten_distribution(obj):
     d = obj.__dict__
     names = sorted(d)
     dyn = tuple(
-        n for n in names if _is_dynamic(d[n]) and not _refers_to(d[n], obj)
+        n for n in names
+        if (_is_dynamic(d[n]) or _closures.is_function(d[n])) and not _refers_to(d[n], obj)
     )
     static = tuple((n, _Static(d[n])) for n in names if n not in dyn)
-    return tuple(d[n] for n in dyn), (dyn, static)
+    return tuple(_closures.wrap(d[n]) for n in dyn), (dyn, static)
 
 
 def _unflatten_distribution(cls, aux, children):
@@ -269,7 +273,7 @@ def _unflatten_distribution(cls, aux, children):
     for n, v in static:
         obj.__dict__[n] = v.value
     for n, v in zip(dyn, children):
-        obj.__dict__[n] = v
+        obj.__dict__[n] = _closures.unwrap(v)
     return obj
 
 
@@ -328,22 +332,23 @@ def _strip(v):
 
 
 def _positional_if_mixed(me, values, named_ctx):
-    """With both named and unnamed batched inputs, drop the names so that
-    every input broadcasts by position, as plain arrays would."""
+    """With both named and unnamed batched inputs, give the unnamed ones the
+    named axis when that is unambiguous (one named axis of the same length);
+    otherwise raise and ask for names. Names are never dropped."""
     inputs = (me,) + tuple(values) + tuple(named_ctx.values())
     if not (_any_named(inputs) and _any_unnamed_batched(inputs)):
         return me, tuple(values), named_ctx
-    return (_strip(me), tuple(_strip(v) for v in values),
-            {k: _strip(v) for k, v in named_ctx.items()})
+    layout = _axes.AxisLayout.union(*(
+        _axes.layout_of(v) for v in inputs
+        if _axes.is_unit(v) and _axes.layout_of(v) is not None
+    ))
 
+    def fix(v):
+        if _axes.is_unit(v) and _axes.layout_of(v) is None:
+            return _axes.name_like(v, layout)
+        return v
 
-def _key_seed(rng, extra):
-    """A hashable seed for an automatic axis made with a concrete key."""
-    try:
-        data = np.asarray(jax.random.key_data(rng))
-    except Exception:  # noqa: BLE001 - traced keys
-        return None
-    return (data.tobytes(), extra)
+    return fix(me), tuple(fix(v) for v in values), {k: fix(v) for k, v in named_ctx.items()}
 
 
 def _positional_names(shape, prefix="__pos"):
@@ -548,7 +553,7 @@ class AxisPytree:
         if overlap:
             raise _axes.AxisError(
                 f"A mapped function returned a distribution with axes "
-                f"{sorted(overlap)} that are also mapped axes; rename them"
+                f"{sorted(map(str, overlap))} that are also mapped axes; rename them"
             )
         explicit = _axes.AxisLayout(outer.names + own.names, outer.shape + own.shape)
         return self._rebuild_children(
@@ -825,8 +830,7 @@ class ConditionalDistribution(Measure, AxisPytree):
             # One draw axis, named automatically: data simulated from these
             # draws inherit it and pair with them.
             taken = _named_union(inputs, "sample").labels
-            axis = _axes.Axis.auto(_axes.free_name("draw", taken),
-                                   seed=_key_seed(rng, ("sample", int(N))))
+            axis = _axes.Axis.auto(_axes.free_name("draw", taken))
         if axis is not None or _any_named(inputs):
             layout = _named_union(inputs, "sample")
             if N is not None:

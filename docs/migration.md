@@ -28,15 +28,18 @@ method such as `logpdf_single` is missing.
 
 `sample(N=...)` with unbatched or named conditions now returns objects with an automatic `draw`
 axis, and other operations name the axes they make (`node`, `component`, `event`, `chain`,
-`item`). Objects derived from them keep the axis and pair with them. Two independent automatic
-axes with the same name raise an error when combined; rename one to cross them. `batch_axes`
-compares equal to the display names, so `theta.batch_axes == ("draw",)` holds.
+`item`). Objects derived from them keep the axis and pair with them. An axis is identified by
+its name alone: two objects with a `draw` axis of the same size pair element by element, and
+renaming one crosses them. An operation that adds an axis to an object that already has one with
+that name uses a free name such as `draw_1`. `batch_axes` compares equal to the plain names, so
+`theta.batch_axes == ("draw",)` holds.
 
 ## Unchanged behaviour without names
 
 Objects built from plain arrays without names keep the positional NumPy broadcasting rules they
-had before, so existing models run as they did. When named and unnamed batched inputs meet, every
-input broadcasts by position and the result has no names.
+had before, so existing models run as they did. When named and unnamed batched inputs meet, an
+unnamed input takes the name of the one named axis if its batch shape matches; any other
+combination raises an error asking you to name the axes.
 
 ## Named arrays
 

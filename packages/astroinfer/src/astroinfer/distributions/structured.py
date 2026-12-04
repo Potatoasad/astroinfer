@@ -64,6 +64,7 @@ import numpy as np
 import numpyro.distributions as dist
 from numpyro.distributions import constraints
 
+from .. import _closures
 from ..display import latex_name, math_block, section
 from ..parameters import Parameters, ParameterSpec
 from .base import (
@@ -171,7 +172,10 @@ class Joint(Block):
 def _register_field(cls, dynamic, static=()):
     """Field records are pytrees: their distributions and values are traced."""
     def flatten(rec):
-        children = tuple(getattr(rec, n) for n in dynamic)
+        children = tuple(
+            _closures.Closure(getattr(rec, n)) if n == "fn" else getattr(rec, n)
+            for n in dynamic
+        )
         aux = tuple(
             tuple(v) if isinstance(v, list) else v
             for v in (getattr(rec, n) for n in static)
@@ -181,7 +185,7 @@ def _register_field(cls, dynamic, static=()):
     def unflatten(aux, children):
         rec = object.__new__(cls)
         for n, v in zip(dynamic, children):
-            rec.__dict__[n] = v
+            rec.__dict__[n] = _closures.unwrap(v)
         for n, v in zip(static, aux):
             rec.__dict__[n] = list(v) if n == "on" else v
         return rec
@@ -190,8 +194,8 @@ def _register_field(cls, dynamic, static=()):
 
 
 _register_field(NumPyroLeaf, ("distribution",))
-_register_field(CallableLeaf, (), ("fn",))
-_register_field(ConditionalLeaf, (), ("fn", "on"))
+_register_field(CallableLeaf, ("fn",))
+_register_field(ConditionalLeaf, ("fn",), ("on",))
 _register_field(Fixed, ("value",))
 _register_field(Nested, ("distribution",))
 _register_field(Block, ("distribution",))

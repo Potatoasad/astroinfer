@@ -71,12 +71,13 @@ flips = CoinFlips().sample(coins, key=1)
 CoinFlips().logpdf(flips, coins)
 ```
 
-The result has one value per draw. The `draw` axis was named automatically, and it also carries
-an identity: an independent sample of 1000 other coins has a different `draw` axis, and combining
-the two raises an error instead of pairing them by position by accident. Other operations name
-the axes they make in the same way: a discretization rule makes a `node` axis, a mixture of a
-batch of components a `component` axis, `catalog.measure` an `event` axis and `ai.infer` the
-`chain` and `draw` axes of its draws.
+The result has one value per draw. The `draw` axis was named automatically. Other operations
+name the axes they make in the same way: a discretization rule makes a `node` axis, a mixture of
+a batch of components a `component` axis, `catalog.measure` an `event` axis and `ai.infer` the
+`chain` and `draw` axes of its draws. An axis is its name and nothing more, so two objects with a
+`draw` axis of the same size pair element by element, as two arrays of the same shape do in
+NumPy. When an operation adds an axis to an object that already has one with the same name, the
+new axis gets a free name instead (`draw_1`, `node_1`), so the two form every combination.
 
 ## Naming axes yourself
 
@@ -93,15 +94,17 @@ it uses in equations. `ai.with_axes(obj, names)` names the axes of an existing o
 `ai.Axis("experiment", latex="e")` sets the index symbol as well. Naming declares what the
 existing axes mean; it does not change the numbers. An object built from plain arrays without
 names reports `batch_axes` as None and broadcasts by position, as NumPy does; combined with named
-objects, every input then broadcasts by position.
+objects, an unnamed input takes the name of the axis when the named inputs have one axis and
+its size matches. In every other case the pairing is ambiguous and astroinfer raises an error
+asking you to name the axes, rather than dropping the names.
 
 ## How named axes combine
 
 Whenever astroinfer combines several batched inputs it uses three rules. The same axis pairs
 element by element. Axes with different names form every combination. An input without an axis
-is shared along it. The same axis must have the same size everywhere, and the result's axes
-appear in the order they first occur among the inputs. Two different axes with the same name,
-such as two independent automatic `draw` axes, are an error; rename one to cross them.
+is shared along it. Axes with the same name must have the same size, and the result's axes
+appear in the order they first occur among the inputs. To cross two batches whose axes share a
+name, such as two samples with a `draw` axis each, rename one of them.
 
 Each named coin makes one sequence of flips:
 
@@ -294,12 +297,12 @@ returned this way; give its axes distinct names, such as `("time_out", "time_in"
 ## Pitfalls
 
 Matching names declare that two batches line up. They do not check that two independently
-loaded catalogs list the same events in the same order. Automatic axes are safer here: two
-exports of different catalogs get different `event` axes and cannot be paired by mistake.
+loaded catalogs list the same events in the same order, and two independent samples with a
+`draw` axis of the same size pair by position. Rename one of them when you mean every
+combination.
 
-An automatic axis made outside `jax.jit` is part of the static structure of the object. Passing
-freshly sampled objects to a jitted function in a loop compiles it once per new axis; naming the
-axis (`axis="draw"`) or rebuilding the object with the same key avoids that.
+Axis names are static, so `jax.jit` compiles a function once for each set of names and sizes.
+Fresh samples with the same names and sizes reuse the compiled program.
 
 Passing a named object straight to `jax.vmap` leaves its names describing an axis that is no
 longer there; asking for `batch_axes` inside then raises an error. Use `ai.map`, or remove

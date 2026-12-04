@@ -283,7 +283,7 @@ class PosteriorData[P: Parameters](RichDisplay):
         from .axes import NamedArray, with_axes
 
         from .axes import Axis
-        dims = tuple(Axis.auto(d, seed=("posterior", id(self), d)) for d in self.sample_dims)
+        dims = tuple(Axis.auto(d) for d in self.sample_dims)
         theta = self.theta
         if not getattr(type(theta), "_ai_roots", False):
             lay = theta._ai_layout()

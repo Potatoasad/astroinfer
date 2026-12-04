@@ -564,3 +564,41 @@ Delivered as planned above (commits ec66230 to the tutorial commit), with these 
 
 Tests: `tests/test_axis_identity.py` (8) and new `NamedArray` tests in `tests/test_named_axes.py`.
 The suite is 525 passed, 1 skipped; every tutorial, user-guide page and the landing page run.
+
+## Simplified axis semantics and compositional fixes (done)
+
+Requested after review: drop hidden axis identities and any AstroInfer replacement for
+`jax.jit`, and prefer simpler semantics to infrastructure that compensates for them.
+
+1. An axis is its name. `Axis(name, latex=None)` compares and hashes by name, so it equals a
+   plain string; an automatic axis only differs in a flag that lets NumPyro plates rename it.
+   Matching names pair, different names cross. Two independent samples with a `draw` axis of
+   the same size pair by position, as NumPy arrays would; rename one to cross them. There are
+   no identities, seeds or relabeling, and no `ai.jit`.
+2. An operation that adds an axis to an object that already has one with the same name picks a
+   free name (`draw_1`, `node_1`, `component_1`) within that object's layout. Rules resolve
+   their automatic axis against the distribution they discretize.
+3. Plain `jax.jit` compiles once per set of names and sizes, so fresh samples and fresh
+   measures reuse the compiled program.
+4. Named and unnamed inputs: an unnamed input takes the name of the one named axis when its
+   batch shape matches (in `ai.map`, distribution methods and parameter construction); every
+   other combination raises an error that asks for names. Names are never dropped silently.
+5. Functions held by distributions and structured fields are pytrees (`_closures.Closure`):
+   captured arrays are leaves, code and other captured values are static. Structured
+   distributions whose fields close over mapped values work inside `ai.map`, `jax.vmap`,
+   `jax.jit` and `jax.grad`, and inline lambdas made by the same line do not recompile.
+   Static configuration hashes by content for the same reason.
+6. `MonteCarlo`, `Sobol` and `Quadrature` stratify explicit mixtures, nested mixtures (the
+   inner component axis gets a free name), conditional mixtures and mixture fields of
+   structured distributions (lifted to a mixture of copies of the structured distribution).
+   `sample` stays ordinary sampling.
+7. `DiscreteMeasure` equations write the product with `\times`, and its points section uses
+   the parameter display.
+
+Tests: `tests/test_compositional_regressions.py` (14), covering mapped structured
+distributions, jit reuse, stratification, `share_over` with mass-dependent fractions and with
+mass-dependent components (shared base coordinates, different physical spins), the named and
+unnamed policy, the display, and a hierarchical inference with a mass-dependent spin mixture,
+a shared-randomness numerical product and NUTS recovery of the hyperparameters.
+`tests/test_axis_identity.py` now tests the name-only semantics. The suite is 540 passed,
+1 skipped.

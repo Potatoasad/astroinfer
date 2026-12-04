@@ -55,24 +55,18 @@ class DiscretizationRule(RichDisplay, AxisPytree):
     #: Display name of the integration axis a rule makes when ``axis`` is not given.
     default_axis = "node"
 
-    def _resolved(self, rng):
-        """A copy whose own and inner rules' missing axes are automatic axes.
-
-        With a concrete key the identity is a function of the rule and the
-        key, so discretizing again with the same key gives the same axis.
-        """
+    def _resolved(self, taken=()):
+        """A copy whose own and inner rules' missing axes are automatic axes,
+        named so as not to collide with the axes in ``taken``."""
         import dataclasses as _dc
-
-        from ..distributions.base import _key_seed
 
         changes = {}
         if _dc.is_dataclass(self) and "axis" in {f.name for f in _dc.fields(self)} \
                 and getattr(self, "axis") is None:
-            seed = _key_seed(rng, (type(self).__name__, repr(self))) if self.stochastic else None
-            changes["axis"] = _axes.Axis.auto(self.default_axis, seed=seed)
+            changes["axis"] = _axes.Axis.auto(_axes.free_name(self.default_axis, taken))
         inner = getattr(self, "rule", None)
         if isinstance(inner, DiscretizationRule):
-            changes["rule"] = inner._resolved(rng)
+            changes["rule"] = inner._resolved(taken)
         return _dc.replace(self, **changes) if changes else self
 
     def describe(self):
@@ -130,7 +124,7 @@ def discretize(p, *, rule, key=None, share_over=()):
     layout = _axes.AxisLayout.union(
         _axes.layout_of(p) or _axes.AxisLayout(), rule._ai_layout(), what="discretize"
     )
-    rule = rule._resolved(rng if key is not None else None)
+    rule = rule._resolved(layout.names)
     shared = _axes.check_names(share_over)
     for a in shared:
         if a not in layout:
@@ -161,11 +155,25 @@ class MonteCarlo(DiscretizationRule):
 
     requires = ("sample",)
 
+    def _check(self, p):
+        mix = _maybe_mixture(p)
+        if mix is _LIFT_LATER:
+            return None
+        if mix is not None:
+            return Stratified(rule=self)._check(mix)
+        return super()._check(p)
+
     def discretize_single(self, p, key):
         """
         Given ONE sampleable probability distribution and ONE random key,
-        construct ONE equal-weight Monte Carlo measure.
+        construct ONE equal-weight Monte Carlo measure. A mixture (or a
+        structured distribution with a mixture field) is stratified: each
+        component gets its own draws, weighted by its probability, so the
+        estimate changes smoothly with the mixture weights.
         """
+        mix = _maybe_mixture(p)
+        if mix is not None:
+            return Stratified(rule=self).discretize_single(mix, key)
         points = p.sample(N=self.N, axis=self.axis, key=key)
         return DiscreteMeasure.from_samples(
             points, integration_axes=(self.axis,),
@@ -176,7 +184,7 @@ class MonteCarlo(DiscretizationRule):
         """N uniform points of the unit hypercube, as a SeedBank."""
         rng = ConditionalDistribution._resolve_key(key)
         u = jax.random.uniform(rng, (self.N, dimension), minval=_EPS, maxval=1 - _EPS)
-        return SeedBank(_axes.NamedArray(u, (self._resolved(rng).axis,)), kind="unit")
+        return SeedBank(_axes.NamedArray(u, (self._resolved().axis,)), kind="unit")
 
 
 # ============================================================
@@ -239,11 +247,14 @@ class Sobol(DiscretizationRule):
             u = (u + 0.5 / self.N) % 1.0
         u = jnp.clip(u, _EPS, 1 - _EPS)
         rng = ConditionalDistribution._resolve_key(key) if key is not None else None
-        return SeedBank(_axes.NamedArray(u, (self._resolved(rng).axis,)), kind="unit")
+        return SeedBank(_axes.NamedArray(u, (self._resolved().axis,)), kind="unit")
 
     def _check(self, p):
-        if _maybe_mixture(p) is not None:
-            return Stratified(rule=self)._check(p)
+        mix = _maybe_mixture(p)
+        if mix is _LIFT_LATER:
+            return None
+        if mix is not None:
+            return Stratified(rule=self)._check(mix)
         return super()._check(p)
 
     def discretize_single(self, p, key):
@@ -253,8 +264,9 @@ class Sobol(DiscretizationRule):
         is stratified: each component gets its own points, weighted by its
         probability.
         """
-        if _maybe_mixture(p) is not None:
-            return Stratified(rule=self).discretize_single(p, key)
+        mix = _maybe_mixture(p)
+        if mix is not None:
+            return Stratified(rule=self).discretize_single(mix, key)
         if p.unit_dim is None:
             raise ValueError(f"{p._display_title()} declares no unit_dim")
         u = self.base_points(p.unit_dim, key)
@@ -302,8 +314,11 @@ class Quadrature(DiscretizationRule):
     stochastic = False
 
     def _check(self, p):
-        if _maybe_mixture(p) is not None:
-            return Stratified(rule=self)._check(p)
+        mix = _maybe_mixture(p)
+        if mix is _LIFT_LATER:
+            return None
+        if mix is not None:
+            return Stratified(rule=self)._check(mix)
         return super()._check(p)
 
     def discretize_single(self, p, key):
@@ -312,8 +327,9 @@ class Quadrature(DiscretizationRule):
         quadrature nodes and weights in physical space. A mixture is
         stratified by component.
         """
-        if _maybe_mixture(p) is not None:
-            return Stratified(rule=self).discretize_single(p, key)
+        mix = _maybe_mixture(p)
+        if mix is not None:
+            return Stratified(rule=self).discretize_single(mix, key)
         d = p.unit_dim
         if d is None:
             raise ValueError(f"{p._display_title()} declares no unit_dim")
@@ -322,7 +338,7 @@ class Quadrature(DiscretizationRule):
         weights = np.prod(np.meshgrid(*([w] * d), indexing="ij"), axis=0)
         u = np.stack([g for g in grids], axis=-1)
         if self.axis is None or isinstance(self.axis, (str, _axes.Axis)):
-            names = (self._resolved(None).axis,) if self.axis is None else (self.axis,)
+            names = (self._resolved().axis,) if self.axis is None else (self.axis,)
             u = u.reshape(-1, d)
             weights = weights.reshape(-1)
         else:
@@ -419,7 +435,7 @@ class Stratified(DiscretizationRule):
         return ("<component axis>",) + tuple(self.rule.integration_axes())
 
     def _check(self, p):
-        mix, _ = _mixture_of(p)
+        mix, _ = _mixture_of(_as_mixture(p) or p)
         for _, c in mix._items():
             self.rule._check(c)
 
@@ -428,20 +444,18 @@ class Stratified(DiscretizationRule):
         Given ONE mixture and ONE key, discretize every component with the
         inner rule and multiply its weights by the component's probability.
         """
-        from ..distributions.algebra import _component_conditions
+        from ..distributions.algebra import _component_batch, _component_conditions
 
-        mix, conds = _mixture_of(p)
+        mix, conds = _mixture_of(_as_mixture(p) or p)
         log_eta, _ = mix._log_weights(conds)
-        axis = mix.axis
+        stratum = _axes.Axis.auto("stratum")
         if mix._homogeneous:
-            comps = mix.components
+            comps = _component_batch(mix, stratum)
             schema = comps._condition_schema()
             if schema.kind != "none":
-                values = _component_conditions(comps, conds)
-                args, kwargs = schema.arguments(values)
+                args, kwargs = schema.arguments(_component_conditions(comps, conds))
                 comps = comps.condition(*args, **kwargs)
-            k = key if key is not None else None
-            measures = discretize(comps, rule=self.rule, key=k)
+            measures = discretize(comps, rule=self.rule, key=key)
         else:
             parts = []
             for i, c in enumerate(mix.components):
@@ -451,24 +465,122 @@ class Stratified(DiscretizationRule):
                     c = c.condition(*args, **kwargs)
                 k = jax.random.fold_in(key, i) if key is not None else None
                 parts.append(discretize(c, rule=self.rule, key=k))
-            measures = _axes.stack(parts, axis)
-        eta = _axes.NamedArray(log_eta, (axis,))
-        out = measures.reweight(log_values=eta)
+            measures = _axes.stack(parts, stratum)
+        # The mixture's own component axis becomes an integration axis; a
+        # nested mixture's component axis keeps its name, so this one is
+        # renamed if the names clash.
+        inner = tuple(measures.integration_layout.labels)
+        axis = mix.axis
+        if _axes.axis_name(axis) in inner:
+            axis = _axes.Axis.auto(_axes.free_name(_axes.axis_name(axis), inner))
+        pts, lw = measures.points, measures.log_weights
+        pts, lw = pts.rename_axes({stratum: axis}), lw.rename_axes({stratum: axis})
+        lw = lw + _axes.NamedArray(log_eta, (axis,))
         return DiscreteMeasure(
-            out.points, out.log_weights, (axis,) + measures.integration_axes,
-            normalized=all(m for m in [measures.normalized]),
+            pts, lw, (axis,) + measures.integration_axes,
+            normalized=measures.normalized,
             history=measures.history + (
-                f"Stratified over {mix._K} components along {axis!r}",
+                f"Stratified over {mix._K} components along {_axes.axis_name(axis)!r}",
             ),
         )
 
 
 def _maybe_mixture(p):
-    """The mixture behind ``p`` (itself or a bound mixture), or None."""
+    """The mixture behind ``p`` (itself, a bound mixture, or a structured
+    distribution with a mixture field), or None."""
     try:
-        return _mixture_of(p)[0]
+        return _as_mixture(p)
+    except Exception:  # noqa: BLE001 - a batch of distributions: lifted per element
+        return _LIFT_LATER if _has_mixture_field(p) else None
+
+
+class _LiftLater:
+    """Marker: a batch of structured distributions with mixture fields, which
+    are lifted to mixtures one element at a time."""
+
+
+_LIFT_LATER = _LiftLater()
+
+
+def _has_mixture_field(p):
+    from ..distributions.base import BoundConditionalDistribution
+    from ..distributions.structured import Block, Joint, StructuredDistribution
+
+    sd = p.parent if isinstance(p, BoundConditionalDistribution) else p
+    if not isinstance(sd, StructuredDistribution):
+        return False
+    for path in sd.random_paths():
+        rec = sd.field_at(path)
+        if isinstance(rec, Block) and not isinstance(rec, Joint):
+            try:
+                _mixture_of(rec.distribution)
+                return True
+            except TypeError:
+                continue
+    return False
+
+
+def _as_mixture(p):
+    """``p`` as a mixture if it is one, or if it is ONE structured
+    distribution (unconditioned or fully bound) with a mixture field.
+
+    A mixture field's weights depend only on the conditions, never on other
+    fields, so the structured distribution is the mixture, over the field's
+    components, of copies of itself with that field replaced by one
+    component. The copies may hold further mixture fields; the rules
+    stratify those in turn.
+    """
+    try:
+        _mixture_of(p)
+        return p
     except TypeError:
+        pass
+    from ..distributions.algebra import MixtureDistribution, _select_component
+    from ..distributions.base import BoundConditionalDistribution
+    from ..distributions.structured import Block, Joint, StructuredDistribution
+
+    bound = p if isinstance(p, BoundConditionalDistribution) else None
+    sd = bound.parent if bound is not None else p
+    if not isinstance(sd, StructuredDistribution):
         return None
+    if (bound or sd)._condition_schema().kind != "none":
+        return None
+    root = tuple(sd._coerce_conditions(bound._parent_values(()))) if bound is not None else ()
+    for path in sd.order:
+        rec = sd.field_at(path)
+        if not isinstance(rec, Block) or isinstance(rec, Joint):
+            continue
+        try:
+            mix, mix_conds = _mixture_of(rec.distribution)
+        except TypeError:
+            continue
+        if mix_conds in ((), {}):
+            values = sd._block_conditions(sd._unit(path), root)
+            schema = mix._condition_schema()
+            values = tuple(mix._coerce_conditions(values))
+            mix_conds = dict(zip(schema.names, values)) if schema.kind == "mapping" else values
+        log_w, _ = mix._log_weights(mix_conds)
+        comps = ([_select_component(mix, k) for k in range(mix._K)]
+                 if mix._homogeneous else list(mix.components))
+        copies = []
+        for c in comps:
+            new = _replace_field(sd, path, c)
+            if bound is not None:
+                new = BoundConditionalDistribution(new, bound.bound, dict(bound.context))
+            copies.append(new)
+        return MixtureDistribution(copies, logits=log_w, axis=mix.axis, support={})
+    return None
+
+
+def _replace_field(sd, path, value):
+    """A copy of a structured distribution with the field at ``path`` replaced."""
+    from ..distributions.structured import StructuredDistribution
+
+    head, _, rest = path.partition(".")
+    supplied = sd._all_supplied()
+    supplied[head] = value if not rest else _replace_field(sd.fields[head].distribution, rest, value)
+    return StructuredDistribution(sd.data_type, supplied, parameter_type=sd.parameter_type,
+                                  order=sd._explicit_order, check_fixed=sd.check_fixed)
 
 
 def _mixture_of(p):
