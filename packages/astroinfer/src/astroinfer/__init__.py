@@ -3,6 +3,7 @@
 Layout (each layer only imports the ones above it):
 
     display       HTML / LaTeX rendering for notebooks (RichDisplay)
+    axes          named batch axes: AxisLayout, NamedArray, alignment, map
     parameters    @parameter_dataclass: batched JAX pytrees for theta and d
     latent        LatentSpace: per-field bijections to the real line
     distributions ConditionalDistribution: p(x | c) from unbatched sample/logpdf
@@ -18,6 +19,7 @@ Layout (each layer only imports the ones above it):
     detection     detection triggers P(detected | d) and injection tables
 """
 from . import detection, generative, marginal, representations
+from .axes import AxisError, AxisLayout, NamedArray, concatenate, map, stack, with_axes
 from .catalog import Catalog
 from .display import RichDisplay
 from .graph import Graph, model_graph
@@ -56,6 +58,13 @@ from .posterior import PosteriorData
 from .representations import RawFit, RawSamples, register
 
 __all__ = [
+    "AxisError",
+    "AxisLayout",
+    "NamedArray",
+    "concatenate",
+    "map",
+    "stack",
+    "with_axes",
     "Graph",
     "model_graph",
     "factor",

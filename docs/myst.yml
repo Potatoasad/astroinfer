@@ -46,6 +46,7 @@ project:
       children:
         - file: user-guide/terminology.md
         - file: user-guide/parameters.md
+        - file: user-guide/named-axes.md
         - file: user-guide/measurement-processes.md
         - file: user-guide/distributions.md
         - file: user-guide/numpyro-models.md

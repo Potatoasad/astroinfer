@@ -26,6 +26,16 @@ import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 
+from .axes import (
+    AxisError,
+    AxisLayout,
+    NamedArray,
+    check_names,
+    common_layout,
+    isel_leaf,
+    normalize_selections,
+    selected_layout,
+)
 from .display import RichDisplay, inline_math, inline_row, latex_name, parameter_row, section
 
 _SPEC_KEY = "dataobject.parameter"
@@ -90,16 +100,34 @@ class _type_property:
 
 
 class Parameters(RichDisplay):
-    """JAX pytree with named core dimensions and broadcast batch axes."""
+    """
+    JAX pytree with named core dimensions and named batch axes.
+
+    The trailing axes of each field are its *core* axes, declared by
+    ``parameter(index=...)``; they describe ONE value. Any leading axes are
+    *batch* axes, shared by all fields and broadcast across them as in
+    NumPy. Batch axes may be named, either at construction
+    (``Thing(x=..., batch_axes=("event",))``) or afterwards with
+    ``ai.with_axes``; names are what ``ai.map`` and the distributions align.
+    """
+
+    # Names of the batch axes; None when they have no names. Instances set
+    # their own value; the class default covers objects made before names.
+    _axes = None
 
     def tree_flatten(self):
         return tuple(
             getattr(self, f.name) for f in fields(self)
-        ), None
+        ), self._axes
 
     @classmethod
     def tree_unflatten(cls, aux_data, children):
-        return cls(*children)
+        # Bypass __init__: JAX unflattens with tracers and placeholders.
+        obj = object.__new__(cls)
+        for f, child in zip(fields(cls), children):
+            object.__setattr__(obj, f.name, child)
+        object.__setattr__(obj, "_axes", aux_data)
+        return obj
 
     @classmethod
     def field_specs(cls) -> dict[str, ParameterSpec]:
@@ -194,6 +222,354 @@ class Parameters(RichDisplay):
     def batch_shape(self) -> tuple[int, ...]:
         return self._dimensions()[0]
 
+    # ========================================================
+    # Named batch axes
+    # ========================================================
+
+    @property
+    def batch_layout(self):
+        """``AxisLayout`` of the batch axes; None if batched without names."""
+        shape = self.batch_shape
+        if self._axes is None:
+            return AxisLayout() if not shape else None
+        if len(self._axes) != len(shape):
+            raise AxisError(
+                f"{type(self).__name__} names batch axes {self._axes} but has "
+                f"batch shape {shape}. This happens when a named object passes "
+                "through jax.vmap directly; use ai.map, or remove the names "
+                "first with ai.with_axes(obj, None)."
+            )
+        return AxisLayout(self._axes, shape)
+
+    @property
+    def batch_axes(self):
+        """Names of the batch axes: () if unbatched, None if batched without names."""
+        layout = self.batch_layout
+        return None if layout is None else layout.names
+
+    @property
+    def batch_sizes(self) -> dict:
+        """``{name: size}`` of the named batch axes."""
+        return self._named_layout("batch_sizes").sizes
+
+    def _named_layout(self, what):
+        layout = self.batch_layout
+        if layout is None:
+            raise AxisError(
+                f"{what} needs named batch axes; name them with "
+                "ai.with_axes(obj, (...)) or batch_axes=(...)"
+            )
+        return layout
+
+    @classmethod
+    def _core_names(cls):
+        return {n for spec in cls.flat_field_specs().values() for n in spec.index}
+
+    def _leaf_names(self, value, spec, names):
+        """The names of the leading batch axes of one field value."""
+        nb = jnp.ndim(value) - len(spec.index)
+        if nb > len(names):
+            raise AxisError(
+                f"A field of {type(self).__name__} has {nb} batch axes but only "
+                f"{len(names)} names {names}"
+            )
+        return tuple(names[len(names) - nb:]) if nb > 0 else ()
+
+    def _rebuild(self, leaf_fn, names=None):
+        """
+        A new object of this type with each array field replaced by
+        ``leaf_fn(value, spec)``, nested fields rebuilt the same way, and
+        batch axes ``names`` (validated and given to nested fields).
+        """
+        nested = self.nested_types()
+        specs = self.field_specs()
+        obj = object.__new__(type(self))
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if f.name in nested:
+                v = v._rebuild(leaf_fn)
+            elif v is not None:
+                v = leaf_fn(v, specs[f.name])
+            object.__setattr__(obj, f.name, v)
+        object.__setattr__(obj, "_axes", None)
+        if names is not None:
+            obj._assign_names(names)
+        return obj
+
+    def _assign_names(self, names):
+        """Name the batch axes of this new object in place (and its children)."""
+        names = check_names(names, "batch axis names")
+        shape = self.batch_shape
+        if len(names) != len(shape):
+            raise AxisError(
+                f"{len(names)} batch axis names {names} for {type(self).__name__} "
+                f"with batch shape {shape}"
+            )
+        clash = set(names) & self._core_names()
+        if clash:
+            raise AxisError(
+                f"Batch axis names {sorted(clash)} are core axes of "
+                f"{type(self).__name__}; use different names"
+            )
+        for name, child in self._nested_children():
+            nb = len(child.batch_shape)
+            object.__setattr__(
+                self, name, child._with_names(names[len(names) - nb:] if nb else ())
+            )
+        object.__setattr__(self, "_axes", names or None)
+
+    def _nested_children(self):
+        nested = self.nested_types()
+        return [(n, getattr(self, n)) for n in nested]
+
+    def _with_names(self, names):
+        """A shallow copy with batch axes ``names`` (None removes them)."""
+        obj = object.__new__(type(self))
+        obj.__dict__.update(self.__dict__)
+        if names is None:
+            for name, child in obj._nested_children():
+                object.__setattr__(obj, name, child._with_names(None))
+            object.__setattr__(obj, "_axes", None)
+        else:
+            obj._assign_names(names)
+        return obj
+
+    def _infer_names(self):
+        """Names for a new object built from named nested fields, if any."""
+        children = self._nested_children()
+        named = [c for _, c in children if c._axes]
+        if not named:
+            return
+        longest = max((c._axes for c in named), key=len)
+        shape = self.batch_shape
+        ok = len(longest) == len(shape)
+        for _, c in children:
+            if c._axes:
+                ok &= tuple(longest[len(longest) - len(c._axes):]) == c._axes
+            else:
+                ok &= not c.batch_shape
+        nested = self.nested_types()
+        for f in fields(self):
+            if f.name not in nested and getattr(self, f.name) is not None:
+                spec = self.field_specs()[f.name]
+                ok &= jnp.ndim(getattr(self, f.name)) <= len(spec.index)
+        if not ok:
+            raise AxisError(
+                f"Cannot infer the batch axes of {type(self).__name__} from its "
+                "fields; pass batch_axes=(...) to name them"
+            )
+        self._assign_names(longest)
+
+    # Alignment protocol (see astroinfer.axes)
+
+    def _ai_layout(self):
+        return self.batch_layout
+
+    def _ai_batch_shape(self):
+        return self.batch_shape
+
+    def _ai_strip(self, names):
+        out = []
+
+        def leaf(v, spec):
+            out.append(self._leaf_names(v, spec, names))
+            return v
+
+        # Walk in pytree leaf order; Python scalars count as leaves.
+        stripped = self._rebuild(leaf)
+        return stripped, out
+
+    def _ai_restore(self, outer):
+        inner = self._axes or ()
+        n = len(outer)
+        overlap = set(inner) & set(outer.names)
+        if overlap:
+            raise AxisError(
+                f"A mapped function returned batch axes {sorted(overlap)} that are "
+                "also mapped axes; rename them"
+            )
+
+        def fix(v, spec):
+            v = jnp.asarray(v)
+            nb = v.ndim - n - len(spec.index)
+            if self._axes is None and nb > 0:
+                raise AxisError(
+                    f"A mapped function returned a {type(self).__name__} with "
+                    "unnamed batch axes; name them with ai.with_axes"
+                )
+            missing = len(inner) - nb
+            if missing:
+                v = v.reshape(v.shape[:n] + (1,) * missing + v.shape[n:])
+            return v
+
+        return self._rebuild(fix, outer.names + tuple(inner))
+
+    def _ai_with_axes(self, axes):
+        return self._with_names(axes)
+
+    @classmethod
+    def _ai_stack(cls, objects, axis):
+        layouts = common_layout(objects, "stack")
+        AxisLayout.union(*layouts, what="stack")
+        order = layouts[0].names
+        if axis in order:
+            raise AxisError(f"stack: axis {axis!r} already exists")
+        expanded = [
+            (o.transpose_axes(*order) if order else o)._expanded() for o in objects
+        ]
+        out = jax.tree_util.tree_map(
+            lambda *ls: jnp.stack(jnp.broadcast_arrays(*ls)), *expanded
+        )
+        return out._with_names((axis,) + order)
+
+    @classmethod
+    def _ai_concatenate(cls, objects, axis):
+        layouts = common_layout(objects, "concatenate")
+        order = layouts[0].names
+        if axis not in order:
+            raise AxisError(f"concatenate: no axis {axis!r}")
+        AxisLayout.union(*(lay.drop(axis) for lay in layouts), what="concatenate")
+        pos = order.index(axis)
+        parts = [o.transpose_axes(*order).broadcast()._with_names(None) for o in objects]
+        out = jax.tree_util.tree_map(
+            lambda *ls: jnp.concatenate(ls, axis=pos), *parts
+        )
+        return out._with_names(order)
+
+    def _expanded(self):
+        """Every field with all batch axes present (length 1 if broadcast), unnamed."""
+        nb = len(self.batch_shape)
+
+        def expand(v, spec):
+            v = jnp.asarray(v)
+            missing = nb - (v.ndim - len(spec.index))
+            return v.reshape((1,) * missing + v.shape) if missing > 0 else v
+
+        return self._rebuild(expand)
+
+    def _compacted(self, names):
+        """Drop leading broadcast axes of length 1 from each field, then name."""
+        layout_shape = self.batch_shape
+
+        def compact(v, spec):
+            v = jnp.asarray(v)
+            nb = v.ndim - len(spec.index)
+            k = 0
+            offset = len(layout_shape) - nb
+            while k < nb and v.shape[k] == 1 and layout_shape[offset + k] != 1:
+                k += 1
+            return v.reshape(v.shape[k:]) if k else v
+
+        return self._rebuild(compact, names)
+
+    def isel(self, **selections):
+        """
+        Select along named batch axes.
+
+        An integer removes the axis; a slice or a 1-D integer or boolean
+        array keeps it.
+        """
+        layout = self._named_layout("isel")
+        for n in selections:
+            layout.index(n)
+        sel = normalize_selections(layout, selections)
+        new = selected_layout(layout, sel)
+
+        def pick(v, spec):
+            leaf, _ = isel_leaf(v, self._leaf_names(v, spec, layout.names), layout, sel)
+            return leaf
+
+        return self._rebuild(pick, new.names)
+
+    def transpose_axes(self, *axes):
+        """Reorder the named batch axes."""
+        layout = self._named_layout("transpose_axes")
+        if sorted(axes) != sorted(layout.names):
+            raise AxisError(
+                f"transpose_axes needs a permutation of {layout.names}, got {axes}"
+            )
+        perm = tuple(layout.index(a) for a in axes)
+        if perm == tuple(range(len(perm))):
+            return self
+        expanded = self._expanded()
+
+        def move(v, spec):
+            return jnp.transpose(v, perm + tuple(range(len(perm), v.ndim)))
+
+        moved = expanded._rebuild(move)
+        object.__setattr__(moved, "_axes", None)
+        return moved._compacted(tuple(axes))
+
+    def rename_axes(self, **mapping):
+        """Rename batch axes; the values do not change."""
+        layout = self._named_layout("rename_axes")
+        return self._with_names(layout.rename(mapping).names)
+
+    def stack_axes(self, axes, axis):
+        """Merge the named batch ``axes`` (in this order) into one axis ``axis``."""
+        layout = self._named_layout("stack_axes")
+        axes = check_names(axes)
+        for a in axes:
+            layout.index(a)
+        rest = [a for a in layout.names if a not in axes]
+        if axis in rest:
+            raise AxisError(f"stack_axes: axis {axis!r} already exists")
+        pos = min(layout.index(a) for a in axes)
+        order = tuple(rest[:pos]) + axes + tuple(rest[pos:])
+        moved = self.transpose_axes(*order)._expanded()
+        sizes = tuple(layout.size(a) for a in order)
+        n = prod(layout.size(a) for a in axes)
+
+        def merge(v, spec):
+            core = v.shape[len(order):]
+            target = sizes[pos:pos + len(axes)]
+            lead = v.shape[:pos]
+            v = jnp.broadcast_to(v, lead + target + v.shape[pos + len(axes):])
+            return v.reshape(lead + (n,) + v.shape[pos + len(axes):len(order)] + core)
+
+        names = tuple(rest[:pos]) + (axis,) + tuple(rest[pos:])
+        return moved._rebuild(merge, names)
+
+    def field(self, path: str) -> NamedArray:
+        """
+        One array field as a NamedArray, with its batch axes and its core
+        axes named.
+
+        The core axes stay core axes of this object; the NamedArray only
+        names them. A dotted path such as ``"masses.m1"`` reaches into
+        nested fields.
+        """
+        name, _, rest = path.partition(".")
+        nested = self.nested_types()
+        if name not in self.field_specs():
+            raise KeyError(path)
+        if name in nested:
+            if not rest:
+                raise TypeError(
+                    f"{path!r} is a nested {nested[name].__name__}; name one of "
+                    "its fields, e.g. obj.field('" + path + ".<field>')"
+                )
+            return getattr(self, name).field(rest)
+        if rest:
+            raise KeyError(path)
+        spec = self.field_specs()[name]
+        if len(set(spec.index)) != len(spec.index):
+            raise AxisError(
+                f"Field {name!r} repeats core axis names {spec.index}, so its "
+                "axes cannot be told apart by name. Give each axis its own name "
+                "(e.g. index=('time_out', 'time_in')), or read the array as "
+                f"obj.{name}."
+            )
+        value = getattr(self, name)
+        layout = self.batch_layout
+        nb = jnp.ndim(value) - len(spec.index)
+        if layout is None and nb > 0:
+            raise AxisError(
+                "field() needs named batch axes; name them with ai.with_axes"
+            )
+        batch = self._leaf_names(value, spec, layout.names) if nb > 0 else ()
+        return NamedArray(value, batch + spec.index)
+
     def is_batched(self) -> bool:
         return bool(self.batch_shape)
 
@@ -213,7 +589,7 @@ class Parameters(RichDisplay):
 
         for f in fields(self):
             if f.name in nested:
-                values[f.name] = getattr(self, f.name).broadcast(shape)
+                values[f.name] = getattr(self, f.name).broadcast(shape)._with_names(None)
                 continue
             v = jnp.asarray(getattr(self, f.name))
             n = len(self.field_specs()[f.name].index)
@@ -224,7 +600,10 @@ class Parameters(RichDisplay):
                 v, shape + core_shape
             )
 
-        return type(self)(**values)
+        out = type(self)(**values)
+        if self._axes is not None and len(shape) == len(self._axes):
+            return out._with_names(self._axes)
+        return out._with_names(None)
 
     def reshape_batch(self, shape):
         shape = tuple(shape)
@@ -241,7 +620,7 @@ class Parameters(RichDisplay):
         for f in fields(obj):
             v = getattr(obj, f.name)
             if f.name in nested:
-                values[f.name] = v.reshape_batch(shape)
+                values[f.name] = v.reshape_batch(shape)._with_names(None)
                 continue
             n = len(self.field_specs()[f.name].index)
             core_shape = v.shape[-n:] if n else ()
@@ -250,7 +629,10 @@ class Parameters(RichDisplay):
                 v, shape + core_shape
             )
 
-        return type(self)(**values)
+        out = type(self)(**values)
+        if self._axes is not None and shape == self.batch_shape:
+            return out._with_names(self._axes)
+        return out._with_names(None)
 
     def __getitem__(self, key):
         if isinstance(key, str):
@@ -273,6 +655,16 @@ class Parameters(RichDisplay):
 
         if not self.batch_shape:
             raise IndexError("Object has no batch axes")
+
+        if self._axes is not None:
+            # Positional indexing of a named object selects along its
+            # leading named axes and keeps the names of those that remain.
+            names = self.batch_layout.names
+            if len(indices) > len(names):
+                raise IndexError(
+                    f"{len(indices)} indices for batch axes {names}"
+                )
+            return self.isel(**dict(zip(names, indices)))
 
         def allowed(i):
             if isinstance(i, (int, np.integer, slice)):
@@ -311,7 +703,13 @@ class Parameters(RichDisplay):
     def _fieldwise(self, other, op):
         if type(other) is not type(self):
             return NotImplemented
-        return jax.tree_util.tree_map(op, self, other)
+        if self._axes is None and other._axes is None:
+            return jax.tree_util.tree_map(op, self, other)
+        # Named operands align by axis name.
+        from .axes import map as named_map
+        return named_map(
+            lambda a, b: jax.tree_util.tree_map(op, a, b), self, other
+        )
 
     def __add__(self, other):
         return self._fieldwise(other, jnp.add)
@@ -364,7 +762,8 @@ class Parameters(RichDisplay):
         from .latent import LatentSpace
 
         latent = LatentSpace.default(type(self)) if latent is None else latent
-        return latent.from_parameter(self)
+        out = latent.from_parameter(self)
+        return out._with_names(self._axes) if self._axes else out
 
     @classmethod
     def from_unconstrained(cls, z, latent=None):
@@ -377,7 +776,9 @@ class Parameters(RichDisplay):
                 f"LatentSpace is for {latent.parameter_type.__name__}, "
                 f"not {cls.__name__}"
             )
-        return latent.to_parameter(z)
+        out = latent.to_parameter(z)
+        axes = getattr(z, "_axes", None)
+        return out._with_names(axes) if axes else out
 
     # ========================================================
     # Copying
@@ -475,27 +876,29 @@ class Parameters(RichDisplay):
             for f in fields(self)
         )
 
-        return (
-            f"{type(self).__name__}("
-            f"batch_shape={self.batch_shape}, {attrs})"
-        )
+        if self._axes:
+            batch = f"batch_axes=({AxisLayout(self._axes, self.batch_shape)})"
+        else:
+            batch = f"batch_shape={self.batch_shape}"
+        return f"{type(self).__name__}({batch}, {attrs})"
 
     # ========================================================
     # LaTeX representation
     # ========================================================
 
+    def _batch_symbols(self, batch):
+        """LaTeX symbol per batch axis: its name if named, else n or n_k."""
+        if self._axes is not None and len(self._axes) == len(batch):
+            return [latex_name(n) for n in self._axes]
+        if len(batch) == 1:
+            return ["n"]
+        return [f"n_{k}" for k in range(len(batch))]
+
     def _latex_description(self):
         batch, axis_sizes = self._dimensions()
         specs = self.field_specs()
 
-        if len(batch) == 0:
-            batch_symbols = []
-        elif len(batch) == 1:
-            batch_symbols = ["n"]
-        else:
-            batch_symbols = [
-                f"n_{k}" for k in range(len(batch))
-            ]
+        batch_symbols = self._batch_symbols(batch)
 
         rhs = []
         axis_latex = _axis_latex(type(self))
@@ -567,12 +970,7 @@ class Parameters(RichDisplay):
 
     def _display_fields(self):
         """One row per field; a nested field is a section of its own rows."""
-        batch = self.batch_shape
-
-        symbols = (
-            ["n"] if len(batch) == 1
-            else [f"n_{i}" for i in range(len(batch))]
-        )
+        symbols = self._batch_symbols(self.batch_shape)
 
         rows = []
         nested = self.nested_types()
@@ -612,10 +1010,7 @@ class Parameters(RichDisplay):
         """Parameter fields, values and named dimensions."""
         batch, named_axes = self._dimensions()
 
-        symbols = (
-            ["n"] if len(batch) == 1
-            else [f"n_{i}" for i in range(len(batch))]
-        )
+        symbols = self._batch_symbols(batch)
 
         rows = [self._display_fields()]
         axis_latex = _axis_latex(type(self))
@@ -788,6 +1183,14 @@ def _decorate(
             },
         )
 
+    reserved = sorted(_RESERVED & {f.name for f in fields(cls)})
+    if reserved:
+        raise TypeError(
+            f"{cls.__name__}: field name(s) {reserved} are reserved for named "
+            "batch axes; rename the field(s)"
+        )
+    cls.__init__ = _named_init(cls.__init__)
+
     cls._display_name = name or cls.__name__
     cls._latex = latex or cls.__name__
 
@@ -798,6 +1201,27 @@ def _decorate(
         cls._nested_fields = nested
 
     return jax.tree_util.register_pytree_node_class(cls)
+
+
+# Names used by the named-axis interface; a field with one of these names
+# would hide the method or keyword.
+_RESERVED = {
+    "batch_axes", "batch_layout", "batch_sizes", "field", "isel",
+    "rename_axes", "stack_axes", "transpose_axes",
+}
+
+
+def _named_init(init):
+    """The dataclass __init__ plus the keyword ``batch_axes``."""
+    @wraps(init)
+    def __init__(self, *args, batch_axes=None, **kwargs):
+        init(self, *args, **kwargs)
+        object.__setattr__(self, "_axes", None)
+        if batch_axes is not None:
+            self._assign_names(batch_axes)
+        else:
+            self._infer_names()
+    return __init__
 
 
 @overload
@@ -841,22 +1265,15 @@ def parameter_dataclass[T](
 
 def batched_method(fn):
     """
-    Automatically vmap a method over all batch dimensions of self.
+    Map a method written for ONE object over every batch axis of self.
 
-    Additional arguments are shared across the batch.
+    Additional arguments are shared across the batch, whether or not they
+    are batched themselves. When self has named batch axes, array results
+    come back as NamedArrays with those axes; otherwise as plain arrays.
     """
     @wraps(fn)
     def wrapper(self, *args, **kwargs):
-        if not self.batch_shape:
-            return fn(self, *args, **kwargs)
-
-        def single(obj):
-            return fn(obj, *args, **kwargs)
-
-        # Automatically handle arbitrarily many batch axes.
-        for _ in self.batch_shape:
-            single = jax.vmap(single)
-
-        return single(self.broadcast())
+        from .axes import map as named_map
+        return named_map(lambda obj: fn(obj, *args, **kwargs), self)
 
     return wrapper

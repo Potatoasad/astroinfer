@@ -89,7 +89,7 @@ class MeasurementProcess(ConditionalDistribution):
     # Batched API
     # ========================================================
 
-    def sample(self, theta, key=None, *, N=None, **context):
+    def sample(self, theta, key=None, *, N=None, axis=None, **context):
         """
         Draw observations d ~ L(d | theta).
 
@@ -111,8 +111,12 @@ class MeasurementProcess(ConditionalDistribution):
         If N is provided (an int or a tuple of ints):
             N independent observations per theta.
             Output batch_shape = theta.batch_shape + N.
+
+        axis:
+            Name of the sample axis made by N. Required when theta has named
+            batch axes; the output then has theta's axes followed by it.
         """
-        return super().sample(theta, key, N=N, **context)
+        return super().sample(theta, key, N=N, axis=axis, **context)
 
     def logpdf(self, d, theta, *, outer=False, **context):
         """

@@ -1,0 +1,814 @@
+"""Named axes: layouts, named arrays, alignment and ``map``.
+
+Every batched AstroInfer object names its external batch axes. This module
+holds the one implementation of what those names mean, shared by parameter
+dataclasses, numerical results and (in later layers) distributions and
+measures.
+
+Alignment rules for external batch axes:
+
+1. Identically named axes pair element by element.
+2. Differently named axes form a Cartesian product.
+3. An object missing an axis is shared along it.
+
+Same-name axes must have the same size. Output axes follow the order of
+first occurrence among the inputs. An object with batch axes but no names
+cannot be aligned with named objects; name it with ``with_axes``.
+
+Objects take part in alignment through a small protocol, so this module does
+not import the classes that implement it:
+
+    _ai_layout()        AxisLayout of the external batch axes; None if the
+                        object is batched but unnamed
+    _ai_batch_shape()   positional batch shape
+    _ai_strip(names)    (pytree with every axis name removed,
+                         leading axis names of each of its leaves)
+    _ai_restore(outer)  the object returned by a vmapped function, with the
+                        mapped axes ``outer`` prepended to its own names
+    _ai_with_axes(axes) the same object with its batch axes renamed
+
+A leaf's leading axis names are the trailing names of its owner (NumPy
+right alignment within one object); a leaf axis of length 1 where its owner
+has a longer axis is broadcast inside the owner.
+"""
+import builtins
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from numbers import Number
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.scipy.special import logsumexp as _logsumexp
+
+from .display import RichDisplay, array_preview, inline_math, inline_row, latex_name
+
+__all__ = [
+    "AxisError",
+    "AxisLayout",
+    "NamedArray",
+    "concatenate",
+    "map",
+    "stack",
+    "with_axes",
+]
+
+
+class AxisError(ValueError):
+    """Named axes that cannot be combined as requested."""
+
+
+# ============================================================
+# AxisLayout
+# ============================================================
+
+def check_names(names, what="axis names"):
+    """``names`` as a tuple of unique strings."""
+    if isinstance(names, str):
+        names = (names,)
+    names = tuple(names)
+    for n in names:
+        if not isinstance(n, str) or not n:
+            raise AxisError(f"{what} must be non-empty strings, got {n!r}")
+    if len(set(names)) != len(names):
+        dup = sorted({n for n in names if names.count(n) > 1})
+        raise AxisError(f"Repeated {what} {dup}; names must be unique")
+    return names
+
+
+@dataclass(frozen=True)
+class AxisLayout:
+    """Names and sizes of a set of axes, in order."""
+
+    names: tuple = ()
+    shape: tuple = ()
+
+    def __post_init__(self):
+        names = check_names(self.names)
+        shape = tuple(int(s) for s in self.shape)
+        if len(names) != len(shape):
+            raise AxisError(f"{len(names)} axis names {names} for shape {shape}")
+        object.__setattr__(self, "names", names)
+        object.__setattr__(self, "shape", shape)
+
+    @classmethod
+    def from_sizes(cls, sizes: Mapping):
+        return cls(tuple(sizes), tuple(sizes.values()))
+
+    @property
+    def sizes(self) -> dict:
+        return dict(zip(self.names, self.shape))
+
+    @property
+    def ndim(self) -> int:
+        return len(self.names)
+
+    def __len__(self):
+        return len(self.names)
+
+    def __iter__(self):
+        return iter(self.names)
+
+    def __contains__(self, name):
+        return name in self.names
+
+    def index(self, name) -> int:
+        try:
+            return self.names.index(name)
+        except ValueError:
+            raise AxisError(f"No axis {name!r} in ({self})") from None
+
+    def size(self, name) -> int:
+        return self.shape[self.index(name)]
+
+    def select(self, names):
+        """The layout of ``names``, in the given order."""
+        return AxisLayout(tuple(names), tuple(self.size(n) for n in names))
+
+    def drop(self, *names):
+        for n in names:
+            self.index(n)
+        keep = [n for n in self.names if n not in names]
+        return self.select(keep)
+
+    def rename(self, mapping):
+        for n in mapping:
+            self.index(n)
+        return AxisLayout(tuple(mapping.get(n, n) for n in self.names), self.shape)
+
+    @classmethod
+    def union(cls, *layouts, what=None):
+        """
+        Every axis of the layouts, in order of first occurrence.
+
+        Same-name axes must have the same size.
+        """
+        sizes = {}
+        for layout in layouts:
+            for n, s in zip(layout.names, layout.shape):
+                if n in sizes and sizes[n] != s:
+                    where = f" in {what}" if what else ""
+                    raise AxisError(
+                        f"Axis {n!r} has size {sizes[n]} in one input and {s} in "
+                        f"another{where}. Same-name axes pair element by element "
+                        "and must have equal sizes."
+                    )
+                sizes.setdefault(n, s)
+        return cls.from_sizes(sizes)
+
+    def __str__(self):
+        return ", ".join(f"{n}={s}" for n, s in zip(self.names, self.shape))
+
+    def __repr__(self):
+        return f"AxisLayout({self})"
+
+
+# ============================================================
+# The unit protocol
+# ============================================================
+
+def is_unit(x) -> bool:
+    """True for objects that take part in named alignment."""
+    return hasattr(type(x), "_ai_strip")
+
+
+def layout_of(x):
+    """The external batch layout of ``x``: AxisLayout, () layout, or None.
+
+    Raw arrays and other values are shared, so their layout is empty.
+    """
+    return x._ai_layout() if is_unit(x) else AxisLayout()
+
+
+def _leaf_rank(x):
+    return jnp.ndim(x) if isinstance(x, (Number, np.ndarray, np.generic, jax.Array)) else 0
+
+
+def _prepare_leaf(leaf, leaf_names, union):
+    """``(array, names)``: leaf with broadcast length-1 axes removed and the
+    remaining leading named axes in the order of ``union``."""
+    if not leaf_names:
+        return leaf, ()
+    leaf = jnp.asarray(leaf)
+    k = len(leaf_names)
+    squeeze = tuple(
+        i for i, n in enumerate(leaf_names)
+        if leaf.shape[i] == 1 and union.size(n) != 1
+    )
+    if squeeze:
+        leaf = jnp.squeeze(leaf, axis=squeeze)
+        leaf_names = tuple(n for i, n in enumerate(leaf_names) if i not in squeeze)
+        k = len(leaf_names)
+    order = sorted(range(k), key=lambda i: union.index(leaf_names[i]))
+    if order != list(range(k)):
+        leaf = jnp.transpose(leaf, tuple(order) + tuple(range(k, leaf.ndim)))
+        leaf_names = tuple(leaf_names[i] for i in order)
+    return leaf, leaf_names
+
+
+# ============================================================
+# map
+# ============================================================
+
+def map(fn, *args, **kwargs):
+    """
+    Given ONE function operating on individual mathematical objects, and
+    possibly batched arguments, evaluate the function over their aligned
+    external batch axes and return the batched result.
+
+    Batched arguments are parameter dataclasses and NamedArrays (and other
+    objects implementing the alignment protocol), anywhere inside the
+    positional and keyword arguments. Each call of ``fn`` receives one
+    element of each: a parameter dataclass without batch axes, or the
+    array of a NamedArray's unnamed trailing axes. Everything else (Python
+    numbers, raw arrays, unbatched objects, callables) is shared by every
+    call unchanged; raw arrays are never mapped.
+
+    The result has the aligned axes leading every output: arrays become
+    NamedArrays, and returned NamedArrays or parameter dataclasses keep
+    their own axes after the mapped ones. Without batched arguments, ``fn``
+    is called once and its result returned unchanged.
+
+    When no argument has axis names, batched parameter dataclasses
+    broadcast positionally as in NumPy and the result carries no names.
+    Mixing named and unnamed batched arguments is an error.
+    """
+    # Keyword values are flattened in the order given, not sorted by name,
+    # so the output axes follow the order the caller wrote.
+    keys = tuple(kwargs)
+    flat, treedef = jax.tree_util.tree_flatten(
+        (args, tuple(kwargs[k] for k in keys)), is_leaf=is_unit
+    )
+    units = [i for i, x in enumerate(flat) if is_unit(x)]
+    layouts = {i: flat[i]._ai_layout() for i in units}
+    named = [i for i in units if layouts[i] is not None and layouts[i].ndim]
+    unnamed = [i for i in units if layouts[i] is None]
+
+    if named and unnamed:
+        kinds = ", ".join(sorted({type(flat[i]).__name__ for i in unnamed}))
+        raise AxisError(
+            f"Cannot align named batch axes with unnamed batched inputs ({kinds}). "
+            "Name the unnamed axes with ai.with_axes(obj, (...))."
+        )
+    if not named and not unnamed:
+        return fn(*args, **kwargs)
+
+    positional = not named
+    if positional:
+        shapes = [flat[i]._ai_batch_shape() for i in unnamed]
+        try:
+            shape = np.broadcast_shapes(*shapes)
+        except ValueError:
+            raise AxisError(
+                f"Unnamed batch shapes {shapes} do not broadcast"
+            ) from None
+        temp = tuple(f"__axis{k}" for k in range(len(shape)))
+        union = AxisLayout(temp, shape)
+        unit_names = {
+            i: temp[len(temp) - len(flat[i]._ai_batch_shape()):] for i in unnamed
+        }
+    else:
+        union = AxisLayout.union(*(layouts[i] for i in named))
+        unit_names = {i: layouts[i].names for i in named}
+
+    mapped = sorted(unit_names)
+    pieces = {}            # unit index -> (stripped treedef, leaf slice)
+    leaves, leaf_names = [], []
+    for i in mapped:
+        stripped, names_per_leaf = flat[i]._ai_strip(unit_names[i])
+        ls, td = jax.tree_util.tree_flatten(stripped)
+        if len(ls) != len(names_per_leaf):
+            raise AxisError(
+                f"{type(flat[i]).__name__} reported {len(names_per_leaf)} leaf "
+                f"layouts for {len(ls)} leaves"
+            )
+        start = len(leaves)
+        for leaf, ln in zip(ls, names_per_leaf):
+            leaf, ln = _prepare_leaf(leaf, ln, union)
+            leaves.append(leaf)
+            leaf_names.append(ln)
+        pieces[i] = (td, slice(start, len(leaves)))
+
+    def body(*mapped_leaves):
+        values = list(flat)
+        for i, (td, sl) in pieces.items():
+            values[i] = td.unflatten(mapped_leaves[sl])
+        a, k = treedef.unflatten(values)
+        return fn(*a, **dict(zip(keys, k)))
+
+    f = body
+    for name in reversed(union.names):
+        in_axes = tuple(0 if name in ln else None for ln in leaf_names)
+        f = jax.vmap(f, in_axes=in_axes)
+    out = f(*leaves)
+
+    if positional:
+        def check(x):
+            if is_unit(x) and (x._ai_layout() or AxisLayout()).ndim:
+                raise AxisError(
+                    "A function mapped over unnamed batch axes returned an object "
+                    "with named axes; name the inputs' axes too."
+                )
+            return x
+        jax.tree_util.tree_map(check, out, is_leaf=is_unit)
+        return out
+    return restore(out, union)
+
+
+def restore(out, outer: AxisLayout):
+    """Name the leading ``outer`` axes of every leaf of a vmapped result."""
+    def one(x):
+        if is_unit(x):
+            return x._ai_restore(outer)
+        if isinstance(x, (Number, np.ndarray, np.generic, jax.Array)):
+            return NamedArray(x, outer.names)
+        return x
+    return jax.tree_util.tree_map(one, out, is_leaf=is_unit)
+
+
+# ============================================================
+# with_axes, stack, concatenate
+# ============================================================
+
+def with_axes(obj, axes):
+    """
+    ``obj`` with its batch axes named ``axes`` (None removes the names).
+
+    Declares what existing leading axes mean; the numbers do not change.
+    A raw array becomes a NamedArray whose leading axes are ``axes``.
+    """
+    if is_unit(obj):
+        return obj._ai_with_axes(None if axes is None else check_names(axes))
+    if axes is None:
+        return obj
+    return NamedArray(obj, axes)
+
+
+def stack(objects: Sequence, axis: str):
+    """Stack objects with identical layouts along a new leading axis ``axis``."""
+    objects = list(objects)
+    if not objects:
+        raise ValueError("stack needs at least one object")
+    first = objects[0]
+    if not all(type(o) is type(first) for o in objects):
+        raise TypeError("stack needs objects of one type")
+    if not hasattr(type(first), "_ai_stack"):
+        if is_unit(first):
+            raise TypeError(f"{type(first).__name__} cannot be stacked")
+        return NamedArray(jnp.stack([jnp.asarray(o) for o in objects]), (axis,))
+    return type(first)._ai_stack(objects, axis)
+
+
+def concatenate(objects: Sequence, axis: str):
+    """Join objects along their existing axis ``axis``."""
+    objects = list(objects)
+    if not objects:
+        raise ValueError("concatenate needs at least one object")
+    first = objects[0]
+    if not all(type(o) is type(first) for o in objects):
+        raise TypeError("concatenate needs objects of one type")
+    if not hasattr(type(first), "_ai_concatenate"):
+        raise TypeError(f"{type(first).__name__} cannot be concatenated")
+    return type(first)._ai_concatenate(objects, axis)
+
+
+def common_layout(objects, what):
+    """The shared layout of ``objects``; their names must agree as sets."""
+    layouts = [o._ai_layout() for o in objects]
+    if any(lay is None for lay in layouts):
+        raise AxisError(f"{what} needs named (or unbatched) objects")
+    first = layouts[0]
+    for lay in layouts[1:]:
+        if set(lay.names) != set(first.names):
+            raise AxisError(
+                f"{what} needs objects with the same axes, got ({first}) and ({lay})"
+            )
+    return layouts
+
+
+# ============================================================
+# Axis operations on one array with leading named axes
+# ============================================================
+
+def _normalize_index(i, size, name):
+    if isinstance(i, (bool, np.bool_)):
+        raise TypeError(f"{name}: a boolean is not an index")
+    if isinstance(i, (int, np.integer)):
+        i = int(i)
+        if not -size <= i < size:
+            raise IndexError(f"Index {i} out of range for axis {name!r} of size {size}")
+        return i % size
+    if isinstance(i, slice):
+        return i
+    arr = np.asarray(i) if isinstance(i, (list, tuple, np.ndarray)) else i
+    if jnp.ndim(arr) != 1:
+        raise IndexError(
+            f"{name}: select with an integer, a slice, or a 1-D integer or "
+            "boolean array"
+        )
+    if isinstance(arr, np.ndarray):
+        if arr.dtype.kind == "b":
+            if arr.shape[0] != size:
+                raise IndexError(f"{name}: boolean mask of length {arr.shape[0]} for size {size}")
+            arr = np.flatnonzero(arr)
+        elif arr.dtype.kind not in "iu":
+            raise IndexError(f"{name}: index arrays must be integer or boolean")
+        elif arr.size and (arr.min() < -size or arr.max() >= size):
+            raise IndexError(f"{name}: index out of range for size {size}")
+    return arr
+
+
+def isel_leaf(leaf, leaf_names, layout, selections):
+    """Apply ``{name: index}`` to the leading named axes of one leaf.
+
+    An axis of length 1 broadcast inside its owner is indexed at 0 for an
+    integer and left alone otherwise.
+    """
+    leaf = jnp.asarray(leaf)
+    names = list(leaf_names)
+    for name in sorted(selections, key=lambda n: -names.index(n) if n in names else 1):
+        if name not in names:
+            continue
+        p = names.index(name)
+        i = selections[name]
+        broadcast = leaf.shape[p] == 1 and layout.size(name) != 1
+        if isinstance(i, int):
+            leaf = jnp.take(leaf, 0 if broadcast else i, axis=p)
+            del names[p]
+        elif not broadcast:
+            idx = (slice(None),) * p + (i,)
+            leaf = leaf[idx]
+    return leaf, tuple(names)
+
+
+def selected_layout(layout, selections):
+    """The layout after ``isel`` with normalized ``selections``."""
+    names, shape = [], []
+    for n, s in zip(layout.names, layout.shape):
+        if n not in selections:
+            names.append(n)
+            shape.append(s)
+            continue
+        i = selections[n]
+        if isinstance(i, int):
+            continue
+        names.append(n)
+        shape.append(len(range(*i.indices(s))) if isinstance(i, slice) else int(jnp.shape(i)[0]))
+    return AxisLayout(tuple(names), tuple(shape))
+
+
+def normalize_selections(layout, selections):
+    out = {}
+    for name, i in selections.items():
+        out[name] = _normalize_index(i, layout.size(name), name)
+    return out
+
+
+# ============================================================
+# NamedArray
+# ============================================================
+
+def _is_array_like(x):
+    return isinstance(x, (np.ndarray, np.generic, jax.Array))
+
+
+@jax.tree_util.register_pytree_node_class
+class NamedArray(RichDisplay):
+    """
+    An array whose leading axes have names.
+
+    ``NamedArray(values, axes=("event", "node"))``: the first ``len(axes)``
+    axes of ``values`` are named; any further trailing axes are unnamed
+    local axes (for example the components of one vector-valued result).
+    The named axes are external batch axes: arithmetic aligns them by name
+    and ``ai.map`` maps over them.
+
+    ``x.values`` leaves the named-array system; ``ai.NamedArray(array,
+    axes=...)`` re-enters it. There is no implicit conversion to a plain
+    array, so the names are never dropped silently.
+    """
+
+    _display_name = "NamedArray"
+
+    def __init__(self, values, axes=()):
+        values = values if isinstance(values, jax.Array) else jnp.asarray(values)
+        axes = check_names(axes)
+        if len(axes) > values.ndim:
+            raise AxisError(
+                f"{len(axes)} axis names {axes} for an array of shape {values.shape}"
+            )
+        self.values = values
+        self.axes = axes
+
+    # --------------------------------------------------------
+    # pytree
+    # --------------------------------------------------------
+
+    def tree_flatten(self):
+        return (self.values,), self.axes
+
+    @classmethod
+    def tree_unflatten(cls, axes, children):
+        obj = object.__new__(cls)
+        obj.values = children[0]
+        obj.axes = axes
+        return obj
+
+    # --------------------------------------------------------
+    # Shape information
+    # --------------------------------------------------------
+
+    @property
+    def shape(self):
+        return tuple(self.values.shape)
+
+    @property
+    def dtype(self):
+        return self.values.dtype
+
+    @property
+    def ndim(self):
+        return self.values.ndim
+
+    @property
+    def layout(self) -> AxisLayout:
+        return AxisLayout(self.axes, self.shape[: len(self.axes)])
+
+    @property
+    def sizes(self) -> dict:
+        return self.layout.sizes
+
+    batch_axes = property(lambda self: self.axes)
+    batch_shape = property(lambda self: self.shape[: len(self.axes)])
+    batch_sizes = sizes
+
+    @property
+    def core_shape(self):
+        """Shape of the unnamed trailing axes."""
+        return self.shape[len(self.axes):]
+
+    # --------------------------------------------------------
+    # Alignment protocol
+    # --------------------------------------------------------
+
+    def _ai_layout(self):
+        return self.layout
+
+    def _ai_batch_shape(self):
+        return self.batch_shape
+
+    def _ai_strip(self, names):
+        return self.values, [tuple(names)]
+
+    def _ai_restore(self, outer):
+        overlap = set(outer.names) & set(self.axes)
+        if overlap:
+            raise AxisError(
+                f"A mapped function returned axes {sorted(overlap)} that are also "
+                "mapped axes; rename them"
+            )
+        return NamedArray(self.values, outer.names + self.axes)
+
+    def _ai_with_axes(self, axes):
+        return NamedArray(self.values, () if axes is None else axes)
+
+    @classmethod
+    def _ai_stack(cls, objects, axis):
+        layouts = common_layout(objects, "stack")
+        order = layouts[0].names
+        if axis in order:
+            raise AxisError(f"stack: axis {axis!r} already exists")
+        values = [o.transpose(*order).values for o in objects]
+        AxisLayout.union(*(o.layout for o in objects), what="stack")
+        return NamedArray(jnp.stack(values), (axis,) + order)
+
+    @classmethod
+    def _ai_concatenate(cls, objects, axis):
+        common_layout(objects, "concatenate")
+        order = objects[0].axes
+        if axis not in order:
+            raise AxisError(f"concatenate: no axis {axis!r}")
+        moved = [o.transpose(*order) for o in objects]
+        others = [o.layout.drop(axis) for o in moved]
+        AxisLayout.union(*others, what="concatenate")
+        return NamedArray(
+            jnp.concatenate([o.values for o in moved], axis=order.index(axis)), order
+        )
+
+    # --------------------------------------------------------
+    # Axis manipulation
+    # --------------------------------------------------------
+
+    def isel(self, **selections):
+        """Select along named axes; an integer removes the axis."""
+        layout = self.layout
+        for n in selections:
+            layout.index(n)
+        sel = normalize_selections(layout, selections)
+        values, names = isel_leaf(self.values, self.axes, layout, sel)
+        return NamedArray(values, names)
+
+    def transpose(self, *axes):
+        """Reorder the named axes; the unnamed trailing axes stay last."""
+        if sorted(axes) != sorted(self.axes):
+            raise AxisError(f"transpose needs a permutation of {self.axes}, got {axes}")
+        perm = tuple(self.axes.index(a) for a in axes)
+        perm += tuple(range(len(self.axes), self.ndim))
+        return NamedArray(jnp.transpose(self.values, perm), axes)
+
+    def rename_axes(self, **mapping):
+        """Rename axes; the values do not change."""
+        return NamedArray(self.values, self.layout.rename(mapping).names)
+
+    def stack_axes(self, axes, axis):
+        """Merge the named ``axes`` (in this order) into one axis ``axis``."""
+        axes = check_names(axes)
+        for a in axes:
+            self.layout.index(a)
+        rest = [a for a in self.axes if a not in axes]
+        if axis in rest:
+            raise AxisError(f"stack_axes: axis {axis!r} already exists")
+        pos = builtins.min(self.axes.index(a) for a in axes)
+        new_order = rest[:pos] + list(axes) + rest[pos:]
+        moved = self.transpose(*new_order)
+        sizes = moved.shape
+        n = int(np.prod([self.sizes[a] for a in axes]))
+        shape = sizes[:pos] + (n,) + sizes[pos + len(axes):]
+        names = tuple(rest[:pos]) + (axis,) + tuple(rest[pos:])
+        return NamedArray(moved.values.reshape(shape), names)
+
+    # --------------------------------------------------------
+    # Reductions
+    # --------------------------------------------------------
+
+    def _reduce(self, fn, axis):
+        if axis is None:
+            raise AxisError("Name the axis to reduce, e.g. x.sum(axis='event')")
+        names = check_names(axis)
+        pos = tuple(self.layout.index(n) for n in names)
+        values = fn(self.values, axis=pos)
+        return NamedArray(values, tuple(a for a in self.axes if a not in names))
+
+    def sum(self, axis):
+        return self._reduce(jnp.sum, axis)
+
+    def mean(self, axis):
+        return self._reduce(jnp.mean, axis)
+
+    def max(self, axis):
+        return self._reduce(jnp.max, axis)
+
+    def min(self, axis):
+        return self._reduce(jnp.min, axis)
+
+    def logsumexp(self, axis):
+        """log sum exp over the named axes, computed stably."""
+        return self._reduce(_logsumexp, axis)
+
+    def logmeanexp(self, axis):
+        """log mean exp over the named axes."""
+        names = check_names(axis)
+        n = int(np.prod([self.sizes[a] for a in names]))
+        return self.logsumexp(names) - np.log(n)
+
+    # --------------------------------------------------------
+    # Elementwise operations
+    # --------------------------------------------------------
+
+    def apply(self, fn):
+        """``fn`` applied elementwise; it must not change the shape."""
+        values = fn(self.values)
+        if jnp.shape(values) != self.shape:
+            raise AxisError(
+                f"apply: the function changed the shape from {self.shape} to "
+                f"{jnp.shape(values)}; it must act elementwise"
+            )
+        return NamedArray(values, self.axes)
+
+    def log(self):
+        return NamedArray(jnp.log(self.values), self.axes)
+
+    def exp(self):
+        return NamedArray(jnp.exp(self.values), self.axes)
+
+    def __neg__(self):
+        return NamedArray(-self.values, self.axes)
+
+    def __abs__(self):
+        return NamedArray(jnp.abs(self.values), self.axes)
+
+    def _binary(self, other, op, reverse=False):
+        if isinstance(other, NamedArray):
+            (a, b), names = align(self, other)
+        elif isinstance(other, Number) or (_is_array_like(other) and jnp.ndim(other) == 0):
+            a, b, names = self.values, other, self.axes
+        elif _is_array_like(other):
+            raise AxisError(
+                f"Cannot combine a NamedArray {self.axes} with a raw array of "
+                f"shape {jnp.shape(other)}; wrap it in ai.NamedArray(..., axes=...)"
+            )
+        else:
+            return NotImplemented
+        return NamedArray(op(b, a) if reverse else op(a, b), names)
+
+    def __add__(self, o):
+        return self._binary(o, jnp.add)
+
+    def __radd__(self, o):
+        return self._binary(o, jnp.add, True)
+
+    def __sub__(self, o):
+        return self._binary(o, jnp.subtract)
+
+    def __rsub__(self, o):
+        return self._binary(o, jnp.subtract, True)
+
+    def __mul__(self, o):
+        return self._binary(o, jnp.multiply)
+
+    def __rmul__(self, o):
+        return self._binary(o, jnp.multiply, True)
+
+    def __truediv__(self, o):
+        return self._binary(o, jnp.true_divide)
+
+    def __rtruediv__(self, o):
+        return self._binary(o, jnp.true_divide, True)
+
+    def __pow__(self, o):
+        return self._binary(o, jnp.power)
+
+    def __rpow__(self, o):
+        return self._binary(o, jnp.power, True)
+
+    def __lt__(self, o):
+        return self._binary(o, jnp.less)
+
+    def __le__(self, o):
+        return self._binary(o, jnp.less_equal)
+
+    def __gt__(self, o):
+        return self._binary(o, jnp.greater)
+
+    def __ge__(self, o):
+        return self._binary(o, jnp.greater_equal)
+
+    __array_ufunc__ = None
+    __hash__ = object.__hash__
+
+    def __bool__(self):
+        raise TypeError("The truth value of a NamedArray is ambiguous; use .values")
+
+    # --------------------------------------------------------
+    # Display
+    # --------------------------------------------------------
+
+    def __repr__(self):
+        core = f", core={self.core_shape}" if self.core_shape else ""
+        return f"NamedArray({self.layout}{core}, dtype={self.dtype})"
+
+    def _display_math(self):
+        if not self.axes:
+            return None
+        return r"\left(" + ",".join(latex_name(a) for a in self.axes) + r"\right)"
+
+    def _display_body(self):
+        rows = []
+        if self.axes:
+            rows.append(inline_row(
+                "<strong>Axes:</strong>",
+                inline_math(r",\quad ".join(
+                    rf"{latex_name(n)} \in 1\ldots {s}" for n, s in self.sizes.items()
+                )),
+            ))
+        if self.core_shape:
+            rows.append(inline_row(
+                "<strong>Unnamed trailing shape:</strong>",
+                "<code>" + str(self.core_shape) + "</code>",
+            ))
+        try:
+            rows.append(array_preview(self.values))
+        except Exception:  # noqa: BLE001 - traced values have no preview
+            pass
+        return "".join(rows)
+
+
+def align(*arrays):
+    """
+    ``(values, names)``: the arrays' values broadcast against each other by
+    axis name, and the names of the result's leading axes.
+
+    Named axes follow the order of first occurrence; unnamed trailing axes
+    broadcast as in NumPy.
+    """
+    union = AxisLayout.union(*(a.layout for a in arrays))
+    core = builtins.max(a.ndim - len(a.axes) for a in arrays)
+    out = []
+    for a in arrays:
+        present = [n for n in union.names if n in a.axes]
+        moved = a.transpose(*present).values if present != list(a.axes) else a.values
+        shape = tuple(
+            a.sizes[n] if n in a.axes else 1 for n in union.names
+        ) + (1,) * (core - len(a.core_shape)) + a.core_shape
+        out.append(moved.reshape(shape))
+    return out, union.names

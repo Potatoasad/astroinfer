@@ -40,6 +40,7 @@ from ..display import (
     math_block,
     method_row,
 )
+from .. import axes as _axes
 from ..parameters import Parameters
 from .schema import Schema, batch_shape
 
@@ -158,6 +159,22 @@ def over_batch(fn, values, shape, keys=None, sample_axes=()):
 
     f = _vmapped(one, sample_axes, in_axes=(None, 0))
     return _vmapped(f, shape)(tuple(values[i] for i in idx), keys)
+
+
+def _any_named(values):
+    """True if any value has named batch axes."""
+    return any(
+        _axes.is_unit(v) and (_axes.layout_of(v) or _axes.AxisLayout()).ndim
+        for v in values
+    )
+
+
+def _named_keys(rng, layout):
+    """One independent key per element of ``layout``, as a NamedArray."""
+    if not layout.ndim:
+        return rng
+    keys = jax.random.split(rng, prod(layout.shape)).reshape(layout.shape + rng.shape)
+    return _axes.NamedArray(keys, layout.names)
 
 
 def _check_names(out, cond):
@@ -320,15 +337,24 @@ class ConditionalDistribution(RichDisplay):
         N:
             None, an int or a tuple of ints. The output batch shape is the
             broadcast batch shape of the conditions followed by ``N``.
+
+        axis:
+            Name of the sample axis made by ``N`` (an int). When given, or
+            when any condition has named batch axes, conditions align by
+            name and the output has their axes followed by ``axis``. Every
+            element of the output gets its own key.
         """
         key = kwargs.pop("key", None)
+        axis = kwargs.pop("axis", None)
         conds, context, rest = self._condition_schema().bind(args, kwargs)
-        return self._sample(conds, self._split_key(rest, key), N, context)
+        return self._sample(conds, self._split_key(rest, key), N, context, axis)
 
-    def _sample(self, conds, key, N, context):
+    def _sample(self, conds, key, N, context, axis=None):
         rng = self._resolve_key(key)
         schema = self._condition_schema()
         conds = self._coerce_conditions(conds)
+        if axis is not None or _any_named(conds):
+            return self._sample_named(conds, rng, N, context, axis)
         shape, axes = broadcast_batch(conds), sample_shape(N)
         full = shape + axes
         keys = (
@@ -344,9 +370,48 @@ class ConditionalDistribution(RichDisplay):
 
         return over_batch(one, broadcast_values(conds, shape), shape, keys, axes)
 
+    def _sample_named(self, conds, rng, N, context, axis):
+        """Sampling over named condition axes, plus a named sample axis."""
+        schema = self._condition_schema()
+        layout = _axes.AxisLayout.union(
+            *(_axes.layout_of(c) for c in conds if _axes.layout_of(c) is not None)
+        )
+        if any(_axes.layout_of(c) is None for c in conds):
+            raise _axes.AxisError(
+                "Cannot sample with both named and unnamed batched conditions; "
+                "name the unnamed axes with ai.with_axes"
+            )
+        if N is not None:
+            if axis is None:
+                raise _axes.AxisError(
+                    "Conditions have named axes, so name the sample axis too: "
+                    "sample(..., N=n, axis='draw')"
+                )
+            if not isinstance(N, (int, np.integer)) or N < 1:
+                raise ValueError("With a named sample axis, N must be a positive integer")
+            if axis in layout:
+                raise _axes.AxisError(
+                    f"Sample axis {axis!r} is already an axis of the conditions"
+                )
+            layout = _axes.AxisLayout(layout.names + (axis,), layout.shape + (int(N),))
+        elif axis is not None:
+            raise ValueError("axis names the sample axis created by N; give N too")
+        keys = _named_keys(rng, layout)
+
+        def one(k, *values):
+            return call_sample_single(
+                self.sample_single, schema, self._single_conditions(values),
+                k, **context,
+            )
+
+        return _axes.map(one, keys, *conds)
+
     def logpdf(self, *args, outer=False, **kwargs):
         """
         log p(x | c), broadcast over the batch shapes.
+
+        Inputs with named batch axes align by name (same names pair, different
+        names cross); the result is then a NamedArray.
 
         Data come first, then the conditions, each following its schema.
         Accepts parameter objects or dictionaries for typed arguments.
@@ -369,10 +434,24 @@ class ConditionalDistribution(RichDisplay):
     def _evaluate(self, fn, data, conds, context, *, outer=False):
         """``fn(*data, *conds, **context)`` over the combined batch shape."""
         out, cond = self._output_schema(), self._condition_schema()
-        data, conds, shape = combine_batches(
-            out.coerce(data), self._coerce_conditions(conds), outer=outer
-        )
+        data, conds = out.coerce(data), self._coerce_conditions(conds)
         n = len(data)
+        if _any_named(data + conds):
+            if outer:
+                raise _axes.AxisError(
+                    "outer=True is for unnamed batches; with named axes, "
+                    "different names already give every combination"
+                )
+
+            def named_one(*values):
+                d_args, d_kwargs = out.arguments(values[:n])
+                c_args, c_kwargs = cond.arguments(
+                    self._single_conditions(values[n:])
+                )
+                return fn(*d_args, *c_args, **d_kwargs, **c_kwargs, **context)
+
+            return _axes.map(named_one, *data, *conds)
+        data, conds, shape = combine_batches(data, conds, outer=outer)
 
         def one(values, _):
             d_args, d_kwargs = out.arguments(values[:n])
@@ -580,11 +659,12 @@ class BoundConditionalDistribution(ConditionalDistribution):
 
     def sample(self, *args, N=None, **kwargs):
         key = kwargs.pop("key", None)
+        extra = {"axis": kwargs.pop("axis")} if "axis" in kwargs else {}
         conds, context, rest = self._condition_schema().bind(args, kwargs)
         rng = self._resolve_key(self._split_key(rest, key))
         c_args, c_kwargs = self._parent_arguments(conds)
         return self.parent.sample(
-            *c_args, rng, N=N, **c_kwargs, **self.context, **context
+            *c_args, rng, N=N, **extra, **c_kwargs, **self.context, **context
         )
 
     def logpdf(self, *args, outer=False, **kwargs):
