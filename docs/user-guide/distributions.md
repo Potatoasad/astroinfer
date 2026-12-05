@@ -755,8 +755,10 @@ pick a component for each factor separately and lose this correlation. Every com
 is sampled for every object, so a draw from a mixture of $K$ listed components costs $K$ draws.
 
 The components must have the same output type and draw objects with the same leaf shapes.
-Structured components must also have the same support at every path, here the unit interval of
-the beta distributions; pass `support=` to `ai.mixture` to set one when they differ.
+The support of the mixture at each path is the support of its components, here the unit interval
+of the beta distributions. When the components' supports are different intervals, the mixture
+uses the smallest interval that contains them all; pass `support=` to `ai.mixture` to set
+another, or when the supports are not intervals of the real line.
 
 ### Weights that depend on the conditions
 

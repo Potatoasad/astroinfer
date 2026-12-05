@@ -232,9 +232,48 @@ def _supports_of(c):
     return dict(out) if isinstance(out, dict) else None
 
 
-def _check_supports(supports):
-    """Raise unless every dict in ``supports`` agrees at every path."""
+def _bounds(c):
+    """``(lower, upper)`` of a scalar real constraint with concrete bounds, else None."""
+    from numpyro.distributions import constraints as C
+
+    kinds = (C._Real, C._GreaterThan, C._GreaterThanEq, C._LessThan, C._Interval)
+    if getattr(c, "event_dim", 0) != 0 or not isinstance(c, kinds):
+        return None
+    if isinstance(c, (C._IntegerInterval, C._IntegerGreaterThan)):
+        return None
+    lo = getattr(c, "lower_bound", -np.inf)
+    hi = getattr(c, "upper_bound", np.inf)
+    try:
+        return float(lo), float(hi)
+    except (TypeError, jax.errors.ConcretizationTypeError):
+        return None
+
+
+def _hull(constraints):
+    """The smallest interval constraint containing every scalar constraint
+    in ``constraints``, or None if some are not intervals of the real line."""
+    from numpyro.distributions import constraints as C
+
+    bounds = [_bounds(c) for c in constraints]
+    if any(b is None for b in bounds):
+        return None
+    lo, hi = min(b[0] for b in bounds), max(b[1] for b in bounds)
+    if np.isinf(lo) and np.isinf(hi):
+        return C.real
+    if np.isinf(hi):
+        return C.positive if lo == 0 else C.greater_than(lo)
+    if np.isinf(lo):
+        return C.less_than(hi)
+    return C.unit_interval if (lo, hi) == (0.0, 1.0) else C.interval(lo, hi)
+
+
+def _union_supports(supports):
+    """``{path: constraint}`` of a mixture: the common support where the
+    components agree, else the smallest interval containing theirs (the
+    mixture density is zero in any gap). Raises when the components have
+    different leaves, or supports that are not intervals of the real line."""
     first = supports[0]
+    out = dict(first)
     for k, other in enumerate(supports[1:], start=1):
         for path in sorted(set(first) | set(other)):
             if path not in first or path not in other:
@@ -242,12 +281,19 @@ def _check_supports(supports):
                     f"Mixture components have different leaves: {path!r} is "
                     f"missing from component {k if path in first else 0}"
                 )
-            if not _same_constraint(first[path], other[path]):
-                raise ValueError(
-                    f"Mixture components have different supports at {path!r}: "
-                    f"component 0 has {first[path]}, component {k} has "
-                    f"{other[path]}. Pass support= to the mixture to set one."
-                )
+    for path in first:
+        cs = [s[path] for s in supports]
+        if all(_same_constraint(cs[0], c) for c in cs[1:]):
+            continue
+        hull = _hull(cs)
+        if hull is None:
+            raise ValueError(
+                f"Mixture components have different supports at {path!r} "
+                f"({', '.join(map(str, cs))}) that astroinfer cannot combine. "
+                "Pass support= to the mixture to set one."
+            )
+        out[path] = hull
+    return out
 
 
 # ============================================================
@@ -936,9 +982,9 @@ class MixtureDistribution(ConditionalDistribution):
             self._supports = None
         else:
             supports = [_supports_of(c) for c in self.components]
-            self._supports = None if any(s is None for s in supports) else supports[0]
-            if self._supports is not None:
-                _check_supports(supports)
+            self._supports = (
+                None if any(s is None for s in supports) else _union_supports(supports)
+            )
         if not self._homogeneous:
             self._check_shapes_now()
 

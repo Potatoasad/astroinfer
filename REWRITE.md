@@ -602,3 +602,11 @@ unnamed policy, the display, and a hierarchical inference with a mass-dependent 
 a shared-randomness numerical product and NUTS recovery of the hyperparameters.
 `tests/test_axis_identity.py` now tests the name-only semantics. The suite is 540 passed,
 1 skipped.
+
+Follow-up: a mixture of components with different interval supports now takes the smallest
+interval containing them (the mixture density is zero in any gap); supports that are not
+intervals of the real line still need `support=`. `GenerativeModel` populations stay outside
+`ai.integrate`: they belong to the legacy machinery, and structured distributions replace them.
+Tutorial 11 (rotation across the Kraft break) shows `ai.map` over functions that build
+distributions, mass-dependent mixtures, `ai.product` with a rule, how rules split mixtures,
+Gauss quadrature in the tails, `share_over` and its cost, and pairing and crossing axes.

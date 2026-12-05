@@ -32,6 +32,7 @@ project:
         - file: examples/08_sharper_telescopes.ipynb
         - file: examples/09_star_catalog.ipynb
         - file: examples/10_your_own_representation.ipynb
+        - file: examples/11_kraft_break.ipynb
         - title: Gravitational waves
           children:
             - file: examples/gw/01_gw_mock_catalog.ipynb

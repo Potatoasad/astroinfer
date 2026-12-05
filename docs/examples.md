@@ -18,6 +18,7 @@ Bayesian inference, but not JAX or astroinfer.
 | 8 | [Sharper telescopes](examples/08_sharper_telescopes.ipynb) | a NumPyro model with `ai.sample` and `ai.infer`, integrating values out with a pair rule and with `GaussianQuadratic` and `ai.reconstruct`, importance sampling with a `Proposal` |
 | 9 | [The star catalog](examples/09_star_catalog.ipynb) | `Catalog`, `RawSamples`, data products, `catalog.measure` and `log_integrate` in an `ai.infer` model, saving and loading |
 | 10 | [Your own representation](examples/10_your_own_representation.ipynb) | the `Fit` and `Fitter` protocol, `measure_single` and export settings |
+| 11 | [Rotation across the Kraft break](examples/11_kraft_break.ipynb) | `ai.map` over functions that build distributions, mixtures whose weights and components depend on another parameter, numerical products with `ai.product`, how rules split mixtures, Gauss quadrature in the tails, `share_over`, pairing and crossing axes |
 
 The sliders and dropdowns in the notebooks are shown here at their default values. To use them,
 run a notebook with marimo from the repository root:
