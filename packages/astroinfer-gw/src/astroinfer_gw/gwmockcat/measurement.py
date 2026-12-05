@@ -77,9 +77,7 @@ class GWMockCatMeasurement(MeasurementProcess):
     display_name = "GWMockCat measurement"
 
     def __init__(self, cosmology=None, snr_model=None, *, u_chirp_mass=0.08, u_eta=0.022,
-                 u_projection=0.21, u_chi_eff=0.8, u_chi_p=7.2, snr_floor=1.0, sampler_kwargs=None,
-                 key=None):
-        super().__init__(**({} if key is None else {"key": key}))
+                 u_projection=0.21, u_chi_eff=0.8, u_chi_p=7.2, snr_floor=1.0, sampler_kwargs=None):
         self.cosmology = RedshiftToLuminosityDistance() if cosmology is None else cosmology
         self.snr_model = ToyOptimalSNR() if snr_model is None else snr_model
         self.u_chirp_mass = u_chirp_mass

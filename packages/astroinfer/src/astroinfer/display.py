@@ -4,9 +4,14 @@ Nothing here knows about JAX, parameters or inference: it only turns
 LaTeX strings and arrays into notebook-friendly HTML. Works in Marimo,
 with a MathJax fallback for Jupyter.
 """
+import dataclasses
+import inspect
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from html import escape
 from math import prod
+from typing import Any
 
 import numpy as np
 
@@ -256,20 +261,299 @@ def html_value(html: str) -> HTMLValue:
 
 
 # ============================================================
+# Object descriptions
+# ============================================================
+
+@dataclass(frozen=True)
+class MethodDescription:
+    """One method in a description.
+
+    ``signature`` is LaTeX when ``latex`` is True (the batched API rows),
+    else a Python signature (implemented methods).
+    """
+
+    name: str
+    signature: str = ""
+    summary: str = ""
+    latex: bool = True
+    owner: str | None = None
+
+
+@dataclass(frozen=True)
+class ObjectDescription:
+    """
+    What an object is, as data: the layer between a mathematical object and
+    its HTML or Markdown display.
+
+    title, category:
+        The object's display name and its mathematical kind
+        ("Conditional distribution", "Mixture", "Discretization rule").
+    math:
+        One LaTeX line for the summary (a density, a measure).
+    doc:
+        The first paragraph of the class docstring.
+    equations, model_html:
+        LaTeX lines and HTML shown under "Model".
+    configuration:
+        ``{name: value}``; values are strings or ``HTMLValue``.
+    capabilities, missing:
+        Supported and unsupported computations (None: not applicable).
+    methods:
+        The public API rows.
+    implementation:
+        The methods the concrete class implements, with their docstrings.
+    batch_layout:
+        An ``AxisLayout``, None for unnamed batch axes, or ``False`` when
+        the object has no batch axes in the sense of ``ai.map``.
+    internal_layouts:
+        ``{label: text}`` for axes the object owns (a mixture's component
+        axis, the integration axes of a discrete measure).
+    dependencies:
+        ``{"output": text, "free": {name: text}, "bound": {name: text or
+        HTMLValue}}``: the output type and the free and bound conditions.
+    construction:
+        Construction steps, first to last.
+    body:
+        HTML from a legacy ``_display_body`` hook, shown as is.
+    """
+
+    title: str
+    category: str | None = None
+    math: str | None = None
+    doc: str | None = None
+    equations: tuple = ()
+    model_html: str = ""
+    configuration: Mapping = field(default_factory=dict)
+    capabilities: tuple | None = None
+    missing: tuple = ()
+    methods: tuple = ()
+    implementation: tuple = ()
+    batch_layout: Any = False
+    internal_layouts: Mapping = field(default_factory=dict)
+    dependencies: Mapping = field(default_factory=dict)
+    construction: tuple = ()
+    body: str | None = None
+
+
+_CAPABILITY_TEXT = {
+    "sample": "sampling",
+    "logpdf": "density evaluation",
+    "transport": "transport",
+}
+
+
+def first_paragraph(doc) -> str:
+    """The first paragraph of a docstring, on one line."""
+    if not doc:
+        return ""
+    text = inspect.cleandoc(doc).split("\n\n")[0]
+    return " ".join(text.split())
+
+
+def describe_value(value):
+    """A short display of a configuration value. Never calls a callback."""
+    if isinstance(value, HTMLValue) or isinstance(value, str):
+        return value
+    if hasattr(type(value), "_ai_layout") and hasattr(value, "_display_title"):
+        try:
+            layout = value._ai_layout()
+        except Exception:  # noqa: BLE001 - stale names inside a transformation
+            layout = None
+        title = value._display_title()
+        if layout is None:
+            return f"{title} (unnamed batch axes)"
+        if layout.ndim:
+            return f"{title} ({format_layout(layout)})"
+        return title
+    if isinstance(value, type):
+        return value.__name__
+    if callable(value):
+        name = getattr(value, "__qualname__", None) or getattr(value, "__name__", None)
+        return name or type(value).__name__
+    shape = getattr(value, "shape", None)
+    if shape is not None and not isinstance(value, (int, float, bool)):
+        if prod(shape) <= 8:
+            try:
+                return repr(np.asarray(value).tolist())
+            except Exception:  # noqa: BLE001 - traced values
+                return f"array{tuple(shape)}"
+        return f"array{tuple(shape)}, {getattr(value, 'dtype', '')}"
+    return repr(value)
+
+
+def format_layout(layout) -> str:
+    """``event = 4, hyper = 3``."""
+    return ", ".join(f"{n} = {k}" for n, k in zip(layout.names, layout.shape))
+
+
+def implemented_methods(obj, names, base):
+    """``MethodDescription`` for each of ``names`` that ``type(obj)``
+    overrides relative to ``base``, and for public methods defined in user
+    code (outside astroinfer)."""
+    cls = type(obj)
+    out, seen = [], set()
+
+    def add(name, fn, owner):
+        if name in seen:
+            return
+        seen.add(name)
+        try:
+            sig = str(inspect.signature(fn)).replace("(self, ", "(").replace("(self)", "()")
+        except (TypeError, ValueError):
+            sig = "(...)"
+        out.append(MethodDescription(name, sig, first_paragraph(fn.__doc__), False, owner))
+
+    for name in names:
+        fn = getattr(cls, name, None)
+        if fn is None or base is None or fn is getattr(base, name, None):
+            continue
+        owner = next((k.__name__ for k in cls.__mro__ if name in k.__dict__), None)
+        add(name, fn, owner)
+    for klass in cls.__mro__:
+        if klass.__module__.split(".")[0].startswith("astroinfer") or klass is object:
+            continue
+        for name, fn in klass.__dict__.items():
+            if name.startswith("_") or not inspect.isfunction(fn):
+                continue
+            add(name, fn, klass.__name__)
+    return tuple(out)
+
+
+def dataclass_configuration(obj, skip=()):
+    """``{field: short value}`` for a dataclass instance's fields."""
+    if not dataclasses.is_dataclass(obj):
+        return {}
+    out = {}
+    for f in dataclasses.fields(obj):
+        if f.name in skip or f.name.startswith("_"):
+            continue
+        out[f.name] = describe_value(getattr(obj, f.name, None))
+    return out
+
+
+def _capabilities_html(desc):
+    parts = [badge(_CAPABILITY_TEXT.get(c, c), "ok") for c in desc.capabilities]
+    parts += [badge("no " + _CAPABILITY_TEXT.get(c, c), "none") for c in desc.missing]
+    return '<div style="display:flex;gap:0.4em;flex-wrap:wrap">' + "".join(parts) + "</div>"
+
+
+def _heading(text, first=False):
+    rule = "" if first else "border-top:1px solid #8884;padding-top:0.45em;"
+    return (f'<div style="{rule}margin:0.5em 0 0.35em 0"><strong>'
+            + escape(text) + "</strong></div>")
+
+
+def render_html(desc: ObjectDescription) -> str:
+    """The collapsible notebook display of a description."""
+    header = "<strong>" + escape(desc.title) + ":</strong>"
+    if desc.math:
+        header += inline_math(desc.math)
+    out = [
+        "<details" + details_open() + ' style="font-family:inherit;line-height:1.6">',
+        '<summary style="cursor:pointer;padding:0.25em 0">',
+        '<span style="display:inline-flex;align-items:center;gap:0.45em">',
+        header, "</span></summary>",
+        '<div style="padding:0.45em 0 0.5em 1.3em">',
+    ]
+    if desc.body is not None:
+        out.append(desc.body)
+        out.append("</div></details>")
+        return "".join(out)
+    if desc.category or desc.doc:
+        line = escape(desc.category or "")
+        if desc.doc:
+            line += (". " if line else "") + escape(desc.doc)
+        out.append(f'<div style="opacity:0.8;margin-bottom:0.35em">{line}</div>')
+    model = desc.model_html or (math_block(desc.equations) if desc.equations else "")
+    if model:
+        out.append('<div style="font-weight:600;margin-bottom:0.35em">Model</div>' + model)
+    if desc.capabilities is not None:
+        out.append(_heading("Capabilities", first=not model) + _capabilities_html(desc))
+    rows = {}
+    if desc.batch_layout is not False:
+        if desc.batch_layout is None:
+            rows["batch axes"] = "unnamed"
+        elif desc.batch_layout.ndim:
+            rows["batch axes"] = format_layout(desc.batch_layout)
+        else:
+            rows["batch axes"] = "none (one object)"
+    rows.update(desc.internal_layouts)
+    if rows:
+        out.append(_heading("Axes") + kv_table(rows))
+    deps = desc.dependencies
+    if deps:
+        table = {"output": deps["output"]} if deps.get("output") else {}
+        table.update({f"{n} (free condition)": v for n, v in deps.get("free", {}).items()})
+        table.update({f"{n} (bound condition)": v for n, v in deps.get("bound", {}).items()})
+        if not deps.get("free") and not deps.get("bound"):
+            table["conditions"] = "none"
+        out.append(_heading("Types") + kv_table(table))
+    if desc.methods:
+        out.append(_heading("Methods"))
+        out.extend(method_row(m.name, m.signature, m.summary) for m in desc.methods)
+    if desc.implementation:
+        out.append(_heading("Implementation"))
+        for m in desc.implementation:
+            owner = f' <span style="opacity:0.6">({escape(m.owner)})</span>' if m.owner else ""
+            summary = (f'<div style="opacity:0.75;font-size:0.92em;padding-left:1.2em">'
+                       f"{escape(m.summary)}</div>") if m.summary else ""
+            out.append(f'<div style="margin:0.2em 0">{code(m.name + m.signature)}{owner}'
+                       f"{summary}</div>")
+    if desc.configuration:
+        out.append(_heading("Configuration") + kv_table(desc.configuration))
+    if desc.construction:
+        steps = "".join(
+            ('<div style="opacity:0.6;padding-left:0.6em">\u2193</div>' if k else "")
+            + f"<div>{escape(step)}</div>"
+            for k, step in enumerate(desc.construction)
+        )
+        out.append(_heading("Construction") + steps)
+    out.append("</div></details>")
+    return "".join(out)
+
+
+def render_markdown(desc: ObjectDescription) -> str:
+    """A short Markdown summary of a description."""
+    head = f"**{desc.title}**"
+    if desc.category:
+        head += f" ({desc.category})"
+    if desc.math:
+        head += f": ${desc.math}$"
+    lines = [head]
+    if desc.capabilities is not None:
+        caps = ", ".join(_CAPABILITY_TEXT.get(c, c) for c in desc.capabilities) or "none"
+        lines.append(f"capabilities: {caps}")
+    if desc.batch_layout is not False:
+        lay = desc.batch_layout
+        lines.append("batch axes: " + (
+            "unnamed" if lay is None else format_layout(lay) if lay.ndim else "none"
+        ))
+    return "\n\n".join(lines)
+
+
+# ============================================================
 # Shared rich display base class
 # ============================================================
 
 class RichDisplay:
     """
-    Mixin for collapsible mathematical HTML representations.
+    Base class of every object with a notebook display.
 
-    Subclasses may override:
+    ``describe()`` returns an ``ObjectDescription`` and the HTML and Markdown
+    displays render it. Without any display code a subclass shows its
+    title, category, class docstring, dataclass configuration and the
+    methods it implements. Subclasses may specialize:
+
         _display_title() -> str
         _display_math()  -> str | None
-        _display_body()  -> str (HTML)
-
-    All HTML rendering is handled here.
+        _display_body()  -> str (HTML; replaces the automatic sections)
+        describe()       -> ObjectDescription
     """
+
+    #: The mathematical kind shown under the title; subclasses set it.
+    _category = None
+    #: Methods a user implements in subclasses (shown with their docstrings).
+    _contract_methods = ()
 
     def _display_title(self) -> str:
         return getattr(
@@ -284,7 +568,46 @@ class RichDisplay:
     def _display_body(self) -> str:
         return ""
 
+    def _display_category(self):
+        for klass in type(self).__mro__:
+            cat = klass.__dict__.get("_category")
+            if cat:
+                return cat
+        return None
+
+    def _contract_base(self):
+        """The class whose ``_contract_methods`` a subclass overrides."""
+        for klass in type(self).__mro__:
+            if "_contract_methods" in klass.__dict__ and klass.__dict__["_contract_methods"]:
+                return klass
+        return None
+
+    def describe(self) -> ObjectDescription:
+        """What this object is, as an ``ObjectDescription``."""
+        if type(self)._display_body is not RichDisplay._display_body:
+            return ObjectDescription(
+                title=self._display_title(), math=self._display_math(),
+                body=self._display_body(),
+            )
+        base = self._contract_base()
+        doc = type(self).__doc__ if type(self).__module__.split(".")[0] != "astroinfer" else None
+        return ObjectDescription(
+            title=self._display_title(),
+            category=self._display_category(),
+            math=self._display_math(),
+            doc=first_paragraph(doc) or None,
+            configuration=dataclass_configuration(self),
+            implementation=implemented_methods(self, self._contract_methods, base),
+        )
+
+    #: Whether the display is rendered from ``describe()``. The numerical
+    #: classes (discrete measures, rules, marginals) use it; the other
+    #: classes keep their own displays.
+    _describe_display = False
+
     def _repr_html_(self) -> str:
+        if self._describe_display:
+            return render_html(self.describe())
         latex = self._display_math()
 
         header = (
@@ -313,6 +636,8 @@ class RichDisplay:
         )
 
     def _repr_markdown_(self) -> str:
+        if self._describe_display:
+            return render_markdown(self.describe())
         latex = self._display_math()
         title = self._display_title()
 

@@ -274,6 +274,78 @@ float(constrained.theta.masses.m1.mean()), float(constrained.theta.masses.q.mean
 The posterior means are 35.6 and 0.72, close to the means of the constraint, 35 and 0.71, because
 the uniform prior is flat where the constraint has most of its mass.
 
+## Named axes in models
+
+A value sampled inside NumPyro plates carries the plates' names as its batch axes, so it aligns by
+name with data that use the same names. Here five measured fluxes have an `event` axis, and the
+latent fluxes sampled in the `event` plate get it too:
+
+```{code-cell} python
+from jax.scipy.stats import norm
+
+
+@parameter_dataclass
+class Flux:
+    f: float
+
+
+class Noisy(MeasurementProcess):
+    parameter_type = Flux
+    data_type = Flux
+
+    def sample_single(self, flux, key):
+        return Flux(f=flux.f + 0.1 * jax.random.normal(key))
+
+    def logpdf_single(self, d, flux):
+        return norm.logpdf(d.f, flux.f, 0.1)
+
+
+measured = Flux(f=jnp.array([1.1, 0.9, 1.3, 1.0, 1.2]), batch_axes=("event",))
+
+
+def flux_model(measured):
+    mu = numpyro.sample("mu", dist.Normal(0.0, 5.0))
+    with numpyro.plate("event", 5):
+        true = ai.sample("true", Flux.distribution(f=lambda m: dist.Normal(m, 0.2)).given(float), mu)
+        ai.sample("measured", Noisy(), true, obs=measured)
+    return true
+
+
+handlers.seed(flux_model, rng_seed=0)(measured)
+```
+
+The value returned from the model has the batch axis `event`, named after the plate.
+
+Each axis of the sampled value is named after the plate at its position, counted from the right
+as NumPyro does. A value with an axis that no plate covers stays unnamed. Inside a model, named
+inputs to one site must have the same trailing axes in the same order, as plates give them.
+
+`ai.factor` takes a `NamedArray`. A value with no named axes left is added as it is. Axes are
+never summed silently: reduce them first, as in `ai.factor("events", log_Z.sum(axis="event"))`,
+or call `ai.factor` inside plates with the same names, which then line up with them. A factor
+with any other named axis raises an error.
+
+The posterior of `ai.infer` names its sample axes in `sample_dims`, and `posterior.named_theta`
+is `theta` with those names as batch axes. Predictions from it keep the chain and draw axes, and
+data with other names cross with them:
+
+```{code-cell} python
+fit = ai.infer(flux_model, measured, seed=0, num_warmup=300, num_samples=200, summary=False)
+fit.named_theta.true
+```
+
+The posterior fluxes have the axes `chain`, `draw` and `event`. Predicted measurements keep all
+three; here are those of the first three events, each with its actual measurement:
+
+```{code-cell} python
+predicted = Noisy().sample(fit.named_theta.true, key=1)
+ai.corner_plot([predicted.isel(event=e) for e in range(3)] + [measured.isel(event=e) for e in range(3)],
+               labels=[f"predicted, event {e}" for e in range(3)] + [f"measured, event {e}" for e in range(3)])
+```
+ In `posterior.theta` the plate's axis is a core axis of a type built for the
+posterior; `named_theta` returns each root with its own type, here `Flux`, and the plate as a
+named batch axis, so it can be passed back to the measurement process.
+
 ## Running inference
 
 `ai.infer(model, *args, method="nuts", seed=None, **kwargs)` samples the posterior of the model.
@@ -306,6 +378,10 @@ uncertainty; the true values are $\mu_m = 35$ and $\sigma_m = 5$:
 
 ```{code-cell} python
 posterior.summary(["mu_m", "sigma_m"])
+```
+
+```{code-cell} python
+ai.corner_plot(posterior.theta, fields=["mu_m", "sigma_m"])
 ```
 
 The posterior mean of $\mu_m$ is 33.0 with a standard deviation of 1.2, and that of $\sigma_m$ is
@@ -455,6 +531,42 @@ The graph is the same kind of object that `graph()` returns for a distribution (
 A latent value whose prior and likelihood are conjugate can be integrated out of the model in
 closed form with `ai.sample(name, prior, ..., marginalize=True)`. The sampler then never sees it,
 and `ai.infer` draws it afterwards; see [Integrating values out of a model](marginalization.md).
+
+The integration functions of [Integration](integration.md) can be used in a model directly. The
+log evidence of each event goes into `ai.factor`, and `ai.reconstruct(name, distribution)`
+registers the posterior of the integrated value. During sampling `ai.reconstruct` does nothing;
+afterwards `ai.infer` runs the model again at every posterior draw and draws the value from the
+registered distribution, exactly for an analytic posterior and by weighted resampling for a
+discrete one. Here the latent fluxes above are integrated out with `GaussianQuadratic`:
+
+```{code-cell} python
+def marginal_flux_model(measured):
+    mu = numpyro.sample("mu", dist.Normal(0.0, 5.0))
+    prior = Flux.distribution(f=dist.Normal(mu, 0.2))
+    m = ai.map(
+        lambda d: ai.marginalize(lambda t: norm.logpdf(d.f, t.f, 0.1), over=prior,
+                                 rule=ai.GaussianQuadratic()),
+        measured,
+    )
+    ai.factor("events", m.log_value.sum(axis="event"))
+    ai.reconstruct("true", m.posterior)
+
+
+marginal_fit = ai.infer(marginal_flux_model, measured, seed=0, num_warmup=300, num_samples=200,
+                        summary=False)
+float(marginal_fit.theta.mu.mean()), float(fit.theta.mu.mean())
+```
+
+The posterior means of $\mu$ from the two models are 1.116 and 1.101, which agree within their
+Monte Carlo error. The reconstructed fluxes have one value per draw and event, and for the first
+event they match the fluxes sampled by the first model:
+
+```{code-cell} python
+ai.corner_plot([marginal_fit.named_theta.true.isel(event=0), fit.named_theta.true.isel(event=0)],
+               labels=["reconstructed", "sampled"])
+```
+ The sampler of the marginal model works in
+one dimension instead of six.
 
 ## Sampler settings
 

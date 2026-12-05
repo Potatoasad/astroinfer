@@ -40,14 +40,11 @@ class MeasurementProcess(ConditionalDistribution):
         derived_parameters_single(theta)  -> dict of quantities computed
                                              from one theta
 
-    The base class handles batching, JAX keys, PE and display.
-
-    Every instance carries a JAX key, ``self.key`` (default
-    ``jax.random.key(0)``; keyword-only, so dataclass subclasses may declare
-    non-default fields). ``sample(theta)`` splits it and stores the new key,
-    so repeated calls give fresh noise; ``sample(theta, key)`` uses the given
-    key and leaves ``self.key`` untouched.
+    The base class handles batching, PE and display. ``sample`` always
+    takes an explicit key.
     """
+
+    _category = "Measurement process"
 
     parameters = ()
 
@@ -89,7 +86,7 @@ class MeasurementProcess(ConditionalDistribution):
     # Batched API
     # ========================================================
 
-    def sample(self, theta, key=None, *, N=None, **context):
+    def sample(self, theta, key=None, *, N=None, axis=None, **context):
         """
         Draw observations d ~ L(d | theta).
 
@@ -99,10 +96,7 @@ class MeasurementProcess(ConditionalDistribution):
             processes take none.
 
         key:
-            None (default): use the internal key, ``self.key``, and advance it,
-            so every call draws fresh noise.
-            JAX key, int seed, or ``np.random.Generator``: use it as given;
-            ``self.key`` is not changed.
+            Required: a JAX key, int seed, or ``np.random.Generator``.
 
         If N is None:
             One observation per theta.
@@ -111,8 +105,12 @@ class MeasurementProcess(ConditionalDistribution):
         If N is provided (an int or a tuple of ints):
             N independent observations per theta.
             Output batch_shape = theta.batch_shape + N.
+
+        axis:
+            Name of the sample axis made by N. Required when theta has named
+            batch axes; the output then has theta's axes followed by it.
         """
-        return super().sample(theta, key, N=N, **context)
+        return super().sample(theta, key, N=N, axis=axis, **context)
 
     def logpdf(self, d, theta, *, outer=False, **context):
         """

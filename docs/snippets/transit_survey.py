@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpyro
 import numpyro.distributions as dist
+from jax.scipy.special import log_ndtr
 from jax.scipy.stats import norm
 from numpyro.distributions import constraints
 
@@ -103,14 +104,20 @@ trigger = ThresholdTrigger(7.0, statistic="snr")
 hyperprior = Hyper.distribution(mu_R=dist.Uniform(0.5, 5.0),
                                 sigma_R=dist.Uniform(0.1, 3.0))
 
-def survey_model(data, survey, bank=None, seeds=None):
+
+def log_p_det(system):
+    """Given ONE system, the log probability that the survey detects it."""
+    return log_ndtr(TransitSurvey().snr(system) - trigger.threshold)
+
+
+def survey_model(data, survey, selection=False):
     L = ai.sample("Lambda", hyperprior)
     with numpyro.plate("planets", data.batch_shape[0]):
         system = ai.sample("system", population, L)
         ai.sample("d", survey, system, obs=data)
-    if bank is not None:
-        # alpha(Lambda): the detected fraction of a fixed bank of draws
-        draws = bank.sample(L, seeds=seeds)
-        p_det = norm.cdf(survey.snr(draws) - trigger.threshold)
-        ai.factor("selection", -data.batch_shape[0] * jnp.log(p_det.mean()))
+    if selection:
+        # log alpha(Lambda), integrated over the population at fixed Sobol points
+        log_alpha = ai.log_integrate(log_p_det, over=population.condition(L),
+                                     rule=ai.Sobol(N=4096), key=5)
+        ai.factor("selection", -data.batch_shape[0] * log_alpha)
 # --- end

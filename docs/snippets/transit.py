@@ -9,6 +9,7 @@ import matplotlib.pyplot as plt
 import numpyro.distributions as dist
 from numpyro.distributions import constraints
 
+import astroinfer as ai
 from astroinfer import MeasurementProcess, parameter, parameter_dataclass
 
 jax.config.update("jax_enable_x64", True)

@@ -139,27 +139,22 @@ class BatchedPeak:
 BatchedPeak(centre=jnp.array([-0.5, 0.0, 0.5]), width=0.3).profile(grid).shape
 ```
 
-## `sample` without a key gives different noise every time
+## `sample` needs a key
 
-Calling `sample` twice with the same parameters gives two different measurements:
+Distributions and measurement processes store no random state, so `sample` without a key is an
+error:
 
 ```{code-cell} python
-float(camera.sample(src).x_hat), float(camera.sample(src).x_hat)
+:tags: [raises-exception]
+
+camera.sample(src)
 ```
 
-Without `key=`, a measurement process uses a JAX key that it stores in `camera.key` and advances
-it on every call. Pass `key=` for a reproducible draw, which leaves the stored key alone, or reset
-the stored key with `seed`:
+Passing the same key twice gives the same measurement. For fresh noise, pass a fresh key, for
+example by splitting one with `jax.random.split`:
 
 ```{code-cell} python
 float(camera.sample(src, key=3).x_hat), float(camera.sample(src, key=3).x_hat)
-```
-
-```{code-cell} python
-camera.seed(0)
-first = float(camera.sample(src).x_hat)
-camera.seed(0)
-first == float(camera.sample(src).x_hat)
 ```
 
 ## `logpdf` broadcasts batch shapes; it does not pair every combination
@@ -514,32 +509,28 @@ fails:
 located_prior.with_order(["brightness", "position.x"]).as_generative()
 ```
 
-## `ai.infer` traces the model's arguments
+## `ai.infer` traces the model's array arguments
 
-A model that sets the size of a plate from an integer argument fails under `ai.infer`:
+`ai.infer` runs NumPyro's `MCMC` with `jit_model_args=True`, the default of gravpop's sampler, so
+the model's array arguments are traced by `jax.jit` and new values of the same shape reuse the
+compiled sampler. Python integers stay concrete (as of NumPyro 0.22), so an integer argument can
+set the size of a plate:
 
 ```{code-cell} python
-:tags: [raises-exception]
-
 import numpyro
 
 def model(num_events):
     with numpyro.plate("events", num_events):
         ai.sample("x", dist.Normal(0.0, 1.0))
 
-ai.infer(model, 3, seed=0, num_warmup=100, num_samples=100, summary=False)
-```
-
-`ai.infer` runs NumPyro's `MCMC` with `jit_model_args=True`, the default of gravpop's sampler, so
-every model argument is traced by `jax.jit`, and a traced integer cannot set a shape. Take sizes
-from the shapes of array arguments, as in the [spin mixture](user-guide/numpyro-models.md#a-mass-dependent-spin-mixture),
-or turn the tracing off; the model is then compiled again for every new argument value:
-
-```{code-cell} python
-post = ai.infer(model, 3, seed=0, num_warmup=100, num_samples=100, summary=False,
-                mcmc_kwargs={"jit_model_args": False})
+post = ai.infer(model, 3, seed=0, num_warmup=100, num_samples=100, summary=False)
 post.theta.x.shape
 ```
+
+A size computed from the values of a traced array cannot set a shape. Take sizes from the
+shapes of array arguments, as in the [spin mixture](user-guide/numpyro-models.md#a-mass-dependent-spin-mixture),
+or pass `mcmc_kwargs={"jit_model_args": False}`; the model is then compiled again for every new
+argument value.
 
 ## A small `N` biases the population likelihood low
 

@@ -16,6 +16,7 @@ with app.setup:
     import numpy as np
     import numpyro.distributions as dist
     import pandas as pd
+    from jax.scipy.special import ndtr
     from numpyro.distributions import constraints
     from scipy.special import expit
 
@@ -129,6 +130,14 @@ class Star:
 class StarObservation:
     log_flux: float = parameter(name="Measured log flux", latex=r"\log_{10}\hat F")
     parallax: float = parameter(name="Measured parallax [mas]", latex=r"\hat\varpi")
+
+
+@app.class_definition
+@parameter_dataclass(name="Hyperparameters", latex=r"\Lambda")
+class Hyper:
+    mu_L: float = parameter(name="Mean log luminosity", latex=r"\mu_L")
+    sigma_L: float = parameter(name="Spread of log luminosity", latex=r"\sigma_L",
+                               support=constraints.positive)
 
 
 @app.class_definition
@@ -275,13 +284,17 @@ def _(Lambda_true, pop_model, telescope, trigger):
 
     keep = np.flatnonzero(detected)[:N_EVENTS]
     data, detected_truths = observed[keep], truths[keep]
-
-    mo.vstack([
-        mo.md(f"{detected.sum():,} of {N_SIM:,} stars are detected ({detected.mean():.0%}). "
-              f"The analysis uses the first {len(keep)}, a batch of {len(keep)} observations:"),
-        data,
-    ])
+    data
     return data, detected, detected_truths, truths
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    Of the 5,000 simulated stars, 2,376 are detected (48%), and the analysis keeps the first 150.
+    The detected and missed stars, with the flux limit:
+    """)
+    return
 
 
 @app.cell
@@ -398,18 +411,41 @@ def _(pop_model, telescope, trigger):
     return (injections,)
 
 
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The sum in $\hat\alpha(\Lambda)$ is an integral of $p(\theta\mid\Lambda)$ against a *discrete
+    measure*: a point at each found injection, with weight $1/(g(\theta_j)\,N_\mathrm{inj})$. The
+    weights divide by the number of injections generated, not the number found, because each missed
+    injection contributes a zero to the sum. In astroinfer this is an `ai.DiscreteMeasure` with log
+    weights $-\log g(\theta_j) - \log N_\mathrm{inj}$. A measure has to know which axis of its
+    points to sum over, so we name the axis of the found injections `injection` and declare it as
+    the integration axis:
+    """)
+    return
+
+
 @app.cell
 def _(injections):
     found = injections[injections.detected]
     injections_found = {k: jnp.asarray(found[k].to_numpy()) for k in ["log_L", "distance"]}
     log_g = jnp.log(jnp.asarray(found["prior"].to_numpy()))
-    mo.md(f"{len(found):,} of {len(injections):,} injections are found.")
-    return injections_found, log_g
+    found_injections = ai.DiscreteMeasure(
+        Star(**injections_found, batch_axes=("injection",)),
+        log_weights=-log_g - jnp.log(len(injections)),
+        integration_axes=("injection",),
+    )
+    found_injections
+    return found_injections, injections_found, log_g
 
 
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
+    The display lists 31,363 found injections out of the 50,000 generated. Given the population
+    density at each found injection as log values, `found_injections.log_integrate` returns
+    $\log\hat\alpha(\Lambda)$.
+
     ### Subclassing the population likelihood
 
     `PopulationLikelihood.logpdf(Lambda)` returns $\sum_i\log\hat Z_i(\Lambda)$. To add terms to
@@ -443,16 +479,29 @@ class SelectedLikelihood(ai.PopulationLikelihood):
 
 
 @app.cell
-def _(Lambda_true, data, injections_found, log_g, pop_model, telescope):
+def _(
+    Lambda_true,
+    data,
+    found_injections,
+    injections_found,
+    log_g,
+    pop_model,
+    telescope,
+):
     selected_likelihood = SelectedLikelihood(
         telescope, data, pop_model, N=N_DRAWS, seed=3,
         injections=injections_found, log_g=log_g, n_injections=N_INJ,
     )
-    _alpha = float(jnp.exp(selected_likelihood.log_alpha(Lambda_true)))
+    _log_alpha = float(selected_likelihood.log_alpha(Lambda_true))
+    _log_p = ai.NamedArray(pop_model.log_prob(injections_found, Lambda_true), axes=("injection",))
+    _from_measure = float(found_injections.log_integrate(log_values=_log_p))
     _neff = float(selected_likelihood.selection_neff(Lambda_true))
-    mo.md(f"At the true $\\Lambda$, $\\hat\\alpha$ = {_alpha:.3f} (compare the detected fraction "
-          f"of the simulation above), and the selection estimate rests on $N_\\mathrm{{eff}}$ = "
-          f"{_neff:,.0f} injections. This should be well above $4E$ = {4 * N_EVENTS}.")
+    mo.md(f"At the true $\\Lambda$, $\\hat\\alpha$ = {np.exp(_log_alpha):.3f} (compare the detected "
+          f"fraction of the simulation above), and the selection estimate rests on "
+          f"$N_\\mathrm{{eff}}$ = {_neff:,.0f} injections. This should be well above $4E$ = "
+          f"{4 * N_EVENTS}. The discrete measure gives the same value: $\\log\\hat\\alpha$ is "
+          f"{_from_measure:.6f} from `found_injections` and {_log_alpha:.6f} from "
+          f"`SelectedLikelihood`.")
     return (selected_likelihood,)
 
 
@@ -476,15 +525,14 @@ def _(hyper_priors, selected_likelihood):
 
 @app.cell
 def _(Lambda_true, corrected, naive):
-    _fig, _ = style.corner(
-        [naive, corrected], ["mu_L", "sigma_L"],
-        labels=[r"$\mu_L$", r"$\sigma_L$"],
-        names=["without selection", "with selection"],
-        colors=[style.EXTRA, style.POSTERIOR],
-        truths=Lambda_true, ranges={"mu_L": (-1.5, 1.2), "sigma_L": (0.2, 1.3)},
+    ai.corner_plot(
+        [Hyper.from_dict(naive[["mu_L", "sigma_L"]]),
+         Hyper.from_dict(corrected[["mu_L", "sigma_L"]]),
+         Hyper(**Lambda_true)],
+        labels=["without selection", "with selection", "truth"],
+        colors=[style.EXTRA, style.POSTERIOR, style.TRUTH],
         size=2.6,
     )
-    _fig
     return
 
 
@@ -529,6 +577,166 @@ def _():
     cannot recover information about stars that were never detected. The faint tail is constrained
     only through the number of stars the survey did not see, via $\alpha(\Lambda)$.
 
+    ## The selection fraction as an integral
+
+    The injections estimate $\alpha(\Lambda)$ by simulation. The same quantity can be written as an
+    integral over the population of the probability that a star with parameters $\theta$ is
+    detected,
+
+    $$
+    \alpha(\Lambda)=\int P(\mathrm{det}\mid\theta)\,p(\theta\mid\Lambda)\,\mathrm d\theta,
+    \qquad
+    P(\mathrm{det}\mid\theta)=\int P(\mathrm{det}\mid d)\,\mathcal{L}(d\mid\theta)\,\mathrm d d .
+    $$
+
+    For the hard cut, the inner integral has a closed form. The measured log flux is normal around
+    $\log_{10}L-2\log_{10}r$ with width $\sigma_F$, so
+    $P(\mathrm{det}\mid\theta)=\Phi\big((\log_{10}L-2\log_{10}r-F_\mathrm{lim})/\sigma_F\big)$.
+    The integration functions of astroinfer take a function written for ONE value. Here is
+    $P(\mathrm{det}\mid\theta)$ for one star, at 1.2 kpc with $\log_{10}L = 0$, from the closed form
+    and from the flux cut averaged over 20,000 simulated measurements of `telescope.condition(star)`:
+    """)
+    return
+
+
+@app.cell
+def _(telescope, trigger):
+    def detection_probability(star):
+        """P(det | theta) for ONE star: the flux cut integrated over the measurement noise."""
+        margin = star.log_L - 2 * jnp.log10(star.distance) - trigger.threshold
+        return ndtr(margin / telescope.sigma_log_flux)
+
+    _star = Star(log_L=jnp.asarray(0.0), distance=jnp.asarray(1.2))
+    _simulated = ai.integrate(
+        lambda d: (d.log_flux > trigger.threshold).astype(float),
+        over=telescope.condition(_star), rule=ai.MonteCarlo(N=20_000), key=0,
+    )
+    float(detection_probability(_star)), float(_simulated)
+    return (detection_probability,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The closed form gives 0.761 and the simulation 0.758.
+
+    The outer integral needs the population as a distribution over `Star`. `GenerativeModel` is
+    not a distribution that `ai.integrate` accepts, so we write the same population with
+    `Star.distribution`: NumPyro's truncated normal for the luminosity, and a small NumPyro
+    distribution for the distance. Its inverse CDF,
+    $r = \big(r_\mathrm{min}^3 + u\,(r_\mathrm{max}^3 - r_\mathrm{min}^3)\big)^{1/3}$, lets a Sobol
+    rule map its points from the unit square:
+    """)
+    return
+
+
+@app.class_definition
+class UniformInVolume(dist.Distribution):
+    """p(r) = 3 r^2 / (r_max^3 - r_min^3) on [R_MIN, R_MAX]."""
+
+    arg_constraints = {}
+    support = constraints.interval(R_MIN, R_MAX)
+
+    def __init__(self):
+        super().__init__(batch_shape=(), event_shape=())
+
+    def icdf(self, u):
+        return (R_MIN**3 + u * (R_MAX**3 - R_MIN**3)) ** (1 / 3)
+
+    def sample(self, key, sample_shape=()):
+        return self.icdf(jax.random.uniform(key, tuple(sample_shape) + self.batch_shape))
+
+    def log_prob(self, r):
+        return jnp.log(3 * r**2 / (R_MAX**3 - R_MIN**3))
+
+
+@app.cell
+def _(Lambda_true, detection_probability):
+    def population(Lambda):
+        """The population of stars at ONE set of hyperparameters."""
+        return Star.distribution(
+            log_L=dist.TruncatedNormal(Lambda["mu_L"], Lambda["sigma_L"], low=-3.0, high=5.0),
+            distance=UniformInVolume(),
+        )
+
+    alpha_true = ai.integrate(detection_probability, over=population(Lambda_true),
+                              rule=ai.Sobol(N=4096), key=0)
+    alpha_true
+    return (population,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    With 4,096 Sobol points, $\alpha$ at the true $\Lambda$ is 0.480. The simulated survey detected
+    47.5% of its 5,000 stars, within the binomial scatter of 0.7%, and the injections gave
+    $\hat\alpha = 0.477$.
+
+    The found injections can also be weighted towards a population. `reweight` multiplies the
+    weight of each found injection by $p(\theta_j\mid\Lambda)$, which gives the population of
+    *detected* stars as a discrete measure, with total mass $\hat\alpha(\Lambda)$:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda_true, found_injections, population):
+    detected_population = found_injections.reweight(
+        log_values=population(Lambda_true).logpdf(found_injections.points))
+    detected_population
+    return (detected_population,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The log mass is $-0.740$, the $\log\hat\alpha$ found above, and the effective sample size in
+    `detected_population.diagnostics()` is 15,708, the selection $N_\mathrm{eff}$. Resampled in
+    proportion to their weights, these points should look like the detected stars of the
+    simulated survey:
+    """)
+    return
+
+
+@app.cell
+def _(detected_population, detected_truths):
+    ai.corner_plot(
+        [detected_population.sample(key=0, N=4000), detected_truths],
+        labels=["found injections, weighted to the population", "detected stars"],
+        colors=[style.POSTERIOR, style.DATA],
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The two agree within the scatter of 150 stars. With a fixed key, the Sobol estimate is a
+    smooth function of $\Lambda$, so its gradient exists and it could replace $\hat\alpha$ inside a
+    likelihood. The log of $\alpha$ and its gradient at the true $\Lambda$:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda_true, detection_probability, population):
+    @jax.jit
+    def log_alpha_sobol(Lambda):
+        alpha = ai.integrate(detection_probability, over=population(Lambda),
+                             rule=ai.Sobol(N=4096), key=0)
+        return jnp.log(alpha)
+
+    _Lambda = {k: jnp.asarray(v) for k, v in Lambda_true.items()}
+    log_alpha_sobol(_Lambda), jax.grad(log_alpha_sobol)(_Lambda)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    $\log\alpha = -0.733$. Its derivative with respect to $\mu_L$ is 1.08, because a brighter
+    population is easier to detect, and its derivative with respect to $\sigma_L$ is 0.064.
+
     ## Summary
 
     * A `DetectionTrigger` implements `detection_probability(d)`, vectorised and in plain NumPy,
@@ -539,6 +747,11 @@ def _():
       the found injections give $\hat\alpha(\Lambda)$.
     * Extra likelihood terms go in a subclass of `PopulationLikelihood` that overrides `logpdf`,
       run with `ai.run_sampler`. Check both the per-event and the selection $N_\mathrm{eff}$.
+    * The found injections form an `ai.DiscreteMeasure` with log weights
+      $-\log g - \log N_\mathrm{inj}$, where $N_\mathrm{inj}$ counts every injection generated.
+      `log_integrate` against it gives $\log\hat\alpha(\Lambda)$.
+    * $\alpha(\Lambda)$ is also the integral of $P(\mathrm{det}\mid\theta)$ over the population,
+      which `ai.integrate` computes with a rule such as `ai.Sobol` and a fixed key.
 
     In notebook 8 the telescope gets much sharper. We write the analysis as a NumPyro model, which
     needs no integrals over population draws, and see why those integrals stop working in

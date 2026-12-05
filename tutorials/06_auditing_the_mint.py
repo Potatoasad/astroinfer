@@ -14,6 +14,7 @@ with app.setup:
     import marimo as mo
     import matplotlib.pyplot as plt
     import numpy as np
+    import numpyro
     import numpyro.distributions as dist
     from jax.scipy.stats import truncnorm
 
@@ -103,8 +104,8 @@ def _():
     ## Simulating the audit
 
     The simulation takes two lines, both from earlier notebooks. We stamp $E$ coins from the mint
-    and then flip each one. The data are a single `Flips` object with batch shape `(E,)`, one row
-    per coin:
+    and then flip each one. The data are a single `Flips` object with one entry per coin, each a
+    sequence of 30 flips:
     """)
     return
 
@@ -171,7 +172,7 @@ def _():
     | argument | description |
     |---|---|
     | `measurement` | your `MeasurementProcess`; its `logpdf` gives $\mathcal{L}(d_i\mid\theta_{ij})$ |
-    | `data` | all observations, one `data_type` object with batch shape `(E,)` |
+    | `data` | all observations, one `data_type` object with one batch axis of length $E$ |
     | `pop_model` | a `GenerativeModel` that draws every field of `parameter_type` |
     | `N`, `seed` | Monte Carlo draws per event, and the seed of the fixed uniforms |
 
@@ -180,15 +181,22 @@ def _():
     return
 
 
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    At given hyperparameters, `log_likelihood_draws` returns the array of
+    $\log\mathcal{L}(d_i\mid\theta_{ij})$, one row per coin and one column per draw, here
+    $40\times 1000$. `event_logpdf_and_neff` gives $\log\hat Z_i$ and an effective sample size
+    for every coin:
+    """)
+    return
+
+
 @app.cell
 def _(Lambda_true, data, flipper, mint):
     likelihood = ai.PopulationLikelihood(flipper, data, mint, N=1000, seed=0)
     L_true = {k: jnp.asarray(v) for k, v in Lambda_true.items()}
-
-    log_like = likelihood.log_likelihood_draws(L_true)                  # log L(d_i | theta_ij): shape (E, N)
-    log_Z, n_eff = likelihood.event_logpdf_and_neff(L_true)  # per coin: shape (E,), (E,)
-    mo.md(f"`log_likelihood_draws` has shape `{log_like.shape}`: one row per coin, one column per draw. "
-          f"`event_logpdf_and_neff` gives $\\log\\hat Z_i$ and an effective sample size per coin.")
+    log_Z, n_eff = likelihood.event_logpdf_and_neff(L_true)
     return L_true, likelihood, n_eff
 
 
@@ -330,8 +338,8 @@ def _():
 
     To sample, give the hyperparameters priors (numpyro distributions again) and call
     `measurement.population_inference`, which builds the `PopulationLikelihood` and runs NUTS. It
-    returns a `PosteriorData` whose `theta` holds the $\Lambda$ draws. `to_dataframe()` gives them
-    as a table, along with the diagnostics recorded at every draw:
+    returns a `PosteriorData` whose `theta` holds the $\Lambda$ draws, with the diagnostics
+    recorded at every draw among its sample statistics:
     """)
     return
 
@@ -343,9 +351,8 @@ def _(data, flipper, mint):
     posterior = flipper.population_inference(data, mint, hyper_priors, N=1000, seed=0,
                                              num_warmup=300, num_samples=1500)
     hyperposterior = posterior.to_dataframe()
-    _columns = ["mu", "sigma", "log_likelihood", "N_eff_min", "N_eff_mean", "N_eff_min_fraction"]
-    hyperposterior[_columns].describe().T[["mean", "std", "min", "max"]].round(3)
-    return hyper_priors, hyperposterior
+    posterior
+    return hyper_priors, hyperposterior, posterior
 
 
 @app.cell(hide_code=True)
@@ -353,9 +360,18 @@ def _():
     mo.md(r"""
     `population_inference` is a convenience wrapper. The explicit version is
     `ai.run_sampler(ai.PopulationLikelihood(...), hyper_priors, ...)`, which you will need once you
-    start subclassing the likelihood. We use it here to run the same analysis with $N=10$:
+    start subclassing the likelihood. We use it here to run the same analysis with $N=10$. The
+    sampler returns its draws as a DataFrame, which a parameter type for the hyperparameters turns
+    into parameter objects for plotting:
     """)
     return
+
+
+@app.class_definition
+@parameter_dataclass(name="Mint", latex=r"\Lambda")
+class Mint:
+    mu: float = parameter(name="Mean bias", latex=r"\mu")
+    sigma: float = parameter(name="Spread of biases", latex=r"\sigma")
 
 
 @app.cell
@@ -366,24 +382,35 @@ def _(data, flipper, hyper_priors, mint):
     return (hyperposterior_n10,)
 
 
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The corner plot compares the two hyperposteriors with the true $\Lambda$, and adds the exact
+    50% and 90% regions from the grid to the $(\mu, \sigma)$ panel:
+    """)
+    return
+
+
 @app.cell
-def _(Lambda_true, exact_grid, hyperposterior, hyperposterior_n10, mu_grid, sigma_grid):
+def _(Lambda_true, exact_grid, hyperposterior_n10, mu_grid, posterior, sigma_grid):
     def _hpd_levels(log_l, fractions=(0.9, 0.5)):
         w = np.exp(np.asarray(log_l) - np.max(log_l)).ravel()
         s = np.sort(w)[::-1]
         c = np.cumsum(s) / s.sum()
         return [s[np.searchsorted(c, f)] for f in fractions], w.reshape(np.shape(log_l))
 
-    _fig, _axes = style.corner(
-        [hyperposterior, hyperposterior_n10], ["mu", "sigma"],
-        labels=[r"$\mu$", r"$\sigma$"], names=["N = 1000", "N = 10"],
-        colors=[style.POSTERIOR, style.EXTRA], truths=Lambda_true,
-        ranges={"mu": (0.45, 0.75), "sigma": (0.0, 0.25)}, size=2.8)
+    _n10 = Mint.from_dict(hyperposterior_n10[["mu", "sigma"]])
+    _fig = ai.corner_plot([Mint(**Lambda_true), posterior.theta, _n10],
+                          labels=["truth", "N = 1000", "N = 10"], fields=["mu", "sigma"],
+                          colors=[style.TRUTH, style.POSTERIOR, style.EXTRA], size=2.8)
     _levels, _w = _hpd_levels(exact_grid)
-    _axes[1, 0].contour(np.asarray(mu_grid), np.asarray(sigma_grid), _w, levels=_levels,
-                        colors=[style.INK_2], linewidths=[1.0, 1.6])
-    _axes[0, 0].plot([], [], color=style.INK_2, label="exact (50%, 90%)")
-    style.corner_legend(_fig, _axes)
+    _fig.axes[2].contour(np.asarray(mu_grid), np.asarray(sigma_grid), _w, levels=_levels,
+                         colors=[style.INK_2], linewidths=[1.0, 1.6])
+    _legend = _fig.legends[0]
+    _labels = [t.get_text() for t in _legend.get_texts()] + ["exact (50%, 90%)"]
+    _handles = list(_legend.legend_handles) + [plt.Line2D([], [], color=style.INK_2)]
+    _legend.remove()
+    _fig.legend(_handles, _labels, loc="upper right", frameon=False, bbox_to_anchor=(0.98, 0.98))
     _fig
     return
 
@@ -392,8 +419,8 @@ def _(Lambda_true, exact_grid, hyperposterior, hyperposterior_n10, mu_grid, sigm
 def _():
     mo.md(r"""
     The $N=1000$ hyperposterior (blue) agrees with the exact contours. The $N=10$ hyperposterior is
-    narrow and in the wrong place. It prefers too narrow a population, because too few draws land
-    near the outlying coins.
+    in the wrong place, with a mean $\sigma$ of 0.086 against 0.108 for $N=1000$. It prefers too
+    narrow a population, because too few draws land near the outlying coins.
 
     Always look at the recorded diagnostics. If the smallest per-coin $N_\mathrm{eff}$ along the
     chain gets close to 1, increase $N$, or better, draw from a distribution closer to each coin's
@@ -413,16 +440,143 @@ def _(hyperposterior, hyperposterior_n10):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
+    ## The population likelihood with integration rules
+
+    Notebook 5 ended by writing the mint as a structured distribution and computing integrals over
+    it with `ai.integrate`. The population likelihood is built from the same pieces. Here is the
+    mint over `Coin`, with the `Mint` hyperparameters as its condition:
+    """)
+    return
+
+
+@app.cell
+def _():
+    structured_mint = Coin.distribution(
+        p=lambda L: dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=1.0)
+    ).given(Mint)
+    structured_mint
+    return (structured_mint,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    For one value of $\Lambda$, `ai.discretize` turns the population into weighted coins. With a
+    Sobol rule and a fixed key these are the same 1024 points pushed through the inverse CDF at
+    every $\Lambda$, the role the fixed uniforms played for `PopulationLikelihood`. The points
+    come with a batch axis named `node`.
+
+    Every coin's flips must be evaluated at every point, a $40\times 1024$ table. The data were
+    built from plain arrays, so their batch axis has no name, and next to the named points they
+    would broadcast by position, which fails for lengths 40 and 1024. Naming the data's axis
+    `coin` with `ai.with_axes` tells astroinfer that the two axes are different, so
+    `flipper.logpdf` crosses them. `log_integrate` then sums over `node`, leaving one
+    $\log\hat Z_i$ per coin:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda_true, data, flipper, structured_mint):
+    coin_data = ai.with_axes(data, ("coin",))
+
+    def coin_log_evidence(L, data, rule=ai.Sobol(N=1024)):
+        """log Z_i for every coin in data, at ONE value of the hyperparameters."""
+        nodes = ai.discretize(structured_mint.condition(L), rule=rule, key=0)
+        return nodes.log_integrate(log_values=flipper.logpdf(data, nodes.points))
+
+    log_Z_sobol = coin_log_evidence(Mint(**Lambda_true), coin_data)
+    log_Z_sobol
+    return coin_data, coin_log_evidence
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The result is a `NamedArray` with the `coin` axis. Summing it over `coin` gives
+    $\log\hat{\mathcal L}(\Lambda_\mathrm{true})$. The rule is an argument, so the same function
+    also runs with 256 Gauss-Legendre nodes, and the table compares both with the
+    `PopulationLikelihood` estimate and the exact value from the grid:
+    """)
+    return
+
+
+@app.cell
+def _(L_true, Lambda_true, coin_data, coin_log_evidence, exact_log_likelihood, likelihood):
+    _L = Mint(**Lambda_true)
+    _rows = {
+        "`PopulationLikelihood`, $N = 1000$": likelihood.logpdf(L_true),
+        "`ai.Sobol(N=1024)`": coin_log_evidence(_L, coin_data).sum(),
+        "`ai.Quadrature(nodes=256)`": coin_log_evidence(
+            _L, coin_data, rule=ai.Quadrature(nodes=256)).sum(),
+        "exact (grid)": exact_log_likelihood(jnp.asarray([Lambda_true["mu"]]),
+                                             jnp.asarray([Lambda_true["sigma"]]))[0, 0],
+    }
+    mo.md("| estimate | $\\log\\hat{\\mathcal L}(\\Lambda_\\mathrm{true})$ |\n|---|---|\n"
+          + "\n".join(f"| {k} | {float(v):.3f} |" for k, v in _rows.items()))
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    All four agree to within 0.08. In a NumPyro model, `ai.factor` adds the summed log evidences
+    to the log density, and `ai.infer` samples the hyperparameters with NUTS. The priors are the
+    ones used above:
+    """)
+    return
+
+
+@app.cell
+def _(coin_data, coin_log_evidence):
+    def audit_model(data):
+        mu = numpyro.sample("mu", dist.Uniform(0.0, 1.0))
+        sigma = numpyro.sample("sigma", dist.Uniform(0.01, 0.5))
+        ai.factor("coins", coin_log_evidence(Mint(mu=mu, sigma=sigma), data).sum(axis="coin"))
+
+    structured_posterior = ai.infer(audit_model, coin_data, seed=0, num_warmup=300, num_samples=1500,
+                                    summary=False)
+    structured_posterior
+    return (structured_posterior,)
+
+
+@app.cell
+def _(Lambda_true, posterior, structured_posterior):
+    ai.corner_plot([Mint(**Lambda_true), posterior.theta, structured_posterior.theta],
+                   labels=["truth", "PopulationLikelihood", "ai.infer with Sobol"],
+                   fields=["mu", "sigma"],
+                   colors=[style.TRUTH, style.POSTERIOR, style.PRIOR], size=2.8)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The two hyperposteriors agree. The posterior mean of $\mu$ is 0.625 from `ai.infer` and 0.623
+    from `population_inference`, and that of $\sigma$ is 0.108 from both, with standard deviations
+    of about 0.02. `PopulationLikelihood` and `population_inference` remain available; the version
+    with `ai.infer` lets you change the rule, or add other terms to the model, without
+    subclassing the likelihood.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
     ## Summary
 
     * The population likelihood is $\prod_i Z_i(\Lambda)$ with
       $Z_i=\int \mathcal{L}(d_i\mid\theta)\,\pi(\theta\mid\Lambda)\,d\theta$. Each $Z_i$ is estimated by
       Monte Carlo with fixed uniforms, so the estimate is differentiable in $\Lambda$.
     * `ai.PopulationLikelihood(measurement, data, pop_model, N=, seed=)` takes your measurement
-      process, a batch of data with shape `(E,)`, and a `GenerativeModel`.
+      process, a batch of data with one entry per event, and a `GenerativeModel`.
     * Before sampling, check $N_\mathrm{eff}$ for every event with `event_logpdf_and_neff`, and
       check the gradient. Sample with `measurement.population_inference(...)` or
       `ai.run_sampler(likelihood, priors, ...)`.
+    * The same likelihood can be written in an `ai.infer` model: `ai.discretize` the population
+      with a rule and a fixed key, `log_integrate` each coin's likelihood over the points, and add
+      `log_Z.sum(axis="coin")` with `ai.factor`.
 
     `population_inference` has two more options that come up later. `conditioned_on={...}` passes
     fixed values to a population with `external` variables, and `likelihood_cls=` replaces the
@@ -475,9 +629,16 @@ def _():
         d, two_press,
         dict(f_fair=dist.Uniform(0, 1), mu_worn=dist.Uniform(0.5, 1.0)),
         N=500, seed=0, num_warmup=300, num_samples=1000,
-    ).to_dataframe()
-    fig, _ = style.corner([post], ["f_fair", "mu_worn"], truths=L_two)
-    post["N_eff_min"].describe()
+    )
+
+    @parameter_dataclass
+    class TwoPress:
+        f_fair: float
+        mu_worn: float
+
+    ai.corner_plot([post.theta, TwoPress(**L_two)], labels=["posterior", "truth"],
+                   fields=["f_fair", "mu_worn"])
+    post.to_dataframe()["N_eff_min"].describe()
     ```
     """)})
     return

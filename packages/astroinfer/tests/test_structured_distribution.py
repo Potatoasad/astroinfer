@@ -109,8 +109,8 @@ def test_deterministic_keys():
     assert a.masses.m1 == b.masses.m1 and a.spins.chi1 == b.spins.chi1
     c = prior.sample(jax.random.key(1))
     assert c.masses.m1 != a.masses.m1
-    # The internal key advances between calls.
-    assert prior.sample().masses.m1 != prior.sample().masses.m1
+    with pytest.raises(TypeError, match="explicit key"):
+        prior.sample()
 
 
 def test_nested_fixed_and_random_fields():

@@ -127,14 +127,93 @@ def stack_products(
 
 
 class BaseFit(RichDisplay):
-    """Default ``stack`` and display; subclasses implement the rest of ``Fit``."""
+    """Default ``stack`` and display; subclasses implement the rest of ``Fit``.
+
+    Mathematical export: a fit that can describe its event as a measure
+    implements ``measure_single`` and lists the targets it supports in
+    ``targets`` (``"posterior"``, ``"likelihood"``, ...).
+    """
+
+    #: The targets ``measure_single`` supports.
+    targets: tuple = ()
+
+    def _display_body(self):
+        return kv_table({"fit_key": self.fit_key[:12] + "..."})
 
     @classmethod
     def stack(cls, products):
         return stack_products(products)
 
-    def _display_body(self):
-        return kv_table({"fit_key": self.fit_key[:12] + "..."})
+    def measure_single(self, source, *, target, N=None, seed=0, **options):
+        """
+        Given ONE fitted representation and its ONE source posterior,
+        construct ONE measure suitable for the requested target.
+
+        ``"posterior"`` keeps the normalized posterior interpretation;
+        ``"likelihood"`` divides by the reference (PE) prior and records in
+        the measure's ``info`` whether its normalization is absolute or
+        relative (missing the evidence). A fit that cannot provide a target
+        rejects it.
+        """
+        raise ValueError(
+            f"{type(self).__name__} does not export {target!r}; it supports "
+            f"{list(self.targets) or 'no mathematical targets'}"
+        )
+
+    @classmethod
+    def stack_measures(cls, measures, axis="event"):
+        """
+        Given compatible single-event measures, return their event-batched
+        measure along ``axis``. Discrete measures with different numbers of
+        points along one integration axis are padded with zero-weight copies
+        of an existing point, which keep every value finite.
+        """
+        from .. import axes as _axes
+        from ..numerics.measure import DiscreteMeasure
+
+        measures = list(measures)
+        if all(isinstance(m, DiscreteMeasure) for m in measures):
+            measures = pad_discrete_measures(measures)
+        return _axes.stack(measures, axis)
+
+
+def pad_discrete_measures(measures):
+    """Discrete measures padded to the largest size along their one
+    integration axis, with zero-weight copies of their first point."""
+    import jax
+    from .. import axes as _axes
+
+    from ..numerics.measure import unify_integration_axes
+
+    measures = unify_integration_axes(measures)
+    integ = measures[0].integration_axes
+    sizes = [m.integration_layout.shape for m in measures]
+    if len(set(sizes)) == 1:
+        return measures
+    if len(integ) != 1:
+        raise ValueError(
+            "Measures with several integration axes and different sizes cannot be padded; "
+            "group events of equal size instead"
+        )
+    (axis,) = integ
+    target = max(s[0] for s in sizes)
+    out = []
+    for m in measures:
+        n = m.integration_layout.shape[0]
+        if n == target:
+            out.append(m)
+            continue
+        extra = target - n
+        idx = jnp.concatenate([jnp.arange(n), jnp.zeros(extra, dtype=jnp.int32)])
+        pts = m.points.isel(**{_axes.axis_name(axis): idx})
+        lw = m.log_weights.isel(**{_axes.axis_name(axis): idx})
+        mask = _axes.NamedArray(jnp.concatenate([jnp.zeros(n), jnp.full(extra, -jnp.inf)]), (axis,))
+        lw = _axes.map(lambda a, b: jnp.where(b == -jnp.inf, -jnp.inf, a), lw, mask)
+        out.append(type(m)(pts, lw, integ, normalized=m.normalized,
+                           history=m.history + (f"Padded with {extra} zero-weight points",),
+                           info=m.info))
+    del jax
+    return out
 
 
 class BaseFitter(RichDisplay):

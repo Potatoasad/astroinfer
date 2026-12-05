@@ -517,9 +517,10 @@ def sample(name, distribution, *args, obs=None, marginalize=False, **conditions)
         if args or conditions:
             raise TypeError("A NumPyro distribution takes no conditions")
         _marginal.check_unused(name, distribution)
-        return numpyro.sample(
+        value = numpyro.sample(
             name, distribution, obs=obs, infer=_meta(name, "numpyro")
         )
+        return _name_array_by_plates(value) if obs is None else value
     if not isinstance(distribution, ConditionalDistribution):
         raise TypeError(
             "Expected a NumPyro distribution or a ConditionalDistribution, got "
@@ -534,7 +535,110 @@ def sample(name, distribution, *args, obs=None, marginalize=False, **conditions)
     if _marginal.stand_ins((values, context)):
         return _marginal.consume(name, distribution, values, context, obs)
     conds = tuple(distribution._coerce_conditions(values))
-    return _dispatch(name, distribution, conds, context, obs, name, None, None)[0]
+    from .axes import layout_of, with_axes
+
+    obs_layout = layout_of(obs) if isinstance(obs, Parameters) else None
+    obs, conds = _positional(name, obs, conds)
+    value = _dispatch(name, distribution, conds, context, obs, name, None, None)[0]
+    if obs is None:
+        return _name_by_plates(value)
+    if obs_layout is not None and obs_layout.ndim and isinstance(value, Parameters):
+        return with_axes(value, obs_layout.names)
+    return value
+
+
+def _positional(name, obs, conds):
+    """Observations and conditions with their axis names removed, after
+    checking that the names line up position by position (as plates do)."""
+    from .axes import AxisError, layout_of, with_axes
+
+    values = ((obs,) if obs is not None else ()) + tuple(conds)
+    layouts = [layout_of(v) for v in values if isinstance(v, Parameters)]
+    named = [lay for lay in layouts if lay is not None and lay.ndim]
+    if not named:
+        return obs, conds
+    from .axes import Axis
+
+    def explicit(a):
+        return not (isinstance(a, Axis) and a.automatic)
+
+    longest = max(named, key=lambda lay: lay.ndim)
+    for lay in named:
+        # Plates are positional: axes line up from the right. Only two names
+        # chosen by the user that disagree at one position are an error;
+        # automatic names (an automatic draw axis, say) follow the position.
+        for a, b in zip(reversed(longest.names), reversed(lay.names)):
+            if explicit(a) and explicit(b) and str(a) != str(b):
+                raise AxisError(
+                    f"{name}: inside a NumPyro model, named inputs must have the same "
+                    f"trailing axes in the same order (as plates give them); got "
+                    f"{longest.labels} and {lay.labels}"
+                )
+
+    def strip(v):
+        if isinstance(v, Parameters) and (layout_of(v) or ()) and layout_of(v).ndim:
+            return with_axes(v, None)
+        return v
+
+    return (strip(obs) if obs is not None else None), tuple(strip(c) for c in conds)
+
+
+def _name_array_by_plates(value):
+    """A NumPyro site's value with its plate axes named, as a NamedArray.
+
+    The batch axes of a plain site inside plates are the plates (counted
+    from the right); any axes before them stay unnamed, so the value is
+    returned as is.
+    """
+    from .axes import NamedArray
+
+    plates = _active_plates()
+    if not plates or not hasattr(value, "shape"):
+        return value
+    n = max(-d for d in plates)
+    shape = jnp.shape(value)
+    if len(shape) != n:
+        return value
+    names = []
+    for i in range(n):
+        plate = plates.get(i - n)
+        if plate is None or plate.subsample_size != shape[i]:
+            return value
+        names.append(plate.name)
+    return NamedArray(value, tuple(names))
+
+
+def _active_plates():
+    """``{dim: plate}`` of the NumPyro plates around the current site."""
+    from numpyro.primitives import _PYRO_STACK
+
+    return {h.dim: h for h in _PYRO_STACK
+            if isinstance(h, numpyro.plate) and h.dim is not None}
+
+
+def _name_by_plates(value):
+    """Name the batch axes of a sampled object after the plates around it.
+
+    Each batch axis of the object must belong to a plate (counted from the
+    right, as NumPyro does); otherwise the object is returned unnamed.
+    """
+    if not isinstance(value, Parameters) or not value.batch_shape:
+        return value
+    if value._axes is not None:
+        return value
+    plates = _active_plates()
+    batch = value.batch_shape
+    n = len(batch)
+    names = []
+    for i in range(n):
+        plate = plates.get(i - n)
+        if plate is None or plate.subsample_size != batch[i]:
+            return value
+        names.append(plate.name)
+    try:
+        return value._with_names(tuple(names))
+    except Exception:  # noqa: BLE001 - plate names that clash with core axes
+        return value
 
 
 def _dispatch(site, distribution, conds, context, obs, root, path, root_type):
@@ -624,9 +728,108 @@ def factor(name, value):
     """
     Add ``value`` to the model's log density, through ``numpyro.factor``.
 
-    Inside a plate, NumPyro sums a batched value over the plate.
+    Inside a plate, NumPyro sums a batched value over the plate. A
+    ``NamedArray`` must either have no named axes left (reduce them first,
+    for example ``log_Z.sum(axis="event")``) or have only axes named after
+    the plates around the site, which then line up with those plates.
     """
+    from .axes import AxisError, NamedArray
+
+    if isinstance(value, NamedArray):
+        if value.core_shape:
+            raise AxisError(
+                f"{name}: a factor is a scalar per element; got trailing shape {value.core_shape}"
+            )
+        if value.axes:
+            plates = _active_plates()
+            by_name = {p.name: d for d, p in plates.items()}
+            missing = [a for a in value.axes if a not in by_name]
+            if missing:
+                raise AxisError(
+                    f"{name}: the factor has named axes {missing} that are not plates "
+                    "around it. Reduce them first (x.sum(axis=...)) or open plates "
+                    "with those names; astroinfer does not sum them silently."
+                )
+            n = max(-d for d in plates) if plates else 0
+            order = sorted(value.axes, key=lambda a: by_name[a])
+            v = value.transpose(*order).values
+            shape = [1] * n
+            for a, size in zip(order, v.shape):
+                shape[by_name[a]] = size
+            value = jnp.reshape(v, tuple(shape))
+        else:
+            value = value.values
     return numpyro.factor(name, value)
+
+
+def reconstruct(name, distribution):
+    """
+    Register the normalized conditional distribution of ONE marginalized
+    variable so that it can be reconstructed at retained posterior draws.
+
+    During sampling this does nothing. After ``ai.infer`` has sampled the
+    retained variables, it runs the model again at every posterior draw and
+    draws ``name`` from ``distribution`` there: an analytic posterior (such
+    as a ``Marginal``'s Gaussian) is sampled exactly, a ``DiscreteMeasure`` is
+    resampled by its weights. The value becomes a field of theta.
+    """
+    if not _marginal._DRAWING.get():
+        return None
+    key = numpyro.prng_key()
+    if key is None:
+        return None
+    value = _draw_one(distribution, key)
+    _record_reconstructed(name, value)
+    return value
+
+
+def _draw_one(distribution, key):
+    from .numerics.measure import DiscreteMeasure
+
+    if isinstance(distribution, DiscreteMeasure):
+        drawn = distribution.sample(key, 1, axis="__reconstruct")
+        return drawn.isel(__reconstruct=0)
+    if isinstance(distribution, ConditionalDistribution):
+        return distribution.sample(key=key)
+    if isinstance(distribution, Distribution):
+        return distribution.sample(key)
+    raise TypeError(
+        f"reconstruct needs a distribution or a DiscreteMeasure, got {type(distribution).__name__}"
+    )
+
+
+def _record_reconstructed(name, value):
+    from numpyro.primitives import apply_stack
+
+    if isinstance(value, Parameters):
+        layout_ = value._ai_layout()
+        names = () if layout_ is None else layout_.names
+        full = _with_names_cleared(value.broadcast())
+        nb = len(full.batch_shape)
+        template = jax.tree_util.tree_map(lambda x: x[(0,) * nb], full)
+        layout = JointLayout.from_template(template)
+        stored = layout.pack(full)
+        kind, out_type = "joint", type(value)
+        axes = names or tuple(f"{name}_dim_{i}" for i in range(nb))
+    else:
+        layout, stored, kind, out_type = None, jnp.asarray(value), "numpyro", None
+        axes = tuple(f"{name}_dim_{i}" for i in range(jnp.ndim(stored)))
+    apply_stack({
+        "type": "deterministic",
+        "name": name,
+        "value": stored,
+        "cond_indep_stack": [],
+        "infer": {META: {
+            "root": name, "path": None, "kind": "marginalized", "type": out_type,
+            "layout": layout, "root_kind": kind, "axes": axes,
+        }},
+    })
+
+
+def _with_names_cleared(value):
+    from .axes import with_axes
+
+    return with_axes(value, None) if value._ai_layout() is not None and value._ai_layout().ndim else value
 
 
 # ============================================================
@@ -653,6 +856,14 @@ def _batch_axis_names(name, site, batch_shape):
     return tuple(by_dim.get(i - n, f"{name}_dim_{i}") for i in range(n))
 
 
+def _joint_head(path):
+    """The prefix of a joint block's path ``"a.(x, y)"`` (``"a."``), else None."""
+    last = path.rpartition(".")[2] if not path.endswith(")") else path[path.rfind("("):]
+    if not (last.startswith("(") and last.endswith(")")):
+        return None
+    return path[: len(path) - len(last)]
+
+
 def _parts_value(root, type_, parts, sites):
     """A structured root from its leaf and block sites and fixed-field sites."""
     flat = {}
@@ -661,6 +872,11 @@ def _parts_value(root, type_, parts, sites):
             flat[path] = jnp.asarray(sites[site])
             continue
         value = layout.unpack(sites[site])
+        head = _joint_head(path)
+        if head is not None:
+            # A joint block "(x, y)" fills the sibling fields x and y.
+            flat.update({head + p: v for p, v in value.to_flat_dict().items()})
+            continue
         flat[path] = value
         if isinstance(value, Parameters):
             flat.update({f"{path}.{p}": v for p, v in value.to_flat_dict().items()})
@@ -674,7 +890,9 @@ def _part_sites(root, type_, parts):
     covered = set(parts)
     for path, (_, layout) in parts.items():
         if layout is not None:
-            covered.update(f"{path}.{p}" for p in layout.paths)
+            head = _joint_head(path)
+            prefix = head if head is not None else path + "."
+            covered.update(prefix + p for p in layout.paths)
     fixed = [
         f"{root}.{p}" for p in type_.flat_field_specs()
         if p not in covered and not any(p.startswith(c + ".") for c in covered)
@@ -849,6 +1067,7 @@ def infer(model, *args, method="nuts", seed=None, **kwargs):
         if d is not None:
             dims[name] = d
     cls = _type_from_arrays("Theta", values, n, latex=r"\theta", dims=dims)
+    cls._ai_roots = True
     theta = cls(**values)
 
     used = {s for r in roots.values() for s in r.sites}

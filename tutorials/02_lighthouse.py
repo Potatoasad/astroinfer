@@ -204,16 +204,25 @@ def _():
 @app.cell
 def _():
     three = Lighthouse(alpha=jnp.array([-2.0, 0.0, 2.0]), beta=1.0)
-    mo.md(f"""
-    | expression | result |
-    |---|---|
-    | `three.batch_shape` | `{three.batch_shape}` |
-    | `three.beta` | `{three.beta}` (still a scalar) |
-    | `three.broadcast().beta` | `{np.asarray(three.broadcast().beta)}` |
-    | `three.reshape_batch((3, 1)).batch_shape` | `{three.reshape_batch((3, 1)).batch_shape}` |
-    | `Lighthouse.parameters` | `{Lighthouse.parameters}` |
-    """)
+    mo.hstack(
+        [mo.vstack([mo.md(f"`{_name}`"), _obj]) for _name, _obj in {
+            "three": three,
+            "three.broadcast()": three.broadcast(),
+            "three.reshape_batch((3, 1))": three.reshape_batch((3, 1)),
+        }.items()],
+        justify="start", gap=2, align="start",
+    )
     return (three,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    In `three`, $\beta$ is still the scalar 1.0, and the batch line reads $n \in 1\ldots 3$.
+    `broadcast()` repeats $\beta$ three times, and `reshape_batch((3, 1))` gives two batch axes,
+    of sizes 3 and 1. `Lighthouse.parameters` lists the field names, `['alpha', 'beta']`.
+    """)
+    return
 
 
 @app.cell(hide_code=True)
@@ -231,17 +240,25 @@ def _():
 @app.cell
 def _(shoreline, three):
     nights = shoreline.sample(three, N=4, key=0)
-    _rows = {
-        "nights": nights,
-        "nights[0]": nights[0],
-        "nights[0, 1:]": nights[0, 1:],
-        "nights[np.array([True, False, True])]": nights[np.array([True, False, True])],
-    }
-    mo.md(
-        "| expression | batch_shape | `x.shape` |\n|---|---|---|\n"
-        + "\n".join(f"| `{k}` | `{v.batch_shape}` | `{v.x.shape}` |" for k, v in _rows.items())
-        + f"\n| `nights['x']` | | `{nights['x'].shape}` |"
+    mo.hstack(
+        [mo.vstack([mo.md(f"`{_name}`"), _obj]) for _name, _obj in {
+            "nights": nights,
+            "nights[0]": nights[0],
+            "nights[0, 1:]": nights[0, 1:],
+            "nights[np.array([True, False, True])]": nights[np.array([True, False, True])],
+        }.items()],
+        justify="start", gap=2, align="start", wrap=True,
     )
+    return (nights,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    `nights[0]` keeps the four nights of the first lighthouse, `nights[0, 1:]` the last three of
+    them, and the mask keeps the first and third lighthouses. In every case the core axis of 30
+    flashes is untouched. `nights['x']` returns the field itself, an array of shape (3, 4, 30).
+    """)
     return
 
 
@@ -266,7 +283,7 @@ def _(three):
     _fig, _ax = plt.subplots(figsize=(6.4, 2.8))
     for _curve, _a, _color in zip(curves, three.alpha, style.SERIES):
         _ax.plot(x_grid, _curve, color=_color, label=rf"$\alpha = {float(_a):g}$")
-    _ax.set(xlabel=r"$x$ [km]", ylabel="flash density", title=f"three.flash_density(x): shape {curves.shape}")
+    _ax.set(xlabel=r"$x$ [km]", ylabel="flash density", title="Flash density of three lighthouses")
     _ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0))
     _fig
     return (x_grid,)
@@ -277,8 +294,9 @@ def _():
     mo.md(r"""
     ### Converting to and from dicts
 
-    `from_dict` accepts either a dict or a DataFrame and ignores any extra columns. This is how
-    posterior samples are turned into typed objects. `to_dict()` converts back to a dict. The
+    `from_dict` accepts either a dict or a DataFrame and ignores any extra columns. This is how a
+    table of samples, such as the DataFrame that `PE` returns by default, is turned into typed
+    objects. `to_dict()` converts back to a dict. The
     objects are immutable, but their fields may hold NumPy arrays, so call `.copy()` before editing
     an array in place.
     """)
@@ -317,12 +335,22 @@ def _(shoreline, tonight):
     guess = Lighthouse(alpha=0.0, beta=1.0)
     grad = jax.grad(lambda theta: shoreline.logpdf(tonight, theta))(guess)
     stepped = guess + 0.02 * grad
-    mo.md(f"""
-    | | $\\alpha$ | $\\beta$ |
-    |---|---|---|
-    | `guess` | {float(guess.alpha):.3f} | {float(guess.beta):.3f} |
-    | `grad = jax.grad(log_like)(guess)` (a `{type(grad).__name__}`) | {float(grad.alpha):.3f} | {float(grad.beta):.3f} |
-    | `guess + 0.02 * grad` | {float(stepped.alpha):.3f} | {float(stepped.beta):.3f} |
+    mo.hstack(
+        [mo.vstack([mo.md(f"`{_name}`"), _obj]) for _name, _obj in {
+            "guess": guess,
+            "grad": grad,
+            "guess + 0.02 * grad": stepped,
+        }.items()],
+        justify="start", gap=2, align="start",
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The gradient at the guess is 5.931 in $\alpha$ and 9.200 in $\beta$, and one step moves the
+    guess from (0, 1) to $\alpha$ = 0.119, $\beta$ = 1.184.
     """)
     return
 
@@ -333,13 +361,20 @@ def _():
     ---
     ## The likelihood surface
 
-    A 2-D grid of lighthouses is a `Lighthouse` with batch shape `(n_alpha, n_beta)`. To make one,
-    give `alpha` shape `(n_alpha, 1)` and `beta` shape `(1, n_beta)` and let them broadcast.
+    A 2-D grid of lighthouses has two batch axes, one for $\alpha$ and one for $\beta$, and three
+    nights of data have a third. We want every lighthouse in the grid evaluated against every
+    night. By position this takes some bookkeeping: `alpha` of shape `(161, 1)`, `beta` of shape
+    `(1, 120)`, and `outer=True` in `.logpdf` so that the axis of the nights is not broadcast
+    against the grid. Axis names do this bookkeeping for us. When astroinfer combines objects
+    with named axes, the same axis pairs element by element, axes with different names form every
+    combination, and an object without an axis is shared along it.
 
-    To compare three different nights, we sample them as a batch of 3 and pass `outer=True`.
-    `.logpdf` then evaluates every lighthouse against every night, giving shape
-    `(n_alpha, n_beta, 3)`. Without `outer=True` the two batch shapes are broadcast together, which
-    is what you want when they line up one-to-one.
+    We put the 161 values of $\alpha$ on an axis named `alpha` and the 120 values of $\beta$ on an
+    axis named `beta`. `ai.map(fn, *args)` calls a function written for one object over the named
+    axes of its arguments, so here it calls `Lighthouse` once for every combination. The three
+    nights, sampled with `N=3`, get an axis named `draw` automatically. The grid and the nights
+    share no axis, so `.logpdf` evaluates every lighthouse against every night. It returns a
+    `NamedArray`, a JAX array that keeps the names of its axes:
     """)
     return
 
@@ -348,27 +383,37 @@ def _():
 def _(lighthouse, shoreline):
     alpha_grid = jnp.linspace(-3, 5, 161)
     beta_grid = jnp.linspace(0.05, 5, 120)
-    grid = Lighthouse(alpha=alpha_grid[:, None], beta=beta_grid[None, :])
+    grid = ai.map(Lighthouse, ai.NamedArray(alpha_grid, axes=("alpha",)),
+                  ai.NamedArray(beta_grid, axes=("beta",)))
 
     three_nights = shoreline.sample(lighthouse, N=3, key=21)
-    log_like_maps = shoreline.logpdf(three_nights, grid, outer=True)
+    log_like_maps = shoreline.logpdf(three_nights, grid)
+    mo.vstack([grid, log_like_maps])
+    return alpha_grid, beta_grid, grid, log_like_maps
 
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The display of `grid` lists its batch axes, 161 values of $\alpha$ by 120 of $\beta$.
+    `log_like_maps` has the axes `draw`, `alpha` and `beta`, so `log_like_maps[i]` is the
+    likelihood map of night $i$:
+    """)
+    return
+
+
+@app.cell
+def _(alpha_grid, beta_grid, lighthouse, log_like_maps):
     _fig, _axes = plt.subplots(1, 3, figsize=(10, 3.0), sharey=True, layout="constrained")
     for _i, _ax in enumerate(_axes):
-        _L = np.asarray(log_like_maps[..., _i])
+        _L = np.asarray(log_like_maps[_i])
         _ax.pcolormesh(alpha_grid, beta_grid, np.exp(_L - _L.max()).T, cmap="Blues", shading="auto")
         _ax.plot(lighthouse.alpha, lighthouse.beta, "^", mfc="none", mec=style.INK, mew=1.8, markersize=10)
         _ax.set(title=f"night {_i + 1}", xlabel=r"$\alpha$ [km]")
         _ax.grid(False)
     _axes[0].set_ylabel(r"$\beta$ [km]")
-    mo.vstack([
-        grid,
-        mo.md(f"The *Batch* line of `grid` shows its two batch axes, {grid.batch_shape[0]} values "
-              f"of $\\alpha$ by {grid.batch_shape[1]} of $\\beta$. `log_like_maps` is a plain "
-              f"array of shape `{log_like_maps.shape}`, one likelihood map per night:"),
-        _fig,
-    ])
-    return alpha_grid, beta_grid, grid
+    _fig
+    return
 
 
 @app.cell(hide_code=True)
@@ -393,12 +438,23 @@ def _():
 @app.cell
 def _(lighthouse):
     _z = lighthouse.to_unconstrained()
-    mo.vstack([
-        ai.LatentSpace(Lighthouse),
-        mo.md(f"`lighthouse.to_unconstrained()` gives $z_\\alpha$ = {float(_z.alpha):.3f} and "
-              f"$z_\\beta$ = {float(_z.beta):.3f} = $\\log 1.5$. Mapping back gives "
-              f"$\\beta$ = {float(Lighthouse.from_unconstrained(_z).beta):.3f}."),
-    ])
+    mo.hstack(
+        [mo.vstack([mo.md(f"`{_name}`"), _obj]) for _name, _obj in {
+            "ai.LatentSpace(Lighthouse)": ai.LatentSpace(Lighthouse),
+            "lighthouse.to_unconstrained()": _z,
+            "Lighthouse.from_unconstrained(z)": Lighthouse.from_unconstrained(_z),
+        }.items()],
+        justify="start", gap=2, align="start",
+    )
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The latent point of the true lighthouse has $z_\alpha$ = 1 and $z_\beta$ = 0.405 = $\log 1.5$,
+    and mapping it back gives $\beta$ = 1.5.
+    """)
     return
 
 
@@ -437,9 +493,17 @@ def _(shoreline, tonight):
     mle = path[-1]
     path_alpha = np.array([float(p.alpha) for p in path])
     path_beta = np.array([float(p.beta) for p in path])
-    mo.md(f"After 400 steps the maximum-likelihood estimate is $\\hat\\alpha$ = "
-          f"{float(mle.alpha):.3f}, $\\hat\\beta$ = {float(mle.beta):.3f}.")
+    mle
     return mle, path_alpha, path_beta
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    After 400 steps the maximum-likelihood estimate is $\hat\alpha$ = 0.845,
+    $\hat\beta$ = 1.603. The path of the ascent over tonight's likelihood:
+    """)
+    return
 
 
 @app.cell
@@ -475,8 +539,9 @@ def _():
     ## The posterior
 
     We run `.PE` as in notebook 1, with uniform priors over a 20 km stretch of coast and up to 6 km
-    out to sea. NUTS keeps $\beta$ positive through the support of its prior. `from_dict` then
-    turns the draws into a batch of lighthouses, which we use for the plots below.
+    out to sea. NUTS keeps $\beta$ positive through the support of its prior. With
+    `as_posterior=True`, `posterior.theta` is a batch of lighthouses, with one axis for the chain
+    and one for the draw.
     """)
     return
 
@@ -484,29 +549,33 @@ def _():
 @app.cell
 def _(shoreline, tonight):
     pe_priors = dict(alpha=dist.Uniform(-10.0, 10.0), beta=dist.Uniform(0.0, 6.0))
-    posterior = shoreline.PE(tonight, pe_priors, seed=0, num_samples=4000)
-    posterior_lighthouses = Lighthouse.from_dict(posterior)
-    posterior_lighthouses
-    return posterior, posterior_lighthouses
+    posterior = shoreline.PE(tonight, pe_priors, seed=0, num_samples=4000, as_posterior=True)
+    posterior
+    return (posterior,)
 
 
-@app.cell
-def _(lighthouse, mle, posterior):
-    _fig, _axes = style.corner(
-        [posterior], ["alpha", "beta"], labels=[r"$\alpha$ [km]", r"$\beta$ [km]"],
-        names=["posterior"], truths={"alpha": float(lighthouse.alpha), "beta": float(lighthouse.beta)},
-    )
-    _axes[1, 0].plot(float(mle.alpha), float(mle.beta), "*", color=style.PRIOR, markersize=14)
-    _axes[0, 0].plot([], [], "*", color=style.PRIOR, markersize=12, linestyle="none", label="MLE")
-    style.corner_legend(_fig, _axes)
-    _fig
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    `ai.corner_plot` draws every field of a parameter object against every other field and
+    flattens the batch axes into points. An object without batch axes, such as the true lighthouse
+    or the maximum-likelihood estimate, is one point:
+    """)
     return
 
 
 @app.cell
-def _(posterior_lighthouses, tonight, x_grid):
-    # Posterior predictive: one flash-density curve per posterior lighthouse (a batch of 4000).
-    _curves = np.asarray(posterior_lighthouses[:400].flash_density(x_grid))
+def _(lighthouse, mle, posterior):
+    ai.corner_plot([posterior.theta, lighthouse, mle], labels=["posterior", "truth", "MLE"],
+                   colors=[style.POSTERIOR, style.TRUTH, style.PRIOR], size=2.6)
+    return
+
+
+@app.cell
+def _(posterior, tonight, x_grid):
+    # Posterior predictive: stack_samples() merges the chain and draw axes into one, and each of
+    # the first 400 posterior lighthouses gives one flash-density curve.
+    _curves = np.asarray(posterior.stack_samples().theta[:400].flash_density(x_grid))
     _lo, _mid, _hi = np.percentile(_curves, [5, 50, 95], axis=0)
 
     _fig, _ax = plt.subplots(figsize=(6.4, 2.8))
@@ -533,7 +602,10 @@ def _():
     * Objects are pytrees, so they support `+`, `-` and multiplication by a number, and `jax.grad`
       returns the same type.
     * `@batched_method` lets you write a method for one object and call it on a batch.
-    * `.logpdf(d, theta, outer=True)` evaluates every $\theta$ against every $d$.
+    * Batch axes can have names. The same axis pairs element by element and axes with different
+      names form every combination, so `.logpdf` of three nights against a grid named over
+      `alpha` and `beta` evaluates every pair without reshapes or `outer=True`. `ai.map` calls a
+      function written for one object over named axes.
     * `support=` together with `to_unconstrained` and `from_unconstrained` keeps an optimiser inside
       the allowed region.
 

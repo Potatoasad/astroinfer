@@ -32,6 +32,7 @@ project:
         - file: examples/08_sharper_telescopes.ipynb
         - file: examples/09_star_catalog.ipynb
         - file: examples/10_your_own_representation.ipynb
+        - file: examples/11_kraft_break.ipynb
         - title: Gravitational waves
           children:
             - file: examples/gw/01_gw_mock_catalog.ipynb
@@ -46,8 +47,10 @@ project:
       children:
         - file: user-guide/terminology.md
         - file: user-guide/parameters.md
+        - file: user-guide/named-axes.md
         - file: user-guide/measurement-processes.md
         - file: user-guide/distributions.md
+        - file: user-guide/integration.md
         - file: user-guide/numpyro-models.md
         - file: user-guide/marginalization.md
         - file: user-guide/population-models.md
@@ -58,6 +61,7 @@ project:
         - file: map.md
         - file: how-it-works.md
         - file: sharp-bits.md
+        - file: migration.md
         - file: api.md
 site:
   template: book-theme

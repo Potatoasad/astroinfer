@@ -14,7 +14,10 @@ with app.setup:
     import marimo as mo
     import matplotlib.pyplot as plt
     import numpy as np
+    import numpyro.distributions as dist
+    from numpyro.distributions import constraints
 
+    import astroinfer as ai
     from astroinfer import parameter, parameter_dataclass
     from astroinfer.generative import (
         Beta,
@@ -312,7 +315,7 @@ def _(Lambda_two, two_press_mint):
            for k in _L}
     mo.md("| hyperparameter | `jax.grad` | finite difference |\n|---|---|---|\n" + "\n".join(
         f"| `{k}` | {float(_grad[k]):+.5f} | {float(_fd[k]):+.5f} |" for k in _L))
-    return
+    return (mean_bias,)
 
 
 @app.cell(hide_code=True)
@@ -342,9 +345,16 @@ def _():
     for different variables. `conditional(fn, on=)` makes a distribution parameter a function
     `fn(x, L)` of earlier draws `x` and hyperparameters `L`, where `on=` names the variables `fn`
     reads. `order=` sets the order in which variables are drawn, and a conditional may only read
-    variables that come before it.
+    variables that come before it. The draws go into a parameter type with both fields:
     """)
     return
+
+
+@app.class_definition
+@parameter_dataclass(name="Thick coin", latex=r"\mathrm{coin}")
+class ThickCoin:
+    thickness: float = parameter(name="Thickness [mm]", latex="t")
+    p: float = parameter(name="Probability of heads", latex="p")
 
 
 @app.cell
@@ -360,13 +370,9 @@ def _():
         order=["thickness", "p"],
     )
     Lambda_thick = dict(k=0.3, sigma=0.04)
-    thick_coins = thick_mint.sample(Lambda_thick, key=jax.random.key(6), shape=(3000,))
-
-    _fig, _ax = plt.subplots(figsize=(6.4, 3.0))
-    _ax.scatter(thick_coins["thickness"], thick_coins["p"], s=4, alpha=0.4, color=style.PRIOR,
-                linewidths=0, rasterized=True)
-    _ax.set(xlabel="thickness $t$ [mm]", ylabel="$p$", title="Bias against thickness")
-    _fig
+    thick_coins = ThickCoin.from_dict(
+        thick_mint.sample(Lambda_thick, key=jax.random.key(6), shape=(3000,)))
+    ai.corner_plot(thick_coins)
     return Lambda_thick, p_given_thickness, thick_mint
 
 
@@ -408,8 +414,7 @@ def _(Lambda_thick, p_given_thickness):
     _t = jnp.array([1.5, 2.0, 2.5])
     _out = p_only.sample(Lambda_thick, key=jax.random.key(7), shape=(3,),
                          conditioned_on={"thickness": _t})
-    mo.md("| thickness | stamped $p$ |\n|---|---|\n" + "\n".join(
-        f"| {float(a):.1f} mm | {float(b):.3f} |" for a, b in zip(_t, _out["p"])))
+    ThickCoin(thickness=_t, p=_out["p"])
     return
 
 
@@ -509,6 +514,159 @@ def _():
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
+    ## The same populations as structured distributions
+
+    The main `astroinfer` package describes populations in a second way, with the structured
+    distributions of the user guide. Each field of a parameter type gets a NumPyro distribution,
+    and the hyperparameters are a parameter type of their own. A field written as a function
+    receives the hyperparameters, which `.given(Mint)` declares. Here is the mint of the first
+    section:
+    """)
+    return
+
+
+@app.class_definition
+@parameter_dataclass(name="Mint", latex=r"\Lambda")
+class Mint:
+    mu: float = parameter(latex=r"\mu")
+    sigma: float = parameter(latex=r"\sigma")
+
+
+@app.cell
+def _():
+    structured_mint = Coin.distribution(
+        p=lambda L: dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=1.0)
+    ).given(Mint)
+    structured_mint
+    return (structured_mint,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    `sample` takes the hyperparameters and an explicit key, and returns `Coin` objects. The draws
+    follow the same distribution as the 20,000 coins drawn from the `GenerativeModel` at the
+    start:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda, coins, structured_mint):
+    structured_coins = structured_mint.sample(Mint(**Lambda), key=0, N=20_000)
+    ai.corner_plot([coins, structured_coins], labels=["generative", "structured"])
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The two histograms agree within their sampling noise. The largest difference between the two
+    log densities on the grid of $p$ used for the density curve is:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda, mint, p_grid, structured_mint):
+    float(jnp.max(jnp.abs(structured_mint.logpdf(Coin(p=p_grid), Mint(**Lambda))
+                          - mint.log_prob({"p": p_grid}, Lambda))))
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The difference, $4\times 10^{-15}$, is rounding error.
+
+    The two-press mint is `ai.mixture` of two structured distributions. The fair press has fixed
+    parameters, the worn press reads its hyperparameters, and the weights are a function of the
+    hyperparameters. The function field of the worn press does not state its support, so the
+    mixture is told that $p$ lies in the unit interval:
+    """)
+    return
+
+
+@app.class_definition
+@parameter_dataclass(name="Two-press mint", latex=r"\Lambda")
+class TwoPressMint:
+    f_fair: float = parameter(latex=r"f_\mathrm{fair}")
+    mu_worn: float = parameter(latex=r"\mu_\mathrm{worn}")
+    sigma_worn: float = parameter(latex=r"\sigma_\mathrm{worn}")
+
+
+@app.cell
+def _():
+    structured_two_press = ai.mixture(
+        [Coin.distribution(p=dist.TruncatedNormal(0.5, 0.02, low=0.0, high=1.0)),
+         Coin.distribution(
+             p=lambda L: dist.TruncatedNormal(L.mu_worn, L.sigma_worn, low=0.0, high=1.0)
+         ).given(TwoPressMint)],
+        weights=lambda L: jnp.stack([L.f_fair, 1.0 - L.f_fair]),
+        support={"p": constraints.unit_interval},
+    )
+    structured_two_press
+    return (structured_two_press,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The common random numbers of the generative backend become a fixed key passed to a
+    *discretization rule*, which turns a distribution into weighted points. `ai.integrate` then
+    sums an integrand over them. A mixture cannot be pushed through one inverse CDF that is smooth
+    in the weights, so `ai.Sobol(N=4096)` discretizes each press with 4096 Sobol points and
+    weights its points by the press's fraction. With `key=0` fixed, the mean bias is a smooth
+    function of the hyperparameters. The rule is an argument, so the same function also runs with
+    `ai.Quadrature(nodes=256)`, 256 Gauss-Legendre nodes per press, a deterministic rule that
+    ignores the key. The integral of one population is a plain number, so `jax.grad` applies
+    to it directly. The table compares the gradients with the one from the fixed uniforms above:
+    """)
+    return
+
+
+@app.cell
+def _(Lambda_two, mean_bias, structured_two_press):
+    def structured_mean_bias(L, rule):
+        return ai.integrate(lambda coin: coin.p, over=structured_two_press.condition(L),
+                            rule=rule, key=0)
+
+    _L = {k: jnp.asarray(v) for k, v in Lambda_two.items()}
+    _generative = jax.grad(mean_bias)(_L)
+    _sobol = jax.grad(structured_mean_bias)(TwoPressMint(**_L), ai.Sobol(N=4096))
+    _quadrature = jax.grad(structured_mean_bias)(TwoPressMint(**_L), ai.Quadrature(nodes=256))
+    mo.md("| hyperparameter | fixed uniforms | Sobol | Gauss-Legendre |\n"
+          "|---|---|---|---|\n" + "\n".join(
+              f"| `{k}` | {float(_generative[k]):+.5f} | {float(getattr(_sobol, k)):+.5f} "
+              f"| {float(getattr(_quadrature, k)):+.5f} |"
+              for k in _L))
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The three estimates differ by at most 0.0023. For a smooth one-dimensional integrand,
+    quadrature is far more accurate than either sampled estimate, and the Sobol column is the
+    closer of the two to it: for $\sigma_\mathrm{worn}$ the gradients are $-0.01528$ from the
+    fixed uniforms, $-0.01314$ from Sobol and $-0.01304$ from quadrature.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    `ai.conditional(fn, on=)` plays the role of `conditional` for a field that depends on fields
+    drawn before it, such as $p$ given the thickness. Notebook 6 ends by writing its population
+    likelihood with these tools.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
     ## Summary
 
     * A population model $\pi(\theta\mid\Lambda)$ is a `GenerativeModel(root, order, external=)`.
@@ -519,6 +677,9 @@ def _():
       earlier draws. The order is checked when the model is built.
     * `.sample(Lambda, key=, shape=)`, `.sample(Lambda, seeds=)` and `.log_prob(values, Lambda)`.
       With a fixed key or fixed seeds, the draws are differentiable in $\Lambda$.
+    * The same populations can be written as structured distributions, `Coin.distribution(...)`
+      and `ai.mixture`. Their integrals are `ai.integrate` with a rule such as `ai.Sobol` or
+      `ai.Quadrature` and a fixed key, which makes them differentiable in $\Lambda$ too.
 
     In notebook 6 we flip coins from the mint and infer $\Lambda$.
     """)

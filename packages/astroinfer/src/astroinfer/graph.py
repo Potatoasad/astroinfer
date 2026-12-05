@@ -413,15 +413,17 @@ def mixture_graph(dist):
     conds = condition_nodes(dist, g)
     out_symbol = _schema_items(dist._output_schema(), dist._output_symbol)
     out = g.add_node("out", out_symbol[0][1] if out_symbol else "x").id
-    fn = dist.weights if dist.logits is None else dist.logits
-    w = g.add_node("weights", "w(c)" if callable(fn) else "w", "latent").id
+    fn = dist._weight_fn()
+    varying = callable(fn) and not hasattr(type(fn), "_ai_strip")
+    w = g.add_node("weights", "w(c)" if varying else "w", "latent").id
     g.add_edge(w, out)
-    if callable(fn):
+    if varying:
         for c in conds.values():
             g.add_edge(c, w)
     g.add_group("components", "components")
-    for k, comp in enumerate(dist.components):
-        node = g.add_node(f"component:{k}", f"p_{k + 1}", "latent", "components").id
+    for k, (label, comp) in enumerate(dist._items()):
+        text = f"p_k, k in {label}" if dist._homogeneous else f"p_{k + 1}"
+        node = g.add_node(f"component:{k}", text, "latent", "components").id
         g.add_edge(node, out)
         if comp._condition_schema().kind != "none":
             for c in conds.values():

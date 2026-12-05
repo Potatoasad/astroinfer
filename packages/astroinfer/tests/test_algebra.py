@@ -366,7 +366,7 @@ def test_bound_components():
     s = Spin(chi=jnp.array([0.0, 5.0, 10.0]))
     ref = jnp.log(0.4 * norm.pdf(s.chi, 0.0, 1.0) + 0.6 * norm.pdf(s.chi, 10.0, 2.0))
     np.testing.assert_allclose(mix.logpdf(s), ref)
-    with pytest.raises(ValueError, match="batched"):
+    with pytest.raises(ValueError, match="unnamed batch axes"):
         mixture([SpinGivenHyper().condition(H)], weights=jnp.array([1.0]))
 
 
@@ -428,10 +428,17 @@ def test_leaf_supports():
     pos = mixture([Leaf(dist.HalfNormal(1.0)), Leaf(dist.Exponential(1.0))], weights=jnp.array([0.5, 0.5]))
     assert pos.leaf_supports()["chi"] is constraints.positive
 
+    # Different interval supports combine into the smallest interval containing them.
+    w = jnp.array([0.5, 0.5])
+    real = mixture([Leaf(dist.Normal(0.0, 1.0)), Leaf(dist.HalfNormal(1.0))], weights=w)
+    assert real.leaf_supports()["chi"] is constraints.real
+    wide = mixture([Leaf(dist.Uniform(0.0, 1.0)), Leaf(dist.Uniform(0.5, 2.0))], weights=w)
+    s = wide.leaf_supports()["chi"]
+    assert (float(s.lower_bound), float(s.upper_bound)) == (0.0, 2.0)
+    gap = mixture([Leaf(dist.Uniform(0.0, 1.0)), Leaf(dist.Uniform(2.0, 3.0))], weights=w)
+    assert np.isneginf(gap.logpdf(Spin(chi=1.5)))
     with pytest.raises(ValueError, match="different supports at 'chi'"):
-        mixture([Leaf(dist.Normal(0.0, 1.0)), Leaf(dist.HalfNormal(1.0))], weights=jnp.array([0.5, 0.5]))
-    with pytest.raises(ValueError, match="different supports"):
-        mixture([Leaf(dist.Uniform(0.0, 1.0)), Leaf(dist.Uniform(0.0, 2.0))], weights=jnp.array([0.5, 0.5]))
+        mixture([Leaf(dist.Normal(0.0, 1.0)), Leaf(dist.Poisson(1.0))], weights=w)
 
     explicit = mixture([Leaf(dist.Normal(0.0, 1.0)), Leaf(dist.HalfNormal(1.0))],
                        weights=jnp.array([0.5, 0.5]), support={"chi": constraints.real})

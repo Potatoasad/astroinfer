@@ -191,6 +191,55 @@ A different base seed gives different draws:
 bool(jnp.all(catalog.dataproduct(seed=1)["flux"] == product["flux"]))
 ```
 
+## Events as measures
+
+`measure(target=...)` exports the events as measures that the integration functions of
+[Integration](integration.md) use directly, instead of a dictionary of arrays. With the raw
+representation, each event becomes a `DiscreteMeasure` over its posterior draws, and the events
+are stacked along an `event` axis:
+
+```{code-cell} python
+events = catalog.measure(target="likelihood")
+events
+```
+
+The display shows the `event` axis, the integration axis `pe_node`, and the export metadata: the
+target, the columns and the normalization. The `"posterior"` target gives each draw the weight
+$1/N$; its points are the posterior draws of every event:
+
+```{code-cell} python
+posterior_points = catalog.measure(target="posterior").points
+ai.corner_plot([posterior_points.isel(event=e) for e in range(3)] + [sources[e] for e in range(3)],
+               labels=catalog.eventnames + [f"true {name}" for name in catalog.eventnames])
+```
+
+The `"likelihood"` target divides by the PE prior, so each event's measure approximates its
+likelihood divided by its evidence; `info` records that this normalization is relative. Passing `evidence=True` multiplies the evidence back
+in when the posterior's metadata has `log_evidence`, and the normalization is then absolute.
+
+A population integral over every event is then one call. Here the log evidence of each event
+under a normal flux population, for two population widths at once:
+
+```{code-cell} python
+from jax.scipy.stats import norm
+
+widths = ai.NamedArray(jnp.array([0.5, 2.0]), axes=("hyper",))
+log_z = events.log_integrate(
+    log_values=ai.map(lambda s, w: norm.logpdf(s.flux, 3.0, w), events.points, widths)
+)
+log_z
+```
+
+The result keeps the `event` and `hyper` axes. The events are a batch of measures, not one joint
+measure over every event's parameters, so each event is integrated on its own; a model adds the
+log evidences with `log_z.sum(axis="event")`.
+
+`measure` checks that the fits are current and never refits. Export settings come from the
+fitter's current `dataproduct_options`, so changing one, such as `N`, changes the export without
+making the fits stale. A representation supports this by implementing `measure_single` on its fit
+class and listing its `targets`; a target it does not list is rejected. Measures with different
+numbers of points are stacked by padding them with zero-weight copies of an existing point.
+
 ## Source keys
 
 `source_key(name)` is the `content_hash` of an event's posterior. Fits use it to notice that a

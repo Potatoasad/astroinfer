@@ -5,9 +5,9 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
-import matplotlib.pyplot as plt
 import numpyro.distributions as dist
 
+import astroinfer as ai
 from astroinfer import MeasurementProcess, parameter, parameter_dataclass
 
 jax.config.update("jax_enable_x64", True)

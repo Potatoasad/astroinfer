@@ -37,15 +37,15 @@ def _():
     | # | problem | topics |
     |---|---|---|
     | 1 | is this coin rigged? | parameters, data, and a first `MeasurementProcess` |
-    | 2 | the lighthouse | batches, core axes, JAX, constrained parameters |
+    | 2 | the lighthouse | batches, core axes, named axes for grids, JAX, constrained parameters, corner plots |
     | 3 | a transiting planet | methods on a data class, posterior predictive checks |
     | 4 | the doctor's office | `PosteriorData`, derived parameters, custom displays |
-    | 5 | the coin mint | population models with `astroinfer.generative` |
-    | 6 | auditing the mint | hierarchical inference with `PopulationLikelihood` |
-    | 7 | a flux-limited survey | detection triggers and selection effects |
-    | 8 | sharper telescopes | a NumPyro model with `ai.sample` and `ai.infer`; importance sampling with a `Proposal` |
-    | 9 | the star catalog | `Catalog`, data products, save / load |
-    | 10 | your own representation | the `Fit` / `Fitter` protocol |
+    | 5 | the coin mint | population models with `astroinfer.generative`; structured distributions, `ai.mixture` and `ai.integrate` |
+    | 6 | auditing the mint | hierarchical inference with `PopulationLikelihood`, and with `ai.discretize` and `log_integrate` in `ai.infer` |
+    | 7 | a flux-limited survey | detection triggers, injections as a discrete measure, the selection fraction as an integral |
+    | 8 | sharper telescopes | a NumPyro model with `ai.sample` and `ai.infer`; `GaussianQuadratic` and `ai.reconstruct`; importance sampling with a `Proposal` |
+    | 9 | the star catalog | `Catalog`, data products, `catalog.measure` and `log_integrate` in an `ai.infer` model, save / load |
+    | 10 | your own representation | the `Fit` / `Fitter` protocol, `measure_single` and export settings |
 
     ## Parameters, data and the measurement process
 
@@ -184,7 +184,8 @@ def _():
     mo.md(r"""
     ## Simulating data
 
-    `flipper.sample(theta)` draws one observation for each $\theta$. To get many independent
+    `flipper.sample(theta, key=...)` draws one observation for each $\theta$. The key is a JAX
+    random key or an integer seed; astroinfer never chooses one for you. To get many independent
     observations, pass `N=`. They come back as a single `Flip` object whose fields have an extra
     leading *batch axis*:
     """)
@@ -193,8 +194,8 @@ def _():
 
 @app.cell
 def _(coin, flipper):
-    one_flip = flipper.sample(coin)
-    thousand_flips = flipper.sample(coin, N=1000)
+    one_flip = flipper.sample(coin, key=0)
+    thousand_flips = flipper.sample(coin, key=1, N=1000)
     mo.vstack([one_flip, thousand_flips])
     return one_flip, thousand_flips
 
@@ -203,10 +204,9 @@ def _(coin, flipper):
 def _(coin, thousand_flips):
     mo.md(rf"""
     `thousand_flips` holds all 1000 flips in one `Flip` object. Its display has the title
-    $\{{\hat h_n\}}$ and a *Batch* line $n \in 1\ldots 1000$, so `thousand_flips.batch_shape` is
-    `(1000,)`. Indexing works as for an array: `thousand_flips[0]` is the first flip and
-    `thousand_flips[:10]` the first ten. The fraction of heads is
-    {float(thousand_flips.heads.mean()):.3f}, and the true $p$ is {coin.p}.
+    $\{{\hat h_j\}}$ and a *Batch* line $j \in 1\ldots 1000$. Indexing works as for an array:
+    `thousand_flips[0]` is the first flip and `thousand_flips[:10]` the first ten. The fraction of
+    heads is {float(thousand_flips.heads.mean()):.3f}, and the true $p$ is {coin.p}.
     """)
     return
 
@@ -223,15 +223,30 @@ def _():
 @app.cell
 def _(flipper):
     three_coins = Coin(p=jnp.array([0.1, 0.5, 0.9]))
-    many = flipper.sample(three_coins, N=500)
+    many = flipper.sample(three_coins, key=2, N=500)
+    many
+    return many, three_coins
 
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The *Batch* line of the display lists two batch axes, with 3 and 500 entries. The field
+    `many.heads` is an array of shape (3, 500), which we plot as one running fraction of heads per
+    coin:
+    """)
+    return
+
+
+@app.cell
+def _(many, three_coins):
     _fig, _ax = plt.subplots(figsize=(6.4, 2.6))
     _running = np.cumsum(np.asarray(many.heads), axis=1) / np.arange(1, 501)
     for _row, _p, _color in zip(_running, three_coins.p, style.SERIES):
         _ax.plot(_row, color=_color, label=f"$p = {float(_p):.1f}$")
         _ax.axhline(float(_p), color=_color, linestyle=":", linewidth=1)
     _ax.set(xlabel="number of flips", ylabel="running fraction of heads", ylim=(0, 1),
-            title=f"batch_shape = {many.batch_shape}")
+            title="Running fraction of heads for three coins")
     _ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0))
     _fig
     return
@@ -240,9 +255,9 @@ def _(flipper):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    A measurement process keeps its own JAX key in `flipper.key`. Each call to `.sample` splits it,
-    so repeated calls give different flips. For a reproducible draw, pass `key=` (a JAX key or an
-    integer); this leaves the internal key alone. `flipper.seed(123)` resets the internal key.
+    A measurement process stores no random state, so `.sample` always needs `key=`. The same key
+    gives the same flips and a different key gives different flips. Inside one call, every batch
+    element gets its own key derived from the one you pass.
     """)
     return
 
@@ -251,13 +266,13 @@ def _():
 def _(coin, flipper):
     _a = flipper.sample(coin, N=8, key=42)
     _b = flipper.sample(coin, N=8, key=42)
-    _c = flipper.sample(coin, N=8)
+    _c = flipper.sample(coin, N=8, key=43)
     mo.md(f"""
     | call | flips |
     |---|---|
     | `sample(coin, N=8, key=42)` | `{np.asarray(_a.heads).astype(int)}` |
     | `sample(coin, N=8, key=42)` | `{np.asarray(_b.heads).astype(int)}` (same as above) |
-    | `sample(coin, N=8)` | `{np.asarray(_c.heads).astype(int)}` (different) |
+    | `sample(coin, N=8, key=43)` | `{np.asarray(_c.heads).astype(int)}` (different) |
     """)
     return
 
@@ -267,9 +282,9 @@ def _():
     mo.md(r"""
     ## The likelihood
 
-    `flipper.logpdf(d, theta)` evaluates $\log \mathcal{L}(d\mid\theta)$, broadcasting the batch shapes of $d$
-    and $\theta$ against each other. Passing one flip and a grid of coins gives the likelihood as a
-    function of $p$:
+    `flipper.logpdf(d, theta)` evaluates $\log \mathcal{L}(d\mid\theta)$, broadcasting the batch
+    shapes of $d$ and $\theta$ against each other. Passing one flip and a grid of coins gives the
+    likelihood as a function of $p$:
     """)
     return
 
@@ -294,10 +309,12 @@ def _():
 
     `.PE` needs a prior for every field of $\theta$, given as a dict of
     [numpyro distributions](https://num.pyro.ai/en/stable/distributions.html). It runs NUTS on
-    $\mathcal{L}(d\mid\theta)\,\pi(\theta)$ and returns the posterior draws in a DataFrame, along with the log
-    likelihood and the prior density of each draw. Those last two columns come up again in
-    notebook 9. With `just_prior=True` it samples the prior instead, which we plot below for
-    comparison.
+    $\mathcal{L}(d\mid\theta)\,\pi(\theta)$. With `as_posterior=True` it returns a `PosteriorData`,
+    whose attribute `theta` holds the draws as a batch of `Coin` objects, with one axis for the chain
+    and one for the draw. Its sample statistics include the log likelihood and the prior density
+    of each draw, which come up again in notebook 9. Without `as_posterior=True`, `PE` returns
+    the same draws as a DataFrame. With `just_prior=True` it samples the prior instead, which we
+    plot below for comparison.
     """)
     return
 
@@ -306,9 +323,10 @@ def _():
 def _(flipper, one_flip):
     pe_priors = dict(p=dist.Uniform(0.0, 1.0))
 
-    posterior_one = flipper.PE(one_flip, pe_priors, seed=0, num_samples=4000)
-    prior_draws = flipper.PE(one_flip, pe_priors, seed=0, num_samples=4000, just_prior=True)
-    posterior_one.head()
+    posterior_one = flipper.PE(one_flip, pe_priors, seed=0, num_samples=4000, as_posterior=True)
+    prior_draws = flipper.PE(one_flip, pe_priors, seed=0, num_samples=4000, just_prior=True,
+                             as_posterior=True)
+    posterior_one
     return pe_priors, posterior_one, prior_draws
 
 
@@ -316,8 +334,9 @@ def _(flipper, one_flip):
 def _(coin, one_flip, p_grid, posterior_one, prior_draws):
     _h = int(one_flip.heads)
     _fig, _ax = plt.subplots(figsize=(6.4, 3.2))
-    style.density(_ax, prior_draws.p, color=style.PRIOR, label="prior", range=(0, 1), bins=40)
-    style.density(_ax, posterior_one.p, color=style.POSTERIOR, label="posterior (NUTS)",
+    style.density(_ax, prior_draws.theta.p, color=style.PRIOR, label="prior", range=(0, 1),
+                  bins=40)
+    style.density(_ax, posterior_one.theta.p, color=style.POSTERIOR, label="posterior (NUTS)",
                   range=(0, 1), bins=40)
     _ax.plot(p_grid, stats.beta(1 + _h, 2 - _h).pdf(p_grid), color=style.INK_2, linewidth=1.2,
              label="exact: Beta")
@@ -385,11 +404,17 @@ class FlipMany(MeasurementProcess):
 @app.cell
 def _():
     _demo = FlipMany(n_flips=20)
-    _d = _demo.sample(Coin(p=0.7), N=5)
-    mo.vstack([_demo, _d,
-               mo.md(f"Five observations of 20 flips: `heads.shape = {_d.heads.shape}`, "
-                     f"`batch_shape = {_d.batch_shape}`. The expanded display shows the batch axis "
-                     "$n$ and the core axis $k$.")])
+    _d = _demo.sample(Coin(p=0.7), key=0, N=5)
+    mo.vstack([_demo, _d])
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The data are five observations of 20 flips. The display of the data lists the batch axis
+    $j$, with 5 entries, and the core axis $k$, with 20.
+    """)
     return
 
 
@@ -418,14 +443,15 @@ def _():
 def _(n_flips, p_grid, pe_priors, true_p):
     experiment = FlipMany(n_flips=n_flips.value)
     observed = experiment.sample(Coin(p=true_p.value), key=7)
-    posterior_many = experiment.PE(observed, pe_priors, seed=1, num_samples=4000)
+    posterior_many = experiment.PE(observed, pe_priors, seed=1, num_samples=4000,
+                                   as_posterior=True)
 
     _heads = int(observed.heads.sum())
     _exact = stats.beta(1 + _heads, 1 + n_flips.value - _heads)
-    _p_heads_biased = float((posterior_many.p > 0.5).mean())
+    _p_heads_biased = float((posterior_many.theta.p > 0.5).mean())
 
     _fig, _ax = plt.subplots(figsize=(6.4, 3.2))
-    style.density(_ax, posterior_many.p, color=style.POSTERIOR, label="posterior (NUTS)",
+    style.density(_ax, posterior_many.theta.p, color=style.POSTERIOR, label="posterior (NUTS)",
                   range=(0, 1), bins=60)
     _ax.plot(p_grid, _exact.pdf(p_grid), color=style.INK_2, linewidth=1.2, label="exact: Beta")
     style.truth(_ax, true_p.value)

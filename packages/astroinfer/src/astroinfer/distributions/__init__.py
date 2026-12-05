@@ -3,14 +3,40 @@
     schema      Schema: how a declared type maps onto call arguments
     base        ConditionalDistribution, BoundConditionalDistribution
     structured  StructuredDistribution and Parameters.distribution(...)
-    algebra     products and mixtures of distributions
+    adapters    NumPyro distributions as astroinfer distributions
+    algebra     products, product measures and mixtures of distributions
+    functional  conditional distributions from distribution-valued functions
 """
-from .algebra import MixtureDistribution, ProductDistribution, mixture, product
-from .base import BoundConditionalDistribution, ConditionalDistribution
+from .adapters import NumPyroDistribution, as_distribution
+from .algebra import (
+    MixtureDistribution,
+    ProductDistribution,
+    ProductMeasure,
+    mixture,
+    product,
+)
+from .base import (
+    CAPABILITIES,
+    BoundConditionalDistribution,
+    CapabilityError,
+    ConditionalDistribution,
+    Distribution,
+    Measure,
+)
+from .functional import DistributionFunction, conditional_distribution
 from .schema import Schema
 from .structured import StructuredDistribution, conditional, format_distribution
 
 __all__ = [
+    "CAPABILITIES",
+    "CapabilityError",
+    "Distribution",
+    "Measure",
+    "NumPyroDistribution",
+    "ProductMeasure",
+    "as_distribution",
+    "DistributionFunction",
+    "conditional_distribution",
     "BoundConditionalDistribution",
     "ConditionalDistribution",
     "MixtureDistribution",

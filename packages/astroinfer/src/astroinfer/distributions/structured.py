@@ -53,7 +53,7 @@ own order), with any unit moved after the units it depends on.
 every random unit once, and each must come after every unit it depends on.
 """
 from collections.abc import Callable, Mapping
-from dataclasses import MISSING, fields as dataclass_fields
+from dataclasses import MISSING, dataclass, fields as dataclass_fields
 from functools import partial
 from html import escape
 from typing import Any, NamedTuple
@@ -64,6 +64,7 @@ import numpy as np
 import numpyro.distributions as dist
 from numpyro.distributions import constraints
 
+from .. import _closures
 from ..display import latex_name, math_block, section
 from ..parameters import Parameters, ParameterSpec
 from .base import (
@@ -148,6 +149,176 @@ class Block(Field):
 
     def __init__(self, distribution):
         self.distribution = distribution
+
+
+class Joint(Block):
+    """Several sibling array fields drawn together: ONE random unit.
+
+    ``distribution`` is a ``JointFields`` whose output type has the fields
+    ``names``; the unit's path is the label ``"(a, b)"`` under its prefix.
+    """
+
+    kind = "joint"
+
+    def __init__(self, distribution, names):
+        self.distribution = distribution
+        self.names = tuple(names)
+
+    @property
+    def label(self):
+        return "(" + ", ".join(self.names) + ")"
+
+
+def _register_field(cls, dynamic, static=()):
+    """Field records are pytrees: their distributions and values are traced."""
+    def flatten(rec):
+        children = tuple(
+            _closures.Closure(getattr(rec, n)) if n == "fn" else getattr(rec, n)
+            for n in dynamic
+        )
+        aux = tuple(
+            tuple(v) if isinstance(v, list) else v
+            for v in (getattr(rec, n) for n in static)
+        )
+        return children, aux
+
+    def unflatten(aux, children):
+        rec = object.__new__(cls)
+        for n, v in zip(dynamic, children):
+            rec.__dict__[n] = _closures.unwrap(v)
+        for n, v in zip(static, aux):
+            rec.__dict__[n] = list(v) if n == "on" else v
+        return rec
+
+    jax.tree_util.register_pytree_node(cls, flatten, unflatten)
+
+
+_register_field(NumPyroLeaf, ("distribution",))
+_register_field(CallableLeaf, ("fn",))
+_register_field(ConditionalLeaf, ("fn",), ("on",))
+_register_field(Fixed, ("value",))
+_register_field(Nested, ("distribution",))
+_register_field(Block, ("distribution",))
+_register_field(Joint, ("distribution",), ("names",))
+
+
+def _joint_type(data_type, names):
+    """A parameter dataclass holding the fields ``names`` of ``data_type``."""
+    from ..parameters import parameter, parameter_dataclass
+
+    specs = data_type.field_specs()
+    ns = {"__annotations__": {n: Any for n in names}}
+    for n in names:
+        sp = specs[n]
+        ns[n] = parameter(name=sp.name, latex=sp.latex, index=sp.index,
+                          index_latex=sp.index_latex, support=sp.support)
+    cls = type(f"{data_type.__name__}_" + "_".join(names), (), ns)
+    return parameter_dataclass(cls)
+
+
+@dataclass(eq=False)
+class JointFields(ConditionalDistribution):
+    """
+    ONE draw of several fields from one joint distribution.
+
+    source:
+        A NumPyro distribution over a vector, a callable of the conditions
+        returning one, or an astroinfer distribution whose output has the
+        fields ``names``. A NumPyro vector is unpacked in the order of
+        ``names``; every field must then be a scalar.
+    names:
+        The fields, in packing order.
+    data_type:
+        The generated parameter type with those fields.
+    parameter_type:
+        The conditions a callable source receives.
+    """
+
+    _category = "Joint block"
+
+    source: Any = None
+    names: tuple = ()
+    data_type: Any = None
+    parameter_type: Any = None
+
+    def _numpyro(self, conds):
+        src = self.source
+        if isinstance(src, dist.Distribution):
+            d = src
+        else:
+            d = self._condition_schema().call(src, conds)
+            if not isinstance(d, dist.Distribution):
+                raise TypeError(
+                    f"The joint distribution of {self.names} must be a NumPyro "
+                    f"distribution, got {type(d).__name__}"
+                )
+        n = len(self.names)
+        if tuple(d.batch_shape) != () or tuple(d.event_shape) != (n,):
+            raise ValueError(
+                f"The joint distribution of the fields {self.names} needs an empty "
+                f"batch shape and event shape ({n},), one entry per field in that "
+                f"order; got batch_shape {tuple(d.batch_shape)} and event_shape "
+                f"{tuple(d.event_shape)}"
+            )
+        return d
+
+    def _astroinfer(self):
+        return self.source if isinstance(self.source, ConditionalDistribution) else None
+
+    def sample_single(self, *conds, key, **context):
+        src = self._astroinfer()
+        if src is not None:
+            v = call_sample_single(src.sample_single, src._condition_schema(),
+                                   conds, key, **context)
+            return self._from_source(v)
+        vec = self._numpyro(conds).sample(key)
+        return self.data_type(**{n: vec[i] for i, n in enumerate(self.names)})
+
+    def logpdf_single(self, value, *conds, **context):
+        src = self._astroinfer()
+        if src is not None:
+            args, kwargs = src._condition_schema().arguments(conds)
+            return src.logpdf_single(self._to_source(value), *args, **kwargs, **context)
+        vec = jnp.stack([jnp.asarray(getattr(value, n)) for n in self.names])
+        return self._numpyro(conds).log_prob(vec)
+
+    def _from_source(self, v):
+        get = (lambda n: v[n]) if isinstance(v, Mapping) else (lambda n: getattr(v, n))
+        return self.data_type(**{n: get(n) for n in self.names})
+
+    def _to_source(self, value):
+        out = self.source._output_type()
+        values = {n: getattr(value, n) for n in self.names}
+        return out(**values) if is_parameter_type(out) else values
+
+    def _own_capabilities(self):
+        from .adapters import _transport_kind
+
+        src = self._astroinfer()
+        if src is not None:
+            return set(src.capabilities)
+        caps = {"sample", "logpdf"}
+        if not isinstance(self.source, dist.Distribution) or _transport_kind(self.source):
+            caps.add("transport")
+        return caps
+
+    @property
+    def unit_dim(self):
+        src = self._astroinfer()
+        if src is not None:
+            return src.unit_dim
+        return len(self.names) if "transport" in self.capabilities else None
+
+    def from_unit_single(self, u, *conds, **context):
+        """Given ONE point of the unit cube, return ONE value of the fields."""
+        from .adapters import NumPyroDistribution
+
+        src = self._astroinfer()
+        if src is not None:
+            args, kwargs = src._condition_schema().arguments(conds)
+            return self._from_source(src.from_unit_single(u, *args, **kwargs, **context))
+        vec = NumPyroDistribution(distribution=self._numpyro(conds)).from_unit_single(u)
+        return self.data_type(**{n: vec[i] for i, n in enumerate(self.names)})
 
 
 def conditional(fn: Callable, on) -> ConditionalLeaf:
@@ -338,6 +509,8 @@ class StructuredDistribution(ConditionalDistribution):
     paths from the root.
     """
 
+    _category = "Structured distribution"
+
     density_latex = r"\pi"
 
     def graph(self):
@@ -346,7 +519,7 @@ class StructuredDistribution(ConditionalDistribution):
         return structured_graph(self)
 
     def __init__(self, data_type, fields, *, parameter_type=None, order=None,
-                 check_fixed=True, key=None):
+                 check_fixed=True):
         if not is_parameter_type(data_type):
             raise TypeError(
                 f"data_type must be a parameter dataclass, got {data_type!r}"
@@ -356,10 +529,10 @@ class StructuredDistribution(ConditionalDistribution):
         self.data_type = data_type
         self.parameter_type = parameter_type
         self.check_fixed = bool(check_fixed)
-        self.key = jax.random.key(0) if key is None else key
-        self._supplied = dict(fields)
+        # Tuple keys are stored by their label, so that every dictionary
+        # held here has string keys (JAX sorts them when flattening).
         self._explicit_order = None if order is None else list(order)
-        self.fields = self._make_fields(self._supplied)
+        self.fields = self._make_fields(dict(fields))
         self._adopted = None if parameter_type is not None else self._adopt()
         self._build()
 
@@ -367,12 +540,35 @@ class StructuredDistribution(ConditionalDistribution):
     # Construction
     # ========================================================
 
+    def _all_supplied(self):
+        """The fields as ``distribution`` takes them, read from the records."""
+        out, seen = {}, set()
+        for name, rec in self.fields.items():
+            if isinstance(rec, Joint):
+                if id(rec) not in seen:
+                    seen.add(id(rec))
+                    out[rec.names] = rec.distribution.source
+            elif isinstance(rec, NumPyroLeaf):
+                out[name] = rec.distribution
+            elif isinstance(rec, CallableLeaf):
+                out[name] = rec.fn
+            elif isinstance(rec, ConditionalLeaf):
+                out[name] = rec
+            elif isinstance(rec, Fixed):
+                out[name] = rec.value
+            else:  # Nested, Block
+                out[name] = rec.distribution
+        return out
+
     def _where(self, name):
         return f"{self.data_type.__name__}.{name}"
 
     def _make_fields(self, given):
         T = self.data_type
         names = [f.name for f in dataclass_fields(T)]
+        joints = {k: v for k, v in given.items() if isinstance(k, tuple)}
+        given = {k: v for k, v in given.items() if not isinstance(k, tuple)}
+        joint_records = self._make_joints(joints, given, names)
         unknown = [n for n in given if n not in names]
         if unknown:
             raise TypeError(
@@ -384,6 +580,9 @@ class StructuredDistribution(ConditionalDistribution):
         out = {}
         for f in dataclass_fields(T):
             name, where = f.name, self._where(f.name)
+            if name in joint_records:
+                out[name] = joint_records[name]
+                continue
             if name in given:
                 value = given[name]
             elif f.default is not MISSING:
@@ -395,6 +594,67 @@ class StructuredDistribution(ConditionalDistribution):
                     f"{where}: missing field (give a distribution or a fixed value)"
                 )
             out[name] = self._make_field(value, specs[name], nested.get(name), where)
+        return out
+
+    def _make_joints(self, joints, given, names):
+        """``{field name: Joint}`` for the tuple-keyed entries."""
+        T, nested = self.data_type, self.data_type.nested_types()
+        out = {}
+        for key, value in joints.items():
+            label = "(" + ", ".join(map(str, key)) + ")"
+            where = f"{T.__name__}.{label}"
+            if not key or not all(isinstance(n, str) for n in key):
+                raise TypeError(f"{where}: a joint block is keyed by a tuple of field names")
+            bad = [n for n in key if n not in names]
+            if bad:
+                raise TypeError(f"{where}: unknown field(s) {bad}; {T.__name__} has fields {names}")
+            if len(set(key)) != len(key):
+                raise ValueError(f"{where}: a field is listed twice")
+            for n in key:
+                if n in nested:
+                    raise TypeError(
+                        f"{where}: {n!r} is a nested {nested[n].__name__}; joint "
+                        "blocks hold array fields"
+                    )
+                if n in given or n in out:
+                    raise ValueError(
+                        f"{where}: the field {n!r} already has a distribution; "
+                        "each field is generated once"
+                    )
+            jt = _joint_type(T, key)
+            if isinstance(value, dist.Distribution):
+                ptype = None
+            elif isinstance(value, ConditionalDistribution):
+                src_out = value._output_type()
+                fields = (
+                    {f.name for f in dataclass_fields(src_out)} if is_parameter_type(src_out)
+                    else set(src_out) if isinstance(src_out, Mapping) else None
+                )
+                if fields != set(key):
+                    raise TypeError(
+                        f"{where}: the joint distribution's output must have the "
+                        f"fields {list(key)}, got {getattr(src_out, '__name__', src_out)}"
+                    )
+                ptype = value._condition_type()
+            elif callable(value) and not isinstance(value, type):
+                ptype = self.parameter_type
+            else:
+                raise TypeError(
+                    f"{where}: expected a NumPyro distribution, a callable returning "
+                    f"one, or a distribution over the fields; got {type(value).__name__}"
+                )
+            if isinstance(value, dist.Distribution) or not isinstance(value, ConditionalDistribution):
+                scalar = [n for n in key if T.field_specs()[n].index]
+                if scalar:
+                    raise ValueError(
+                        f"{where}: a NumPyro joint distribution packs scalar fields; "
+                        f"{scalar} have core axes. Give a distribution whose output "
+                        "has these fields instead"
+                    )
+            rec = Joint(JointFields(source=value, names=key, data_type=jt,
+                                    parameter_type=ptype), key)
+            for n in key:
+                out[n] = rec
         return out
 
     def _make_field(self, value, spec, child, where):
@@ -472,9 +732,14 @@ class StructuredDistribution(ConditionalDistribution):
         """``(path, record, owner, chain, spec)`` for every non-nested field."""
         chain = ((prefix, self.data_type),) + chain
         specs = self.data_type.field_specs()
+        seen = set()
         for name, rec in self.fields.items():
             if isinstance(rec, Nested):
                 yield from rec.distribution._walk(prefix + name + ".", chain)
+            elif isinstance(rec, Joint):
+                if id(rec) not in seen:
+                    seen.add(id(rec))
+                    yield prefix + rec.label, rec, self, chain, specs[name]
             else:
                 yield prefix + name, rec, self, chain, specs[name]
 
@@ -483,6 +748,9 @@ class StructuredDistribution(ConditionalDistribution):
         for name, rec in self.fields.items():
             if isinstance(rec, Nested):
                 out += [prefix + name + "." + p for p in rec.distribution.order]
+            elif isinstance(rec, Joint):
+                if prefix + rec.label not in out:
+                    out.append(prefix + rec.label)
             elif rec.random:
                 out.append(prefix + name)
         return out
@@ -504,7 +772,13 @@ class StructuredDistribution(ConditionalDistribution):
                     self._fixed[path] = jnp.asarray(rec.value)
                 provides.update(dict.fromkeys(self._fixed, None))
                 continue
-            if isinstance(rec, Block):
+            if isinstance(rec, Joint):
+                schema = rec.distribution._condition_schema()
+                head = path[: len(path) - len(rec.label)]
+                provides[path] = path
+                provides.update({head + n: path for n in rec.names})
+                index = flat.index(head + rec.names[0])
+            elif isinstance(rec, Block):
                 schema = rec.distribution._condition_schema()
                 out = rec.distribution._output_type()
                 provides[path] = path
@@ -552,6 +826,10 @@ class StructuredDistribution(ConditionalDistribution):
             self._order = self._sorted(self._default_order())
         else:
             self._order = self._check_order(self._explicit_order)
+        # Keep only the static structure of each unit: the records are read
+        # from the current fields (see _unit), so that traced values and new
+        # instances with equal structure compile the same way.
+        self._units = {p: u._replace(record=None, owner=None) for p, u in self._units.items()}
 
     def _sorted(self, order):
         """``order`` with every unit moved after the units it depends on."""
@@ -616,8 +894,8 @@ class StructuredDistribution(ConditionalDistribution):
     def with_order(self, order):
         """A copy drawing the random units in ``order`` (dotted paths)."""
         return StructuredDistribution(
-            self.data_type, self._supplied, parameter_type=self.parameter_type,
-            order=order, check_fixed=self.check_fixed, key=self.key,
+            self.data_type, self._all_supplied(), parameter_type=self.parameter_type,
+            order=order, check_fixed=self.check_fixed,
         )
 
     def given(self, parameter_type):
@@ -627,9 +905,8 @@ class StructuredDistribution(ConditionalDistribution):
         structured children without a condition type of their own get it too.
         """
         return StructuredDistribution(
-            self.data_type, self._supplied, parameter_type=parameter_type,
+            self.data_type, self._all_supplied(), parameter_type=parameter_type,
             order=self._explicit_order, check_fixed=self.check_fixed,
-            key=self.key,
         )
 
     # ========================================================
@@ -677,12 +954,27 @@ class StructuredDistribution(ConditionalDistribution):
         return self._unit(path).index
 
     def _unit(self, path):
+        """The unit at ``path``, with its record read from the current fields
+        (which may hold traced values inside ``ai.map``, ``jit`` or ``grad``)."""
         try:
-            return self._units[path]
+            u = self._units[path]
         except KeyError:
             raise KeyError(
                 f"{path!r} is not a random field of {self.data_type.__name__}"
             ) from None
+        return u._replace(record=self._record_at(path))
+
+    def _record_at(self, path):
+        """The field record at a unit path, found in the current fields."""
+        parts = path.split(".")
+        node = self
+        for part in parts[:-1]:
+            node = node.fields[part].distribution
+        last = parts[-1]
+        if last.startswith("("):
+            first = last[1:-1].split(",")[0].strip()
+            return node.fields[first]
+        return node.fields[last]
 
     def leaf_distribution(self, path, x, conditions=(), *, check=True):
         """
@@ -719,11 +1011,27 @@ class StructuredDistribution(ConditionalDistribution):
         A block's parameter-object value also adds its leaves at their
         dotted paths, as during ``sample_single``.
         """
-        if isinstance(self._unit(path).record, Block):
+        rec = self._unit(path).record
+        if isinstance(rec, Joint):
+            head = path[: len(path) - len(rec.label)]
+            for n in rec.names:
+                x[head + n] = getattr(value, n)
+        elif isinstance(rec, Block):
             x.update(_flat_or_value(path, value))
         else:
             x[path] = value
         return x
+
+    def unit_value(self, value, path):
+        """The value of the unit at ``path`` within a ``data_type`` object.
+
+        For a joint block this collects its fields into the joint type.
+        """
+        rec = self._unit(path).record
+        if isinstance(rec, Joint):
+            head = path[: len(path) - len(rec.label)]
+            return rec.distribution.data_type(**{n: value[head + n] for n in rec.names})
+        return value[path]
 
     def block_conditions(self, path, conditions=()):
         """The conditions of the block at ``path``, in its schema order."""
@@ -746,10 +1054,17 @@ class StructuredDistribution(ConditionalDistribution):
         """
         out = {}
         for path in self.random_paths():
-            u = self._units[path]
+            u = self._unit(path)
             rec = u.record
             if isinstance(rec, NumPyroLeaf):
                 out[path] = rec.distribution.support
+            elif isinstance(rec, Joint):
+                head = path[: len(path) - len(rec.label)]
+                for n in rec.names:
+                    spec = self.data_type.flat_field_specs()[head + n]
+                    out[head + n] = _event_support(
+                        spec.support or constraints.real, len(spec.index)
+                    )
             elif not isinstance(rec, Block):
                 out[path] = _event_support(
                     u.spec.support or constraints.real, len(u.spec.index)
@@ -840,7 +1155,7 @@ class StructuredDistribution(ConditionalDistribution):
         conds = self._conditions(args, kwargs)
         x = dict(self._fixed)
         for path in self._order:
-            u = self._units[path]
+            u = self._unit(path)
             k = jax.random.fold_in(key, u.index)
             if isinstance(u.record, Block):
                 value = _block_call(
@@ -858,8 +1173,8 @@ class StructuredDistribution(ConditionalDistribution):
         x = dict(self._fixed)
         total = 0.0
         for path in self._order:
-            u = self._units[path]
-            v = value[path]
+            u = self._unit(path)
+            v = self.unit_value(value, path)
             if isinstance(u.record, Block):
                 total = total + _block_call(
                     u.record.distribution, self._block_conditions(u, conds),
@@ -870,6 +1185,89 @@ class StructuredDistribution(ConditionalDistribution):
             self.update_values(x, path, v)
         ok = self._fixed_ok(value, "")
         return total if ok is True else jnp.where(ok, total, -jnp.inf)
+
+    # ========================================================
+    # Transport
+    # ========================================================
+
+    def _unit_dims(self):
+        """``{path: uniform coordinates}`` per random unit in draw order, or None
+        when some unit has no transport or its size is not known in advance."""
+        from .adapters import NumPyroDistribution, _transport_kind
+
+        out = {}
+        for path in self._order:
+            u = self._unit(path)
+            rec = u.record
+            if isinstance(rec, Block):
+                d = rec.distribution
+                n = d.unit_dim if "transport" in d.capabilities else None
+            elif isinstance(rec, NumPyroLeaf):
+                n = (NumPyroDistribution(distribution=rec.distribution).unit_dim
+                     if _transport_kind(rec.distribution) else None)
+            else:
+                # A function field: one coordinate for a scalar field. Its
+                # distribution must have an inverse CDF, checked when used.
+                n = None if u.spec.index else 1
+            if n is None:
+                return None
+            out[path] = n
+        return out
+
+    @property
+    def unit_dim(self):
+        dims = self._unit_dims()
+        return None if dims is None else sum(dims.values())
+
+    def _own_capabilities(self):
+        caps = super()._own_capabilities()
+        if self._unit_dims() is None:
+            caps.discard("transport")
+        return caps
+
+    def _capability_reason(self, capability):
+        if capability == "transport":
+            return (
+                "has a field without a known transport: a field with core axes "
+                "given by a function, a NumPyro distribution without an inverse "
+                "CDF, or a block without transport."
+            )
+        return None
+
+    def from_unit_single(self, u, *args, **kwargs):
+        """
+        Given ONE point of the unit cube and ONE set of conditions, return ONE
+        value: each random unit, in draw order, maps its own coordinates
+        through its inverse CDF given the units before it.
+        """
+        from .adapters import NumPyroDistribution
+
+        self._check_resolved()
+        dims = self._unit_dims()
+        conds = self._conditions(args, kwargs)
+        x = dict(self._fixed)
+        k = 0
+        for path in self._order:
+            n = dims[path]
+            piece = u[k:k + n]
+            k += n
+            unit = self._unit(path)
+            if isinstance(unit.record, Block):
+                value = _block_call(
+                    unit.record.distribution, self._block_conditions(unit, conds),
+                    "from_unit_single", piece,
+                )
+            else:
+                d = self._leaf(unit, x, conds)
+                nd = NumPyroDistribution(distribution=d)
+                if "transport" not in nd.capabilities:
+                    raise TypeError(
+                        f"{self._where(path)}: {type(d).__name__} has no inverse CDF, "
+                        "so the field has no transport"
+                    )
+                value = nd.from_unit_single(piece)
+            self.update_values(x, path, value)
+        return self.assemble(x)
 
     def _fixed_ok(self, value, prefix):
         ok = True
@@ -917,15 +1315,32 @@ class StructuredDistribution(ConditionalDistribution):
             path = prefix + name
             if isinstance(rec, Nested):
                 key = min((pos[p] for p in pos if p.startswith(path + ".")), default=inf)
+            elif isinstance(rec, Joint):
+                key = pos.get(prefix + rec.label, inf)
             else:
                 key = pos.get(path, inf)
             items.append((key, i, name, rec))
 
         out = []
+        shown = set()
         for _, _, name, rec in sorted(items, key=lambda t: t[:2]):
             path, sym = prefix + name, self._symbol(name)
             title = self.data_type.field_specs()[name].name or name
-            if isinstance(rec, NumPyroLeaf):
+            if isinstance(rec, Joint):
+                if id(rec) in shown:
+                    continue
+                shown.add(id(rec))
+                syms = r"\left(" + ", ".join(self._symbol(n) for n in rec.names) + r"\right)"
+                src = rec.distribution.source
+                if isinstance(src, dist.Distribution):
+                    rhs = format_distribution(src)
+                elif isinstance(src, ConditionalDistribution):
+                    rhs = src._display_math()
+                else:
+                    given = r"\mid " + cond_tex if cond_tex else ""
+                    rhs = rf"p\!\left({syms}{given}\right)"
+                out.append((syms + r" \sim " + rhs, None))
+            elif isinstance(rec, NumPyroLeaf):
                 out.append((sym + r" \sim " + format_distribution(rec.distribution), None))
             elif isinstance(rec, CallableLeaf):
                 given = r"\mid " + cond_tex if cond_tex else ""
@@ -1082,7 +1497,7 @@ def format_distribution(d) -> str:
 # The factory on every parameter dataclass
 # ============================================================
 
-def _distribution(cls, **fields):
+def _distribution(cls, *blocks, **fields):
     """
     A ``StructuredDistribution`` over this parameter type.
 
@@ -1092,8 +1507,20 @@ def _distribution(cls, **fields):
     Fields with dataclass defaults may be left out and are then fixed. Use
     ``.given(type)`` to set the condition type and ``.with_order([...])`` to
     set the draw order.
+
+    A mapping given positionally may also key a joint block by a tuple of
+    field names, ``{("x", "y"): dist.MultivariateNormal(mu, cov)}``: the
+    fields are drawn together, unpacked in the tuple's order.
     """
-    return StructuredDistribution(cls, fields)
+    merged = {}
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            raise TypeError("Positional arguments of .distribution must be mappings")
+        merged.update(block)
+    clash = sorted(set(merged) & set(fields), key=str)
+    if clash:
+        raise ValueError(f"Fields given twice: {clash}")
+    return StructuredDistribution(cls, {**merged, **fields})
 
 
 Parameters.distribution = classmethod(_distribution)

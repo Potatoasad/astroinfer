@@ -33,6 +33,21 @@ Methods and properties of every parameter object:
 | `cls.distribution(**fields)` | A `StructuredDistribution` over the type, given field by field. |
 | `name`, `latex` | Display name and symbol. |
 
+## Named axes (`astroinfer`)
+
+| name | summary |
+|---|---|
+| `NamedArray(values, axes=())` | A JAX array whose leading axes have names. It works with `jnp`, NumPyro, `jit` and `grad` (returning plain arrays), indexes and reduces by position or by name (`x["event", 0]`, `x.isel(event=0)`, `x.sum("event")`), and aligns by name with other named arrays. |
+| `Axis(name, latex=None)` | An axis name with an optional index symbol for displays; a plain string works wherever an axis is expected. |
+| `map(fn, *args, **kwargs)` | Applies a function written for ONE object over the aligned named batch axes of its arguments. |
+| `with_axes(obj, names)` | Names (or, with None, unnames) the batch axes of an object. |
+| `stack(objects, axis=None)`, `concatenate(objects, axis)` | Stack along a new axis (named `item` automatically if not given); join along an existing one. |
+| `contract(A, B, over)`, `log_contract(log_A, log_B, over)` | Sum of products, or log-sum-exp of sums, over named axes. |
+| `AxisLayout`, `AxisError` | Ordered axis names and sizes; the error for misaligned axes. |
+
+Parameter objects take `batch_axes=` and have `batch_axes`, `batch_sizes`, `isel(**axes)`,
+`rename_axes(**names)`, `transpose_axes(*names)`, `stack_axes(axes, axis)` and `field(path)`.
+
 ## Distributions (`astroinfer`)
 
 | name | summary |
@@ -52,6 +67,28 @@ Methods and properties of every parameter object:
 | `mixture(components, weights=None, logits=None, parameter_type=None, *, support=None)` | Mixture over one output type, with fixed or condition-dependent weights; returns a `MixtureDistribution`. |
 | `StructuredDistribution.as_generative(hyperparameter_type=None, external=(), *, conditioned_on=None)` | The distribution on the generative backend, as a `StructuredGenerativePopulation`; also defined on a `MixtureDistribution` of structured distributions. Raises one error listing every field that cannot be converted. |
 | `ConditionalDistribution.graph()` | The distribution as a `Graph`: conditions and outputs, or for a structured distribution its fields, field dependencies and fixed values, or for a mixture its weights and components. Runs nothing. |
+
+## Measures, rules and integration (`astroinfer`)
+
+| name | summary |
+|---|---|
+| `Measure`, `Distribution` | Base classes: any measure; a distribution without conditions. `capabilities` lists `sample`, `logpdf`, `transport`. |
+| `mixture(components, weights=..., axis="component")` | A mixture consuming its component axis; components listed or batched along the axis. |
+| `product(outer, kernel, combine=..., split=None, on=None, rule=None, key=None, share_over=())` | A `ProductMeasure` mu(dx) K(dy given x); with `rule`, the numerical product over a discrete outer measure. |
+| `as_distribution(d)` | A NumPyro distribution as an astroinfer distribution. |
+| `DiscreteMeasure(points, log_weights, integration_axes)` | Weighted points; `from_samples`, `reweight`, `normalize`, `log_mass`, `integrate`, `log_integrate`, `sample`, `diagnostics`. |
+| `DiscretizationRule`, `MonteCarlo`, `Sobol`, `Quadrature`, `Importance`, `Stratified` | Rules turning ONE distribution into ONE discrete measure (`discretize_single`). |
+| `discretize(p, rule=..., key=None, share_over=())` | Applies a rule over the batch axes of a distribution; `share_over` names axes along which the base randomness is shared. `Sobol` and `Quadrature` stratify mixtures by themselves. |
+| `integrate(f, over=..., rule=None, key=None)`, `log_integrate(log_f, over=..., ...)` | Integrals over a discrete measure, or a distribution with a rule. |
+| `MarginalizationRule`, `Marginal`, `marginalize(log_f, over=..., rule=...)` | Rules receiving the integrand; the log integral and the normalized posterior. |
+| `GaussianQuadratic()` | Exact integral of a quadratic log integrand against a Gaussian. |
+| `gaussian_affine(p)`, `Gaussian` | The affine form x = m + F z of a Gaussian; a typed Gaussian distribution. |
+| `LogDensity`, `log_density(p)`, `log_overlap(p, q, rule=...)`, `MixtureOverlap(component_rule)` | Overlap integrals of densities. |
+| `SeedBank` | Reusable base points for `from_unit`. |
+| `CapabilityError` | Raised when an operation needs a capability that some part of a composition lacks. |
+
+`astroinfer.numerics` also has `TruncatedGaussian`, `TruncatedGaussianOverlap` and
+`truncated_gaussian_product`.
 
 ## Measurement (`astroinfer`)
 
@@ -75,7 +112,8 @@ Methods and properties of every parameter object:
 | name | summary |
 |---|---|
 | `sample(name, distribution, *conditions, obs=None, marginalize=False, **conditions)` | Sample sites for one object inside a NumPyro model: one site for a NumPyro distribution, one per random field (`name.<path>`) for a structured distribution, one joint site for any other conditional distribution. Returns the value. With `marginalize=True`, no site: the value is integrated out at the observed site that uses it (see below). |
-| `factor(name, value)` | Add `value` to the model's log density, through `numpyro.factor`. |
+| `factor(name, value)` | Add `value` to the model's log density, through `numpyro.factor`. A `NamedArray` must have no named axes left, or only axes named after the plates around it. |
+| `reconstruct(name, distribution)` | Register the posterior of an integrated-out value; `infer` draws it at every retained draw. |
 | `infer(model, *args, method="nuts", seed=None, **kwargs)` | Sample the posterior of a model written with `sample` and return a `PosteriorData` with one `theta` field per root; `run_mcmc` settings among `kwargs` go to the runner. |
 | `model_graph(model, *args, expand=False, **kwargs)` | The DAG of a model function as a `Graph`, from one trace: one node per object drawn with `sample` (one per site with `expand=True`), plates as groups, observed sites and factors marked. |
 | `Graph` | Nodes, edges and groups of a DAG; draws itself as SVG in notebooks. `to_svg()`, `to_dot()` (graphviz DOT source), `to_graphviz()` (needs graphviz). |
@@ -104,6 +142,7 @@ See [Integrating values out of a model](user-guide/marginalization.md).
 |---|---|
 | `PosteriorData(theta, sample_stats={}, extras={}, metadata={}, observed_data=None, local=None, sample_dims=None)` | Posterior draws, per-draw statistics, run metadata and observed data. |
 | `sample_dims`, `sizes`, `batch_shape`, `num_samples` | Names and lengths of the sample axes, e.g. `("chain", "draw")`. |
+| `named_theta` | Theta with the sample dims (and plates) as named batch axes, for posterior prediction by name. |
 | `parameter_type`, `variable_names` | Parameter type, and the exportable column names. |
 | `local`, `local_dims` | Joint population inference only: every source's parameters, with an `observation` axis after the sample axes. |
 | `posterior["column"]`, `posterior[i]`, `posterior[:, s]`, `isel(**by_name)` | A column, or a subset of the draws indexed by position or by sample dim. |
@@ -178,6 +217,8 @@ See [Integrating values out of a model](user-guide/marginalization.md).
 | `Catalog.eventnames`, `posteriors`, `len(catalog)`, `name in catalog`, `catalog[name]` | Access events. |
 | `Catalog.source_key(eventname)` | Hash of an event's posterior. |
 | `Catalog.dataproduct(*, representation="raw", N=None, seed=None, eventnames=None, allow_stale=False)` | Arrays for a population analysis, events first. |
+| `Catalog.measure(*, representation="raw", target, N=None, seed=None, eventnames=None, allow_stale=False, axis="event", **options)` | The events as a batch of measures along `event`, from each fit's `measure_single`. |
+| `BaseFit.measure_single(source, *, target, N=None, seed=0, **options)`, `BaseFit.targets`, `BaseFit.stack_measures(measures, axis)` | One event's mathematical export, the targets a fit supports, and event stacking with zero-weight padding. |
 | `Catalog.register_representation(name, fitter, *, overwrite=False)`, `remove_representation(name)` | Attach or remove a representation. |
 | `Catalog.fit(name, eventnames=None, *, refit=False, errors="raise")` | Fit missing and stale events. |
 | `Catalog.missing(name)`, `stale(name)`, `is_stale(eventname, name)` | Which fits need to be made. |
@@ -189,6 +230,12 @@ See [Integrating values out of a model](user-guide/marginalization.md).
 | `register(fitter_cls=None, *, overwrite=False)` | Decorator that records a fitter's `kind` so `Catalog.load` can rebuild it. |
 | `config_hash(value)` | Stable hash of a JSON-serialisable value. |
 | `available_kinds()`, `get_fitter_class(kind)` | Look up registered representation kinds. |
+
+## Plots (`astroinfer`)
+
+| name | summary |
+|---|---|
+| `corner_plot(objects, labels=None, *, fields=None, colors=None, bins=30, max_points=4000, size=1.9, seed=0)` | A corner plot of one parameter object or a list of them; batch axes are flattened into points, an object without batch axes is one point. Needs matplotlib (the `plot` extra). |
 
 ## Displays (`astroinfer`, `astroinfer.display`)
 

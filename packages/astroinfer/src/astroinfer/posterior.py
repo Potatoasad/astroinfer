@@ -129,6 +129,34 @@ def _summary_rows(name, values, chained, prob, expand):
     })]
 
 
+
+
+class NamedFields:
+    """Named views of a posterior's roots, by attribute or item: ``f.mu``, ``f["mu"]``."""
+
+    def __init__(self, fields):
+        self._fields = dict(fields)
+
+    def __getattr__(self, name):
+        try:
+            return self.__dict__["_fields"][name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __getitem__(self, name):
+        return self._fields[name]
+
+    def keys(self):
+        return self._fields.keys()
+
+    def __repr__(self):
+        parts = []
+        for k, v in self._fields.items():
+            lay = getattr(v, "batch_sizes", None) if not hasattr(v, "sizes") else v.sizes
+            parts.append(f"{k}={type(v).__name__}{lay}")
+        return "NamedFields(" + ", ".join(parts) + ")"
+
+
 @dataclass(repr=False)
 class PosteriorData[P: Parameters](RichDisplay):
     """
@@ -237,6 +265,43 @@ class PosteriorData[P: Parameters](RichDisplay):
     def sizes(self) -> dict[str, int]:
         """``{sample dim: length}``, e.g. ``{"chain": 4, "draw": 1000}``."""
         return dict(zip(self.sample_dims, self.batch_shape))
+
+    @property
+    def named_theta(self):
+        """
+        ``theta`` with named batch axes: the ``sample_dims`` (``chain``,
+        ``draw``), followed by any plate axes.
+
+        For a posterior from ``ai.infer``, whose theta has one field per root,
+        this is a ``NamedFields`` with one named object per root. A root
+        sampled inside plates is returned with its own type and the plates as
+        named batch axes, so it can be passed back to distributions:
+        ``measurement.sample(posterior.named_theta.star, key=0)``. Plain array
+        roots become NamedArrays. Other posteriors give theta itself with the
+        sample dims as batch axes.
+        """
+        from .axes import NamedArray, with_axes
+
+        from .axes import Axis
+        dims = tuple(Axis.auto(d) for d in self.sample_dims)
+        theta = self.theta
+        if not getattr(type(theta), "_ai_roots", False):
+            lay = theta._ai_layout()
+            return theta if lay is not None and lay.ndim else with_axes(theta, dims)
+        out = {}
+        for name, spec in type(theta).field_specs().items():
+            v = getattr(theta, name)
+            if isinstance(v, Parameters):
+                origin = getattr(type(v), "_ai_origin", None)
+                names = dims
+                if origin is not None:
+                    cls, axes = origin
+                    v = cls.from_dict(v.to_flat_dict())
+                    names = dims + tuple(axes)
+                out[name] = with_axes(v, names)
+            else:
+                out[name] = NamedArray(v, dims + tuple(spec.index))
+        return NamedFields(out)
 
     @property
     def num_samples(self) -> int:

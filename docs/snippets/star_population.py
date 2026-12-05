@@ -6,24 +6,13 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
-import matplotlib.pyplot as plt
 import numpyro.distributions as dist
 from numpyro.distributions import constraints
 
+import astroinfer as ai
 from astroinfer import MeasurementProcess, parameter, parameter_dataclass
-from astroinfer.generative import (
-    GenerativeModel, TruncatedNormal, Uniform, product)
 
 jax.config.update("jax_enable_x64", True)
-# --- population
-population = GenerativeModel(
-    product([
-        TruncatedNormal("log_L", mu="mu_L", sigma="sigma_L",
-                        a=-3.0, b=5.0),
-        Uniform("distance", 0.5, 2.0),
-    ]),
-    order=["log_L", "distance"],
-)
 # --- theta
 @parameter_dataclass(name="Star", latex=r"\theta")
 class Star:
@@ -38,6 +27,19 @@ class StarObservation:
                                 latex=r"\log_{10}\hat F")
     parallax: float = parameter(name="Measured parallax [mas]",
                                 latex=r"\hat\varpi")
+# --- population
+@parameter_dataclass(name="Hyperparameters", latex=r"\Lambda")
+class Hyper:
+    mu_L: float = parameter(name="Mean log luminosity", latex=r"\mu_L")
+    sigma_L: float = parameter(name="Spread of log luminosity",
+                               latex=r"\sigma_L")
+
+
+population = Star.distribution(
+    log_L=lambda L: dist.TruncatedNormal(L.mu_L, L.sigma_L,
+                                         low=-3.0, high=5.0),
+    distance=dist.Uniform(0.5, 2.0),
+).given(Hyper)
 # --- measurement
 @dataclass
 class Telescope(MeasurementProcess):

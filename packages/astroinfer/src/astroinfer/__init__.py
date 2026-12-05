@@ -3,6 +3,7 @@
 Layout (each layer only imports the ones above it):
 
     display       HTML / LaTeX rendering for notebooks (RichDisplay)
+    axes          named batch axes: AxisLayout, NamedArray, alignment, map
     parameters    @parameter_dataclass: batched JAX pytrees for theta and d
     latent        LatentSpace: per-field bijections to the real line
     distributions ConditionalDistribution: p(x | c) from unbatched sample/logpdf
@@ -16,18 +17,27 @@ Layout (each layer only imports the ones above it):
     representations  Fit/Fitter protocol, registry, the built-in raw representation
     catalog       Catalog of per-event posteriors and their representations
     detection     detection triggers P(detected | d) and injection tables
+    plotting      corner_plot of parameter objects (needs matplotlib)
+    numerics      DiscreteMeasure, discretization rules, integrate, log_integrate
 """
 from . import detection, generative, marginal, representations
+from .axes import Axis, AxisError, AxisLayout, NamedArray, concatenate, map, stack, with_axes
 from .catalog import Catalog
 from .display import RichDisplay
 from .graph import Graph, model_graph
 from .distributions import (
     BoundConditionalDistribution,
+    CapabilityError,
     ConditionalDistribution,
+    Distribution,
+    Measure,
     MixtureDistribution,
     ProductDistribution,
+    ProductMeasure,
+    as_distribution,
     StructuredDistribution,
     conditional,
+    conditional_distribution,
     mixture,
     product,
 )
@@ -42,7 +52,7 @@ from .inference import (
     run_sampler,
 )
 from .measurement import MeasurementProcess, Proposal
-from .modeling import factor, infer, sample
+from .modeling import factor, infer, reconstruct, sample
 from .parameters import (
     Parameters,
     ParameterSpec,
@@ -51,20 +61,85 @@ from .parameters import (
     parameter,
     parameter_dataclass,
 )
+from .numerics import (
+    Gaussian,
+    GaussianQuadratic,
+    LogDensity,
+    Marginal,
+    MarginalizationRule,
+    MixtureOverlap,
+    contract,
+    gaussian_affine,
+    log_contract,
+    log_density,
+    log_overlap,
+    marginalize,
+    DiscreteMeasure,
+    DiscretizationRule,
+    Importance,
+    MonteCarlo,
+    Quadrature,
+    SeedBank,
+    Sobol,
+    Stratified,
+    discretize,
+    integrate,
+    log_integrate,
+)
+from .plotting import corner_plot
 from .population import PopulationModel
 from .posterior import PosteriorData
-from .representations import RawFit, RawSamples, register
+from .representations import BaseFit, BaseFitter, RawFit, RawSamples, register
 
 __all__ = [
+    "Axis",
+    "AxisError",
+    "AxisLayout",
+    "NamedArray",
+    "concatenate",
+    "map",
+    "stack",
+    "with_axes",
     "Graph",
+    "corner_plot",
     "model_graph",
     "factor",
     "infer",
+    "reconstruct",
     "sample",
+    "CapabilityError",
+    "Gaussian",
+    "GaussianQuadratic",
+    "LogDensity",
+    "Marginal",
+    "MarginalizationRule",
+    "MixtureOverlap",
+    "contract",
+    "gaussian_affine",
+    "log_contract",
+    "log_density",
+    "log_overlap",
+    "marginalize",
+    "DiscreteMeasure",
+    "DiscretizationRule",
+    "Importance",
+    "MonteCarlo",
+    "Quadrature",
+    "SeedBank",
+    "Sobol",
+    "Stratified",
+    "discretize",
+    "integrate",
+    "log_integrate",
+    "Distribution",
+    "Measure",
     "MixtureDistribution",
     "ProductDistribution",
+    "ProductMeasure",
+    "as_distribution",
     "StructuredDistribution",
     "conditional",
+    "conditional_distribution",
     "mixture",
     "product",
     "BoundConditionalDistribution",
@@ -80,6 +155,8 @@ __all__ = [
     "PopulationModel",
     "PosteriorData",
     "Proposal",
+    "BaseFit",
+    "BaseFitter",
     "RawFit",
     "RawSamples",
     "RichDisplay",

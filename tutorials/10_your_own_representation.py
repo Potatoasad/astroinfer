@@ -38,8 +38,7 @@ with app.setup:
     GAUSS_DIR = TUTORIAL_DIR / "data" / "star_catalog_gauss"        # written here
 
     R_MIN, R_MAX = 0.5, 2.0
-    LABELS = dict(log_L=r"$\log_{10} L$", distance=r"$r$ [kpc]",
-                  mu_L=r"$\mu_L$", sigma_L=r"$\sigma_L$")
+    LABELS = dict(mu_L=r"$\mu_L$", sigma_L=r"$\sigma_L$")
 
 
 
@@ -56,8 +55,8 @@ def _():
 
     Besides the built-in `raw` representation, a catalog can carry any number of named
     representations. It fits them, notices when a fit is out of date, stacks the fits into data
-    products, and saves and loads them, all without knowing what kind of representation it is
-    handling. Your classes only have to follow a small protocol. In this notebook we write a
+    products or batches of measures, and saves and loads them, all without knowing what kind of
+    representation it is handling. Your classes only have to follow a small protocol. In this notebook we write a
     moment-matched Gaussian representation.
     """)
     return
@@ -85,12 +84,15 @@ def _():
     |---|---|
     | `fit_key` | the key it was made with |
     | `dataproduct(*, N, seed, **options)` | this event's arrays, e.g. `{"mean": (D,), "cov": (D, D)}` |
+    | `targets` (class attribute, optional) | the targets `measure_single` supports, e.g. `("posterior",)` |
+    | `measure_single(source, *, target, N, seed, **options)` (optional) | this event as one measure |
     | `save(directory)` / `load(directory, ctx)` | write / rebuild yourself in a folder you own |
     | `stack(products)` (optional) | combine events into `(E, ...)` arrays; the default stacks equal shapes |
 
     A fit is *stale* when `fit.fit_key != fitter.fit_key(event, source_key)`. Since `source_key` is
     the hash of the posterior (notebook 9), a fit becomes stale when you change one of its settings
-    or replace the posterior. Changing a data-product option does not make it stale.
+    or replace the posterior. Changing an export option, one that `dataproduct_options` returns,
+    does not make it stale.
     """), kind="info")
     return
 
@@ -214,6 +216,12 @@ def _():
     product is $\mu$, $\Sigma$ and `N` draws from the Gaussian, which are useful for plotting. It
     saves itself as one small JSON file. Because it has a `_display_body`, it gets a rich display,
     including inside the catalog's display.
+
+    `measure_single` describes the event as a measure. The fit supports one target, `"posterior"`,
+    for which it returns `N` draws from the Gaussian with equal weights, as a `DiscreteMeasure`
+    over the posterior's parameter type. `ai.Gaussian.from_affine` builds the Gaussian from a
+    typed mean and a Cholesky factor of $\Sigma$, and `ai.discretize` with an `ai.MonteCarlo` rule
+    draws the points. Any other target goes to `BaseFit.measure_single`, which rejects it.
     """)
     return
 
@@ -236,6 +244,21 @@ class GaussianFit(BaseFit):
         draws = np.random.default_rng(seed).multivariate_normal(self.mean, self.cov, size=N)
         return {"mean": jnp.asarray(self.mean), "cov": jnp.asarray(self.cov),
                 **{c: jnp.asarray(draws[:, i]) for i, c in enumerate(self.columns)}}
+
+    targets = ("posterior",)
+
+    def measure_single(self, source, *, target, N=None, seed=0, **options):
+        """Given ONE fit and its source posterior, return N draws from the Gaussian as ONE
+        equal-weight measure over the posterior's parameter type."""
+        if target not in self.targets:
+            return super().measure_single(source, target=target)
+        point_type = source.parameter_type
+        if tuple(self.columns) != tuple(point_type.flat_field_specs()):
+            raise ValueError(f"the columns {self.columns} are not the fields of {point_type.__name__}")
+        mean = point_type(**dict(zip(self.columns, self.mean)))
+        gaussian = ai.Gaussian.from_affine(mean, np.linalg.cholesky(self.cov), point_type)
+        rule = ai.MonteCarlo(N=500 if N is None else N)
+        return ai.discretize(gaussian, rule=rule, key=seed)
 
     def save(self, directory):
         ai.io.write_json(directory / "gaussian.json", {
@@ -371,11 +394,9 @@ def _(catalog, event, first_fit):
     _ = first_fit
     _fit = catalog.get_fit(event.value, "gauss")
     _posterior = catalog[event.value]
-    _fig, _ = style.corner(
-        [_posterior.variables(_fit.columns), _fit.dataproduct(N=1500, seed=0)], _fit.columns,
-        labels=[LABELS[c] for c in _fit.columns], colors=[style.POSTERIOR, style.EXTRA],
-        truths=_posterior.metadata["truth"], ranges=dict(distance=(0.3, 2.4)),
-        names=["posterior draws", "Gaussian fit"])
+    _gaussian = _fit.measure_single(_posterior, target="posterior", N=1500, seed=0)
+    _fig = ai.corner_plot([_posterior.theta, _gaussian.points, Star(**_posterior.metadata["truth"])],
+                          labels=["posterior draws", "Gaussian fit", "truth"])
     mo.vstack([_fit, _fig])
     return
 
@@ -408,6 +429,46 @@ def _(catalog, first_fit):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
+    `catalog.measure(representation="gauss", target="posterior")` does the same with
+    `measure_single`. It takes `N` from the fitter's `dataproduct_options` and stacks the measures
+    along an `event` axis:
+    """)
+    return
+
+
+@app.cell
+def _(catalog, first_fit):
+    _ = first_fit
+    gauss_events = catalog.measure(representation="gauss", target="posterior")
+    gauss_events
+    return (gauss_events,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The axes table of the display lists the `event` axis, with one entry per event, which
+    integration keeps, and `node`, with 500 points per event, which integration sums over.
+    500 is the fitter's `N`. The points of the first three events, with the true values of those
+    stars:
+    """)
+    return
+
+
+@app.cell
+def _(catalog, gauss_events):
+    _names = catalog.eventnames[:3]
+    ai.corner_plot(
+        [gauss_events.points[_i] for _i in range(3)]
+        + [Star(**catalog[_name].metadata["truth"]) for _name in _names],
+        labels=[f"Gaussian, {_name}" for _name in _names] + [f"truth, {_name}" for _name in _names],
+        colors=["C0", "C1", "C2"] * 2)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
     ## Stale fits
 
     The cell below makes four changes in a row and calls `catalog.stale("gauss")` after each one to
@@ -417,14 +478,16 @@ def _():
 
 
 @app.cell
-def _(catalog, first_fit, pe_priors, telescope):
-    _ = first_fit
+def _(catalog, gauss_events, pe_priors, telescope):
     _fitter = catalog.fitter("gauss")
     _e = catalog.eventnames
     _rows = []
 
-    _fitter.N = 200                                       # 1. data-product option
-    _rows.append(("set `N = 200` (data product only)", catalog.stale("gauss")))
+    _fitter.N = 200                                       # 1. export option
+    _rows.append(("set `N = 200` (export only)", catalog.stale("gauss")))
+    _points = {"before": gauss_events.integration_layout.sizes["node"],
+               "after": catalog.measure(representation="gauss", target="posterior")
+               .integration_layout.sizes["node"]}
 
     _fitter.overrides[_e[2]] = {"inflate": 2.0}           # 2. one event's fit setting
     _rows.append((f"override `inflate = 2` for `{_e[2]}`", catalog.stale("gauss")))
@@ -443,7 +506,9 @@ def _(catalog, first_fit, pe_priors, telescope):
     mo.vstack([
         mo.md("| change | `catalog.stale('gauss')` |\n|---|---|\n"
               + "\n".join(f"| {c} | `{s}` |" for c, s in _rows)),
-        mo.md(f"The refit only touched {_refit}. Here is the catalog just before that refit "
+        mo.md(f"Setting `N = 200` changed the export, from {_points['before']} to "
+              f"{_points['after']} points per event, without making any fit stale. "
+              f"The refit only touched {_refit}. Here is the catalog before that refit "
               "(expand *Events*):"),
         _snapshot,
     ])
@@ -507,17 +572,24 @@ def _():
     mo.md(r"""
     ## The cost of compression
 
-    With a Gaussian for each event, the evidence of an event becomes an average of its Gaussian
-    over draws from the population, $\theta_k\sim p(\theta\mid\Lambda)$:
+    With a Gaussian for each event, the evidence of an event becomes an average of the population
+    density over draws from its Gaussian, $\theta_{ij}\sim\mathcal N(\mu_i,\Sigma_i)$:
 
     $$
     Z_i(\Lambda)\;\propto\;\int \frac{\mathcal N(\theta;\mu_i,\Sigma_i)}{\pi(\theta)}\,p(\theta\mid\Lambda)\,d\theta
-    \;\approx\;\frac{1}{M}\sum_{k=1}^{M}\frac{\mathcal N(\theta_k;\mu_i,\Sigma_i)}{\pi(\theta_k)}.
+    \;\approx\;\frac{1}{N}\sum_{j=1}^{N}\frac{p(\theta_{ij}\mid\Lambda)}{\pi(\theta_{ij})}.
     $$
 
-    The PE prior $\pi$ is flat here, so it only contributes a constant. Below we evaluate the
-    hyperparameter likelihood on a grid and compare it with the raw-draws estimator from
-    notebook 9. Both include the selection term, with the same injections as notebook 7.
+    This is the raw-draws estimator of notebook 9 with the posterior draws replaced by draws from
+    the Gaussian. The PE prior $\pi$ is flat here, so it only contributes a constant, and the
+    Gaussian's `"posterior"` measure can stand in for a likelihood measure. One function then gives
+    both hyperparameter likelihoods: it integrates the population density against
+    `catalog.measure(target="likelihood")` for the raw draws, and against
+    `catalog.measure(representation="gauss", target="posterior", N=4000)` for the Gaussians. Both
+    include the selection term, with the same injections as notebook 7.
+
+    We evaluate both on a grid of $(\mu_L, \sigma_L)$. `jax.vmap` computes one row of the grid,
+    and `jax.lax.map` computes the rows one after another, which keeps the memory small.
     """)
     return
 
@@ -536,39 +608,33 @@ def _(pop_model, telescope, trigger):
 @app.cell
 def _(catalog, inj_found, log_g, pop_model, staleness_done):
     _ = staleness_done
-    COLUMNS = ["log_L", "distance"]
-    raw = catalog.dataproduct(N=1000)
-    gauss = catalog.dataproduct(representation="gauss")
-    E = raw["prior"].shape[0]
-    M = 4000
+    exports = {
+        "raw draws": catalog.measure(target="likelihood", N=1000),
+        "Gaussian": catalog.measure(representation="gauss", target="posterior", N=4000),
+    }
+    E = len(catalog)
 
     def log_alpha(Lambda):
         log_r = pop_model.log_prob(inj_found, Lambda) - log_g
         return jax.scipy.special.logsumexp(log_r) - jnp.log(50000)
 
-    def raw_loglike(Lambda):
-        log_w = pop_model.log_prob(raw, Lambda) - jnp.log(raw["prior"])                  # (E, N)
-        log_z = jax.scipy.special.logsumexp(log_w, axis=-1) - jnp.log(log_w.shape[-1])
-        return jnp.sum(log_z) - E * log_alpha(Lambda)
-
-    def gauss_loglike(Lambda):
-        theta = pop_model.sample(Lambda, key=jax.random.key(11), shape=(M,))
-        x = jnp.stack([theta[c] for c in COLUMNS], axis=-1)                               # (M, D)
-        diff = x[None] - gauss["mean"][:, None]                                            # (E, M, D)
-        maha = jnp.einsum("emi,eij,emj->em", diff, jnp.linalg.inv(gauss["cov"]), diff)
-        log_k = -0.5 * (maha + jnp.linalg.slogdet(gauss["cov"])[1][:, None]
-                        + len(COLUMNS) * jnp.log(2 * jnp.pi))                              # (E, M)
-        log_z = jax.scipy.special.logsumexp(log_k, axis=-1) - jnp.log(M)
-        return jnp.sum(log_z) - E * log_alpha(Lambda)
+    def log_likelihood(events, Lambda):
+        """The sum of every event's ln Z_i(Lambda), minus E ln alpha(Lambda)."""
+        log_z = events.log_integrate(log_values=ai.map(
+            lambda star: pop_model.log_prob(star.to_dict(), Lambda), events.points))
+        return log_z.sum() - E * log_alpha(Lambda)
 
     mu_grid = jnp.linspace(-2.0, 1.2, 60)
     sigma_grid = jnp.linspace(0.1, 1.6, 60)
-    _MU, _SIG = jnp.meshgrid(mu_grid, sigma_grid)
-    _points = {"mu_L": _MU.ravel(), "sigma_L": _SIG.ravel()}
-    surfaces = {
-        name: np.asarray(jax.lax.map(jax.jit(f), _points, batch_size=100)).reshape(_MU.shape)
-        for name, f in [("raw draws", raw_loglike), ("Gaussian", gauss_loglike)]
-    }
+
+    def _surface(events):
+        """ln L on the grid, with one row of mu_L values per value of sigma_L."""
+        def row(sigma_L):
+            return jax.vmap(
+                lambda mu_L: log_likelihood(events, {"mu_L": mu_L, "sigma_L": sigma_L}))(mu_grid)
+        return np.asarray(jax.lax.map(jax.jit(row), sigma_grid))
+
+    surfaces = {name: _surface(events) for name, events in exports.items()}
     return mu_grid, sigma_grid, surfaces
 
 
@@ -620,12 +686,14 @@ def _():
 
     * A representation consists of a fitter (settings, `fit`, `fit_key`, `dataproduct_options`,
       `to_dict` / `from_dict`) and a fit (`fit_key`, `dataproduct`, `save` / `load`, and optionally
-      `stack`), subclassed from `BaseFitter` and `BaseFit`.
+      `stack`, `targets` and `measure_single`), subclassed from `BaseFitter` and `BaseFit`.
     * `fit_key` hashes the settings that affect an event's fit together with its `source_key`, so a
       fit goes stale when either of them changes and at no other time.
     * `@ai.register`, or an entry point in a package, lets `Catalog.load` rebuild your kind.
-    * `register_representation`, `fit`, `stale`, `dataproduct(representation=...)`, `save` and
-      `ai.Catalog.load` work the same way for every kind.
+    * `register_representation`, `fit`, `stale`, `dataproduct(representation=...)`,
+      `measure(representation=..., target=...)`, `save` and `ai.Catalog.load` work the same way for
+      every kind. Export options from `dataproduct_options`, such as `N`, change the data product
+      and the measures without making any fit stale.
     """)
     return
 

@@ -26,8 +26,13 @@ from math import prod
 
 import jax
 
+from . import axes as _axes
 from .distributions import ConditionalDistribution
-from .distributions.base import _vmapped, sample_shape
+from .distributions.base import (
+    _named_keys,
+    _positional_names,
+    sample_shape,
+)
 from .distributions.schema import is_parameter_type, or_untyped
 from .generative import GenerativeModel
 from .parameters import Parameters, coerce
@@ -79,35 +84,78 @@ def _resolve_n(N, shape):
     return shape
 
 
+def _lambda_layout(Lambda):
+    """Named layout of a typed Lambda; empty for a dict; None if unnamed batched."""
+    return Lambda.batch_layout if isinstance(Lambda, Parameters) else _axes.AxisLayout()
+
+
+def _name_like(out, names):
+    """Name the leading axes of every array or object in ``out`` with ``names``."""
+    if not names:
+        return out
+
+    def one(x):
+        if _axes.is_unit(x) or (hasattr(x, "ndim") and x.ndim >= len(names)):
+            return _axes.with_axes(x, names)
+        return x
+
+    return jax.tree_util.tree_map(one, out, is_leaf=_axes.is_unit)
+
+
 def _over_lambda_sample(fn):
     """Let an overridden ``sample`` take a typed Lambda with batch axes.
 
-    Each Lambda gets its own key; the output batch shape is
-    ``Lambda.batch_shape + N``. Overrides written against the old
-    ``sample(Lambda, key, shape=())`` signature receive ``shape=``. Other
-    keywords of the override (such as ``seeds=``) are passed through, the
-    same for every Lambda.
+    Each Lambda element gets its own key, through ``ai.map``. With named
+    Lambda axes the output has those axes followed by the sample axis
+    ``axis``; without names, batch shape ``Lambda.batch_shape + N``.
+    Overrides written against the old ``sample(Lambda, key, shape=())``
+    signature receive ``shape=``. Other keywords of the override (such as
+    ``seeds=``) are passed through, the same for every Lambda.
     """
     if getattr(fn, "_over_lambda", False):
         return fn
     takes_n = "N" in inspect.signature(fn).parameters
 
     @wraps(fn)
-    def sample(self, Lambda, key=None, *, N=None, shape=None, **kwargs):
+    def sample(self, Lambda, key=None, *, N=None, shape=None, axis=None, **kwargs):
         N = _resolve_n(N, shape)
         size = {"N": N} if takes_n else {"shape": sample_shape(N)}
+        # A key is resolved only if given: an override drawing from a fixed
+        # seed bank (``seeds=``) needs none.
+        rng = None if key is None else self._resolve_key(key)
+        layout = _lambda_layout(Lambda)
         token = _SHAPE_FROM_N.set(not takes_n)
         try:
-            batch = _lambda_batch_shape(Lambda)
-            if not batch:
-                return fn(self, self._user_lambda(Lambda), key, **size, **kwargs)
-            rng = self._resolve_key(key)
-            keys = jax.random.split(rng, prod(batch)).reshape(batch + rng.shape)
+            if layout is None:
+                # Unnamed batched Lambda: positional, sample axes last.
+                batch = Lambda.batch_shape
+                names = _positional_names(batch)
+                L = Lambda.broadcast()._with_names(names)
+                keys = None if rng is None else _named_keys(
+                    rng, _axes.AxisLayout(names, batch)
+                )
+
+                def one(L, k):
+                    return fn(self, self._user_lambda(L), k, **size, **kwargs)
+
+                return _axes._map(one, (L, keys), {}, positional_output=True)
+
+            if N is not None and (layout.ndim or axis is not None):
+                if axis is None:
+                    raise _axes.AxisError(
+                        "Lambda has named axes, so name the sample axis too: "
+                        "sample(Lambda, key, N=n, axis='draw')"
+                    )
+            sample_names = (axis,) if (axis is not None and N is not None) else ()
 
             def one(L, k):
-                return fn(self, self._user_lambda(L), k, **size, **kwargs)
+                out = fn(self, self._user_lambda(L), k, **size, **kwargs)
+                return _name_like(out, sample_names)
 
-            return _vmapped(one, batch)(Lambda.broadcast(), keys)
+            if not layout.ndim:
+                return one(Lambda, rng)
+            keys = None if rng is None else _named_keys(rng, layout)
+            return _axes.map(one, Lambda, keys)
         finally:
             _SHAPE_FROM_N.reset(token)
 
@@ -118,28 +166,48 @@ def _over_lambda_sample(fn):
 def _over_lambda_density(fn):
     """Let an overridden ``fn(theta, Lambda)`` take a typed Lambda with batch axes.
 
-    theta's batch shape must start with Lambda's: Lambda draw k applies to
-    theta[k, ...].
+    The override is batched over theta and takes ONE Lambda, so ``ai.map``
+    maps over Lambda's axes only; theta keeps its other axes. Without names,
+    theta's batch shape must start with Lambda's: Lambda element k applies
+    to theta[k, ...].
     """
     if getattr(fn, "_over_lambda", False):
         return fn
 
     @wraps(fn)
     def density(self, theta, Lambda):
-        batch = _lambda_batch_shape(Lambda)
-        if not batch:
-            return fn(self, theta, self._user_lambda(Lambda))
-        theta = coerce(theta, self.parameter_type).broadcast()
-        if theta.batch_shape[:len(batch)] != batch:
-            raise ValueError(
-                f"theta batch shape {theta.batch_shape} must start with "
-                f"the Lambda batch shape {batch}"
+        layout = _lambda_layout(Lambda)
+        theta = coerce(theta, self.parameter_type)
+
+        if layout is None:
+            batch = Lambda.batch_shape
+            theta = theta.broadcast()
+            if theta.batch_shape[:len(batch)] != batch:
+                raise ValueError(
+                    f"theta batch shape {theta.batch_shape} must start with "
+                    f"the Lambda batch shape {batch}"
+                )
+            lead = _positional_names(batch)
+            rest = _positional_names(theta.batch_shape[len(batch):], "__rest")
+            t = theta._with_names(lead + rest) if theta.batch_shape else theta
+            L = Lambda.broadcast()._with_names(lead)
+
+            def one(t, L):
+                return fn(self, t, self._user_lambda(L))
+
+            return _axes._map(
+                one, (t, L), {}, only=lead, inner_names=False,
+                positional_output=True,
             )
 
         def one(t, L):
-            return fn(self, t, self._user_lambda(L))
+            out = fn(self, t, self._user_lambda(L))
+            names = t.batch_axes if isinstance(t, Parameters) else ()
+            return _name_like(out, names or ())
 
-        return _vmapped(one, batch)(theta, Lambda.broadcast())
+        if not layout.ndim:
+            return one(theta, Lambda)
+        return _axes._map(one, (theta, Lambda), {}, only=layout.names)
 
     density._over_lambda = True
     return density
@@ -189,6 +257,8 @@ class PopulationModel(ConditionalDistribution):
     ``jnp.where``, otherwise out-of-support proposal draws give NaN
     gradients for the whole batch.
     """
+
+    _category = "Population model"
 
     parameter_type = None
     hyperparameter_type = None
@@ -261,22 +331,18 @@ class PopulationModel(ConditionalDistribution):
     # Batched API
     # ========================================================
 
-    def sample(self, Lambda, key=None, *, N=None, shape=None):
+    def sample(self, Lambda, key=None, *, N=None, shape=None, axis=None):
         """
-        Draw theta ~ p(theta | Lambda) with batch shape ``N``.
+        Draw theta ~ p(theta | Lambda) with sample axes ``N``.
 
-        A typed Lambda with batch axes gives batch shape
+        A typed Lambda with named batch axes gives those axes followed by
+        the sample axis ``axis``; an unnamed batched Lambda gives batch shape
         ``Lambda.batch_shape + N``. ``shape=`` is a deprecated name for ``N``.
 
         key:
-            None (default): use the internal key and advance it, so every
-            call draws fresh values.
-            JAX key, int seed, or ``np.random.Generator``: use it as given;
-            the internal key is not changed. The same key and N give the
-            same underlying randomness for every Lambda (common random
-            numbers).
+            Required: a JAX key, int seed, or ``np.random.Generator``.
         """
-        return super().sample(Lambda, key, N=_resolve_n(N, shape))
+        return super().sample(Lambda, key, N=_resolve_n(N, shape), axis=axis)
 
     def logpdf(self, theta, Lambda):
         """log p(theta | Lambda), with theta's batch shape."""
@@ -289,7 +355,7 @@ class PopulationModel(ConditionalDistribution):
             is PopulationModel.derived_parameters_single
         ):
             return {}
-        return self._evaluate(self.derived_parameters_single, (theta,), (Lambda,), {})
+        return self._evaluate("derived_parameters_single", (theta,), (Lambda,), {})
 
     # ========================================================
     # Adapters
@@ -330,8 +396,7 @@ class GenerativePopulation(PopulationModel):
     are supplied once, through ``conditioned_on``.
     """
 
-    def __init__(self, model, parameter_type, *, conditioned_on=None, key=None):
-        super().__init__(**({} if key is None else {"key": key}))
+    def __init__(self, model, parameter_type, *, conditioned_on=None):
         if not _is_generative(model):
             raise TypeError(
                 "Expected a GenerativeModel or an object with its interface "
@@ -403,10 +468,9 @@ class DistributionPopulation(PopulationModel):
     it with ``prior.as_generative(...)`` to draw differentiably instead.
     """
 
-    def __init__(self, distribution, parameter_type=None, *, key=None):
+    def __init__(self, distribution, parameter_type=None):
         from .distributions.transport import Reparameterizable
 
-        super().__init__(**({} if key is None else {"key": key}))
         out = distribution._output_type()
         if parameter_type is not None and out is not parameter_type:
             raise TypeError(
@@ -434,8 +498,13 @@ class DistributionPopulation(PopulationModel):
             *self._lambda_args(Lambda), self._resolve_key(key), N=N
         )
 
+    # The wrapped distribution does its own batching over Lambda.
+    sample._over_lambda = True
+
     def logpdf(self, theta, Lambda):
         return self.distribution.logpdf(theta, *self._lambda_args(Lambda))
+
+    logpdf._over_lambda = True
 
     def _display_title(self):
         return f"{type(self).__name__}[{self.distribution._display_title()}]"

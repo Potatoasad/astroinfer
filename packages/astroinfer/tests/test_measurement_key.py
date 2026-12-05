@@ -1,7 +1,9 @@
+"""Randomness is explicit: distributions store no key and sample needs one."""
 from dataclasses import dataclass
 
 import jax
 import numpy as np
+import pytest
 
 from astroinfer import MeasurementProcess, parameter_dataclass
 
@@ -26,7 +28,7 @@ class Toy(MeasurementProcess):
 
 @dataclass
 class ToyWithFields(Toy):
-    sigma: float  # non-default field after the base's kw-only key
+    sigma: float
 
 
 class ToyCustomInit(Toy):
@@ -34,55 +36,33 @@ class ToyCustomInit(Toy):
         self.sigma = sigma
 
 
-def keys_equal(a, b):
-    return np.array_equal(jax.random.key_data(a), jax.random.key_data(b))
+def test_sample_requires_a_key():
+    with pytest.raises(TypeError, match="explicit key"):
+        Toy().sample(Theta(x=np.zeros(3)))
 
 
-def test_default_key_on_every_subclass():
-    for m in (Toy(), ToyWithFields(sigma=1.0)):
-        assert keys_equal(m.key, jax.random.key(0))
-    assert keys_equal(Toy(key=jax.random.key(7)).key, jax.random.key(7))
+def test_no_key_is_stored():
+    for m in (Toy(), ToyWithFields(sigma=1.0), ToyCustomInit(sigma=1.0)):
+        assert not hasattr(m, "key")
+        assert not hasattr(m, "seed")
 
 
-def test_sample_without_key_advances_internal_key():
+def test_key_forms_agree_and_reproduce():
     m = Toy()
     theta = Theta(x=np.zeros(5))
-    k0 = m.key
-    d1 = m.sample(theta)
-    k1 = m.key
-    d2 = m.sample(theta)
-    assert not keys_equal(k0, k1) and not keys_equal(k1, m.key)
-    assert not np.allclose(d1.y, d2.y)
-    # Reproducible: a fresh instance gives the same sequence.
-    m2 = Toy()
-    np.testing.assert_array_equal(m2.sample(theta).y, d1.y)
-    np.testing.assert_array_equal(m2.sample(theta).y, d2.y)
-
-
-def test_sample_with_key_leaves_internal_key():
-    m = Toy()
-    theta = Theta(x=np.zeros(5))
-    k0 = m.key
     a = m.sample(theta, jax.random.key(3))
     b = m.sample(theta, key=jax.random.key(3))
-    m.sample(theta, 3)
-    m.sample(theta, np.random.default_rng(0))
-    assert keys_equal(m.key, k0)
+    c = m.sample(theta, 3)
     np.testing.assert_array_equal(a.y, b.y)
+    np.testing.assert_array_equal(a.y, c.y)
+    m.sample(theta, np.random.default_rng(0))
+    assert not np.allclose(a.y, m.sample(theta, 4).y)
 
 
-def test_seed_resets_key():
-    m = Toy()
-    theta = Theta(x=np.zeros(3))
-    first = m.sample(theta)
-    m.seed(0)
-    np.testing.assert_array_equal(m.sample(theta).y, first.y)
-
-
-def test_custom_init_without_super_still_samples():
+def test_custom_init_without_super_samples():
     m = ToyCustomInit(sigma=1.0)
-    d1 = m.sample(Theta(x=np.zeros(3)))
-    d2 = m.sample(Theta(x=np.zeros(3)))
+    d1 = m.sample(Theta(x=np.zeros(3)), 0)
+    d2 = m.sample(Theta(x=np.zeros(3)), 1)
     assert not np.allclose(d1.y, d2.y)
 
 

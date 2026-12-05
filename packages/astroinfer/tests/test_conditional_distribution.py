@@ -313,14 +313,13 @@ def test_condition_binds_part_of_a_mapping():
         model.logpdf(expected, masses=m, hyperparameters=H))
 
 
-def test_bound_distribution_has_its_own_key():
+def test_conditioning_is_pure():
     model = MassModel()
     bound = model.condition(H0)
-    parent_key, k0 = model.key, bound.key
-    a, b = bound.sample(N=3), bound.sample(N=3)
-    assert not np.allclose(a.m1, b.m1)
-    assert not np.array_equal(jax.random.key_data(k0), jax.random.key_data(bound.key))
-    assert model.key is parent_key
+    assert not hasattr(bound, "key")
+    a, b = bound.sample(key=0, N=3), bound.sample(key=0, N=3)
+    np.testing.assert_array_equal(a.m1, b.m1)
+    np.testing.assert_array_equal(a.m1, model.sample(H0, key=0, N=3).m1)
 
 
 def test_bound_population_uses_overridden_sample():
