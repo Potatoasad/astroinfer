@@ -543,7 +543,10 @@ class Parameters(RichDisplay):
         """Build from a nested or dotted mapping (or a table with columns)."""
         if not isinstance(values, Mapping):
             if hasattr(values, "keys") and hasattr(values, "__getitem__"):
-                values = {k: np.asarray(values[k]) for k in values.keys()}
+                # A table (a DataFrame, say) may hold other columns; keep the fields'.
+                wanted = set(cls.flat_field_specs()) | {f.name for f in fields(cls)}
+                values = {k: np.asarray(values[k]) for k in values.keys()
+                          if str(k) in wanted or str(k).split(".")[0] in wanted}
             else:
                 raise TypeError(f"from_dict needs a mapping, got {type(values).__name__}")
         tree: dict = {}

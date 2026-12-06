@@ -217,10 +217,14 @@ def _normalize_index(i, size, axis):
         return i
     arr = jnp.asarray(i)
     if arr.dtype == jnp.bool_:
-        raise IndexError(
-            f"Boolean masks on axis {display_name(axis)!r} have a data-dependent size; "
-            "use integer indices"
-        )
+        if isinstance(arr, jax.core.Tracer):
+            raise IndexError(
+                f"Boolean masks on axis {display_name(axis)!r} have a data-dependent size "
+                "under a JAX transformation; use integer indices"
+            )
+        if arr.shape != (size,):
+            raise IndexError(f"A mask of shape {arr.shape} for axis {display_name(axis)!r} of size {size}")
+        return jnp.asarray(np.flatnonzero(np.asarray(arr)))
     if arr.ndim == 0:
         return arr
     if arr.ndim != 1:

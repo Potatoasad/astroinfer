@@ -51,7 +51,7 @@ def test_named_array_is_an_array():
     assert x.isel(event=jnp.array([0, 2])).shape == (2, 4)
     assert x["event", 0].shape == (4,)
     with pytest.raises(IndexError):
-        x.isel(event=jnp.array([True, False, True]))
+        x.isel(event=jnp.array([True, False]))
     assert x.astype(jnp.float32).dtype == jnp.float32
     assert ac.with_axes(jnp.ones(3), ("e",)).tolist() == [1.0, 1.0, 1.0]
     assert "axes: (event=3)" in repr(x)

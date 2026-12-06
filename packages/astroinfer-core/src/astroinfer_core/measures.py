@@ -309,8 +309,13 @@ class DiscreteMeasure[T](RichDisplay):
 
         return jax.tree_util.tree_map(one, vals, is_leaf=is_named)
 
-    def log_integrate(self, log_fn):
-        """``log Σ_i w_i exp(log_fn(x_i))`` per batch element."""
+    def log_integrate(self, log_fn=None, *, log_values=None):
+        """``log Σ_i w_i exp(log_fn(x_i))`` per batch element; or with
+        precomputed ``log_values`` (a NamedArray over the points' axes)."""
+        if (log_fn is None) == (log_values is None):
+            raise TypeError("Pass exactly one of log_fn and log_values=")
+        if log_values is not None:
+            return self.reweight(log_values=log_values).log_mass
         vals = self._values(log_fn)
         if isinstance(vals, NamedArray) and vals.core_shape:
             raise AxisError("log_fn must return one number per point")
