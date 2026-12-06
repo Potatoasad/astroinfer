@@ -15,7 +15,6 @@ with app.setup:
     import matplotlib.pyplot as plt
     import numpy as np
     import numpyro.distributions as dist
-    from numpyro.distributions import constraints
 
     import astroinfer as ai
     from astroinfer import parameter, parameter_dataclass
@@ -518,9 +517,11 @@ def _():
 
     The main `astroinfer` package describes populations in a second way, with the structured
     distributions of the user guide. Each field of a parameter type gets a NumPyro distribution,
-    and the hyperparameters are a parameter type of their own. A field written as a function
-    receives the hyperparameters, which `.given(Mint)` declares. Here is the mint of the first
-    section:
+    and the hyperparameters are a parameter type of their own. A population that depends on the
+    hyperparameters is an ordinary Python function, which takes one value of the hyperparameters
+    and returns the distribution of the coins at that value. `ai.conditional` turns such a
+    function into a conditional distribution, whose `sample` and `logpdf` take the
+    hyperparameters. Here is the mint of the first section:
     """)
     return
 
@@ -534,9 +535,11 @@ class Mint:
 
 @app.cell
 def _():
-    structured_mint = Coin.distribution(
-        p=lambda L: dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=1.0)
-    ).given(Mint)
+    def mint_population(L):
+        """The coins stamped at one value L of the hyperparameters."""
+        return Coin.distribution(p=dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=1.0))
+
+    structured_mint = ai.conditional(mint_population, input_type=Mint, output_type=Coin)
     structured_mint
     return (structured_mint,)
 
@@ -577,12 +580,11 @@ def _(Lambda, mint, p_grid, structured_mint):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    The difference, $4\times 10^{-15}$, is rounding error.
+    The difference, $2\times 10^{-15}$, is rounding error.
 
-    The two-press mint is `ai.mixture` of two structured distributions. The fair press has fixed
-    parameters, the worn press reads its hyperparameters, and the weights are a function of the
-    hyperparameters. The function field of the worn press does not state its support, so the
-    mixture is told that $p$ lies in the unit interval:
+    The two-press mint is a function of the hyperparameters that returns `ai.mixture` of two
+    structured distributions. The fair press has fixed parameters, and the worn press and the
+    weights read the hyperparameters. The display is the mixture at `Lambda_two`:
     """)
     return
 
@@ -596,16 +598,17 @@ class TwoPressMint:
 
 
 @app.cell
-def _():
-    structured_two_press = ai.mixture(
-        [Coin.distribution(p=dist.TruncatedNormal(0.5, 0.02, low=0.0, high=1.0)),
-         Coin.distribution(
-             p=lambda L: dist.TruncatedNormal(L.mu_worn, L.sigma_worn, low=0.0, high=1.0)
-         ).given(TwoPressMint)],
-        weights=lambda L: jnp.stack([L.f_fair, 1.0 - L.f_fair]),
-        support={"p": constraints.unit_interval},
-    )
-    structured_two_press
+def _(Lambda_two):
+    fair_coins = Coin.distribution(p=dist.TruncatedNormal(0.5, 0.02, low=0.0, high=1.0))
+
+    def structured_two_press(L):
+        """The two-press mint at one value L of the hyperparameters."""
+        worn_coins = Coin.distribution(
+            p=dist.TruncatedNormal(L.mu_worn, L.sigma_worn, low=0.0, high=1.0))
+        return ai.mixture([fair_coins, worn_coins],
+                          weights=jnp.stack([L.f_fair, 1.0 - L.f_fair]))
+
+    structured_two_press(TwoPressMint(**Lambda_two))
     return (structured_two_press,)
 
 
@@ -615,11 +618,13 @@ def _():
     The common random numbers of the generative backend become a fixed key passed to a
     *discretization rule*, which turns a distribution into weighted points. `ai.integrate` then
     sums an integrand over them. A mixture cannot be pushed through one inverse CDF that is smooth
-    in the weights, so `ai.Sobol(N=4096)` discretizes each press with 4096 Sobol points and
-    weights its points by the press's fraction. With `key=0` fixed, the mean bias is a smooth
-    function of the hyperparameters. The rule is an argument, so the same function also runs with
-    `ai.Quadrature(nodes=256)`, 256 Gauss-Legendre nodes per press, a deterministic rule that
-    ignores the key. The integral of one population is a plain number, so `jax.grad` applies
+    in the weights, so `ai.Sobol(N=4096)` splits its 4096 Sobol points between the presses, 2048
+    each, and weights the points of each press by its fraction. With `key=0` fixed, the mean bias
+    is a smooth function of the hyperparameters. The rule is an argument, so the same function
+    also runs with `ai.Stratified(ai.Quadrature(nodes=256))`, 256 Gauss-Legendre nodes per press,
+    a deterministic rule that ignores the key. `ai.Stratified` applies the whole rule to every
+    component of a mixture; `ai.Quadrature` on its own does not split a mixture and raises an
+    error. The integral of one population is a plain number, so `jax.grad` applies
     to it directly. The table compares the gradients with the one from the fixed uniforms above:
     """)
     return
@@ -628,13 +633,13 @@ def _():
 @app.cell
 def _(Lambda_two, mean_bias, structured_two_press):
     def structured_mean_bias(L, rule):
-        return ai.integrate(lambda coin: coin.p, over=structured_two_press.condition(L),
-                            rule=rule, key=0)
+        return ai.integrate(lambda coin: coin.p, over=structured_two_press(L), rule=rule, key=0)
 
     _L = {k: jnp.asarray(v) for k, v in Lambda_two.items()}
     _generative = jax.grad(mean_bias)(_L)
     _sobol = jax.grad(structured_mean_bias)(TwoPressMint(**_L), ai.Sobol(N=4096))
-    _quadrature = jax.grad(structured_mean_bias)(TwoPressMint(**_L), ai.Quadrature(nodes=256))
+    _quadrature = jax.grad(structured_mean_bias)(TwoPressMint(**_L),
+                                                 ai.Stratified(ai.Quadrature(nodes=256)))
     mo.md("| hyperparameter | fixed uniforms | Sobol | Gauss-Legendre |\n"
           "|---|---|---|---|\n" + "\n".join(
               f"| `{k}` | {float(_generative[k]):+.5f} | {float(getattr(_sobol, k)):+.5f} "
@@ -646,10 +651,10 @@ def _(Lambda_two, mean_bias, structured_two_press):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    The three estimates differ by at most 0.0023. For a smooth one-dimensional integrand,
+    The three estimates differ by at most 0.0022. For a smooth one-dimensional integrand,
     quadrature is far more accurate than either sampled estimate, and the Sobol column is the
     closer of the two to it: for $\sigma_\mathrm{worn}$ the gradients are $-0.01528$ from the
-    fixed uniforms, $-0.01314$ from Sobol and $-0.01304$ from quadrature.
+    fixed uniforms, $-0.01335$ from Sobol and $-0.01304$ from quadrature.
     """)
     return
 
@@ -657,9 +662,42 @@ def _():
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    `ai.conditional(fn, on=)` plays the role of `conditional` for a field that depends on fields
-    drawn before it, such as $p$ given the thickness. Notebook 6 ends by writing its population
-    likelihood with these tools.
+    A field that depends on another field, such as $p$ given the thickness, makes a conditional
+    product. `ai.product(outer, kernel, combine=ThickCoin)` draws the thickness from `outer`, draws
+    $p$ from the law that `kernel` returns at that thickness, and `combine` builds one `ThickCoin`
+    from the two draws. The hyperparameters enter through a function, as before:
+    """)
+    return
+
+
+@app.class_definition
+@parameter_dataclass(name="Thick-coin mint", latex=r"\Lambda")
+class ThickMint:
+    k: float = parameter(latex="k")
+    sigma: float = parameter(latex=r"\sigma")
+
+
+@app.cell
+def _(Lambda_thick, thick_mint):
+    def thick_population(L):
+        """The thick coins stamped at one value L of the hyperparameters."""
+        return ai.product(
+            dist.Uniform(1.5, 2.5),
+            lambda t: dist.TruncatedNormal(0.5 + L.k * (t - 2.0), L.sigma, low=0.0, high=1.0),
+            combine=ThickCoin,
+        )
+
+    _values = thick_mint.sample(Lambda_thick, key=jax.random.key(9), shape=(1000,))
+    _structured = thick_population(ThickMint(**Lambda_thick)).logpdf(ThickCoin.from_dict(_values))
+    _difference = float(jnp.max(jnp.abs(_structured - thick_mint.log_prob(_values, Lambda_thick))))
+    mo.md(f"Largest difference from `thick_mint.log_prob` over 1000 coins: {_difference:.0e}.")
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    Notebook 6 ends by writing its population likelihood with these tools.
     """)
     return
 
@@ -677,9 +715,11 @@ def _():
       earlier draws. The order is checked when the model is built.
     * `.sample(Lambda, key=, shape=)`, `.sample(Lambda, seeds=)` and `.log_prob(values, Lambda)`.
       With a fixed key or fixed seeds, the draws are differentiable in $\Lambda$.
-    * The same populations can be written as structured distributions, `Coin.distribution(...)`
-      and `ai.mixture`. Their integrals are `ai.integrate` with a rule such as `ai.Sobol` or
-      `ai.Quadrature` and a fixed key, which makes them differentiable in $\Lambda$ too.
+    * The same populations can be written as functions of $\Lambda$ that return structured
+      distributions, built with `Coin.distribution(...)`, `ai.mixture` and `ai.product`. Their
+      integrals are `ai.integrate` with a rule such as `ai.Sobol` or
+      `ai.Stratified(ai.Quadrature(...))` and a fixed key, which makes them differentiable in
+      $\Lambda$ too.
 
     In notebook 6 we flip coins from the mint and infer $\Lambda$.
     """)
@@ -729,7 +769,8 @@ def _():
         return jax.nn.sigmoid((p - 0.85) / 0.01).mean()
 
     jax.grad(frac_very_biased)({k: jnp.asarray(v) for k, v in L3.items()})["f_fair"]
-    # About -0.2: more fair coins means fewer very biased ones.
+    # About -1.0: at fixed f_worn, every extra fair coin replaces a broken one, and almost
+    # every broken coin has p > 0.85.
     ```
     """)})
     return

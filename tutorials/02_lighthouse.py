@@ -189,8 +189,10 @@ def _():
     An object made by `@parameter_dataclass` is a frozen dataclass, with the usual fields, `==` and
     constructor. It is also a JAX pytree, so `jax.jit`, `jax.grad` and `jax.vmap` accept it and
     return the same type. And its fields have named axes: trailing *core* axes declared with
-    `index=`, and any number of leading *batch* axes, which all fields share and which broadcast
-    as in NumPy.
+    `index=`, and any number of leading *batch* axes, which all fields share. A batch axis made
+    without a name gets a positional name, `__batch0` for the last batch dimension, `__batch1` for
+    the one before it, and so on; displays show them as `#0`, `#1`. Unnamed axes therefore
+    broadcast from the right, as in NumPy.
 
     ### Broadcasting
 
@@ -208,7 +210,7 @@ def _():
         [mo.vstack([mo.md(f"`{_name}`"), _obj]) for _name, _obj in {
             "three": three,
             "three.broadcast()": three.broadcast(),
-            "three.reshape_batch((3, 1))": three.reshape_batch((3, 1)),
+            'ai.with_axes(three, ("lighthouse",))': ai.with_axes(three, ("lighthouse",)),
         }.items()],
         justify="start", gap=2, align="start",
     )
@@ -218,9 +220,11 @@ def _():
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    In `three`, $\beta$ is still the scalar 1.0, and the batch line reads $n \in 1\ldots 3$.
-    `broadcast()` repeats $\beta$ three times, and `reshape_batch((3, 1))` gives two batch axes,
-    of sizes 3 and 1. `Lighthouse.parameters` lists the field names, `['alpha', 'beta']`.
+    In `three`, $\beta$ is still the scalar 1.0, and the batch line reads $b \in 1\ldots 3$, for
+    the one unnamed axis `__batch0`. `broadcast()` repeats $\beta$ three times, and
+    `ai.with_axes(three, ("lighthouse",))` names the batch axis `lighthouse`. Giving independent
+    batches their own names matters once they are combined, as we will see with the likelihood
+    surface below. `Lighthouse.field_specs()` lists the fields, `alpha` and `beta`.
     """)
     return
 
@@ -230,9 +234,10 @@ def _():
     mo.md(r"""
     ### Indexing
 
-    Sampling 4 nights for each of the 3 lighthouses gives `Flashes` with batch shape `(3, 4)`. New
-    batch axes are added in front, and the core axis (30 flashes) stays at the end. You can index
-    the batch axes with integers, slices or boolean masks, and pick out a field by name:
+    Sampling 4 nights for each of the 3 lighthouses gives `Flashes` with batch shape `(3, 4)`. The
+    new batch axis, named `draw`, comes after the lighthouse axis `#0`, and the core axis
+    (30 flashes) stays at the end. You can index the batch axes by position with integers, slices
+    or boolean masks, index them by name with `.isel`, and pick out a field by name:
     """)
     return
 
@@ -246,6 +251,7 @@ def _(shoreline, three):
             "nights[0]": nights[0],
             "nights[0, 1:]": nights[0, 1:],
             "nights[np.array([True, False, True])]": nights[np.array([True, False, True])],
+            "nights.isel(draw=0)": nights.isel(draw=0),
         }.items()],
         justify="start", gap=2, align="start", wrap=True,
     )
@@ -256,8 +262,9 @@ def _(shoreline, three):
 def _():
     mo.md(r"""
     `nights[0]` keeps the four nights of the first lighthouse, `nights[0, 1:]` the last three of
-    them, and the mask keeps the first and third lighthouses. In every case the core axis of 30
-    flashes is untouched. `nights['x']` returns the field itself, an array of shape (3, 4, 30).
+    them, the mask keeps the first and third lighthouses, and `nights.isel(draw=0)` keeps the first
+    night of every lighthouse. In every case the core axis of 30 flashes is untouched.
+    `nights['x']` returns the field itself, an array of shape (3, 4, 30).
     """)
     return
 
@@ -269,8 +276,8 @@ def _():
 
     `flash_density(x)` is written for a single lighthouse and a grid `x`. On a batch of three
     lighthouses, plain NumPy broadcasting would try to combine shapes `(3,)` and `(400,)` and fail.
-    `@batched_method` instead applies `vmap` to the method over every batch axis, so the result has
-    shape `(3, 400)`, with one curve per lighthouse:
+    `@batched_method` instead applies `vmap` to the method over every batch axis, so the result is
+    a `NamedArray` of shape `(3, 400)` with the batch axis `#0` in front, one curve per lighthouse:
     """)
     return
 
@@ -296,9 +303,8 @@ def _():
 
     `from_dict` accepts either a dict or a DataFrame and ignores any extra columns. This is how a
     table of samples, such as the DataFrame that `PE` returns by default, is turned into typed
-    objects. `to_dict()` converts back to a dict. The
-    objects are immutable, but their fields may hold NumPy arrays, so call `.copy()` before editing
-    an array in place.
+    objects. `to_dict()` converts back to a dict. The objects are immutable; `replace(alpha=...)`
+    returns a copy with some fields changed.
     """)
     return
 
@@ -320,12 +326,12 @@ def _():
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    ### Arithmetic and gradients
+    ### Gradients
 
-    Objects of the same type can be added and subtracted field by field, and multiplied by numbers.
-    Because they are pytrees, `jax.grad` of a function of a `Lighthouse` returns a `Lighthouse`
-    holding $\partial/\partial\alpha$ and $\partial/\partial\beta$. A gradient step is then written
-    as it is in the maths, `theta + lr * grad`:
+    Because the objects are pytrees, `jax.grad` of a function of a `Lighthouse` returns a
+    `Lighthouse` holding $\partial/\partial\alpha$ and $\partial/\partial\beta$. The objects have no
+    arithmetic of their own; a gradient step $\theta + \eta\,\nabla$ applies the update to every
+    field with `jax.tree_util.tree_map`:
     """)
     return
 
@@ -334,12 +340,12 @@ def _():
 def _(shoreline, tonight):
     guess = Lighthouse(alpha=0.0, beta=1.0)
     grad = jax.grad(lambda theta: shoreline.logpdf(tonight, theta))(guess)
-    stepped = guess + 0.02 * grad
+    stepped = jax.tree_util.tree_map(lambda t, g: t + 0.02 * g, guess, grad)
     mo.hstack(
         [mo.vstack([mo.md(f"`{_name}`"), _obj]) for _name, _obj in {
             "guess": guess,
             "grad": grad,
-            "guess + 0.02 * grad": stepped,
+            "tree_map(lambda t, g: t + 0.02 * g, guess, grad)": stepped,
         }.items()],
         justify="start", gap=2, align="start",
     )
@@ -364,8 +370,8 @@ def _():
     A 2-D grid of lighthouses has two batch axes, one for $\alpha$ and one for $\beta$, and three
     nights of data have a third. We want every lighthouse in the grid evaluated against every
     night. By position this takes some bookkeeping: `alpha` of shape `(161, 1)`, `beta` of shape
-    `(1, 120)`, and `outer=True` in `.logpdf` so that the axis of the nights is not broadcast
-    against the grid. Axis names do this bookkeeping for us. When astroinfer combines objects
+    `(1, 120)`, and a third position for the nights so that their axis is not broadcast against
+    the grid. Axis names do this bookkeeping for us. When astroinfer combines objects
     with named axes, the same axis pairs element by element, axes with different names form every
     combination, and an object without an axis is shared along it.
 
@@ -426,27 +432,28 @@ def _():
     $\beta$ below zero, where the likelihood is meaningless, so we optimise in *unconstrained
     coordinates* instead: map each field to the whole real line, take the step there, and map back.
 
-    The `support=` declarations make this possible. `theta.to_unconstrained()` returns a
-    `Lighthouse` holding the *latent* point $z$. Here $z_\beta = \log\beta$, and $z_\alpha=\alpha$
-    because $\alpha$ has no declared support. `Lighthouse.from_unconstrained(z)` maps any real $z$
-    back inside the supports. The latent point has the same type, so arithmetic and `jax.grad`
-    work on it as before.
+    The `support=` declarations make this possible. `space = ai.LatentSpace(Lighthouse)` collects
+    the declared supports, and `space.from_parameter(theta)` returns a `Lighthouse` holding the
+    *latent* point $z$. Here $z_\beta = \log\beta$, and $z_\alpha=\alpha$ because $\alpha$ has no
+    declared support. `space.to_parameter(z)` maps any real $z$ back inside the supports. The
+    latent point has the same type, so `jax.grad` and `tree_map` work on it as before.
     """)
     return
 
 
 @app.cell
 def _(lighthouse):
-    _z = lighthouse.to_unconstrained()
+    space = ai.LatentSpace(Lighthouse)
+    _z = space.from_parameter(lighthouse)
     mo.hstack(
         [mo.vstack([mo.md(f"`{_name}`"), _obj]) for _name, _obj in {
-            "ai.LatentSpace(Lighthouse)": ai.LatentSpace(Lighthouse),
-            "lighthouse.to_unconstrained()": _z,
-            "Lighthouse.from_unconstrained(z)": Lighthouse.from_unconstrained(_z),
+            "space": space,
+            "z = space.from_parameter(lighthouse)": _z,
+            "space.to_parameter(z)": space.to_parameter(_z),
         }.items()],
         justify="start", gap=2, align="start",
     )
-    return
+    return (space,)
 
 
 @app.cell(hide_code=True)
@@ -467,10 +474,9 @@ def _():
     [numpyro constraint](https://num.pyro.ai/en/stable/distributions.html#constraints) such as
     `constraints.positive`, `constraints.interval(0, 1)` or `constraints.unit_interval`.
 
-    If one task needs different supports, build a space by hand, for example
-    `ai.LatentSpace(Lighthouse, {"alpha": dist.Uniform(-10, 10)})`, and pass it to
-    `theta.to_unconstrained(space)`. The dict values can be constraints or distributions; for a
-    distribution its `.support` is used.
+    If one task needs different supports, override them when building the space, for example
+    `ai.LatentSpace(Lighthouse, {"alpha": dist.Uniform(-10, 10)})`. The dict values can be
+    constraints or distributions; for a distribution its `.support` is used.
 
     Optimisation does not need a Jacobian. If you move a density into latent space, for example to
     sample there, add `space.log_abs_det_jacobian(z)`.
@@ -479,17 +485,17 @@ def _():
 
 
 @app.cell
-def _(shoreline, tonight):
+def _(shoreline, space, tonight):
     def log_like_latent(z):
-        return shoreline.logpdf(tonight, Lighthouse.from_unconstrained(z))
+        return shoreline.logpdf(tonight, space.to_parameter(z))
 
     ascent_step = jax.jit(jax.grad(log_like_latent))
 
-    z = Lighthouse(alpha=-2.0, beta=4.0).to_unconstrained()
-    path = [Lighthouse.from_unconstrained(z)]
+    z = space.from_parameter(Lighthouse(alpha=-2.0, beta=4.0))
+    path = [space.to_parameter(z)]
     for _ in range(400):
-        z = z + 0.01 * ascent_step(z)
-        path.append(Lighthouse.from_unconstrained(z))
+        z = jax.tree_util.tree_map(lambda zi, gi: zi + 0.01 * gi, z, ascent_step(z))
+        path.append(space.to_parameter(z))
     mle = path[-1]
     path_alpha = np.array([float(p.alpha) for p in path])
     path_beta = np.array([float(p.beta) for p in path])
@@ -596,18 +602,19 @@ def _():
     mo.md(r"""
     ## Summary
 
-    * Batch axes come first and broadcast across fields; core axes (`index=`) come last and belong
-      to a single object. `batch_shape`, `broadcast`, `reshape_batch` and integer, slice or mask
-      indexing act on the batch axes only.
-    * Objects are pytrees, so they support `+`, `-` and multiplication by a number, and `jax.grad`
-      returns the same type.
+    * Batch axes come first and are shared by all fields; core axes (`index=`) come last and belong
+      to a single object. Unnamed batch axes get positional names, shown as `#0`, `#1` and so on.
+      `batch_shape`, `broadcast`, `ai.with_axes`, `isel` and integer, slice or mask indexing act on
+      the batch axes only.
+    * Objects are pytrees, so `jax.grad` returns the same type and `jax.tree_util.tree_map` updates
+      every field at once.
     * `@batched_method` lets you write a method for one object and call it on a batch.
     * Batch axes can have names. The same axis pairs element by element and axes with different
       names form every combination, so `.logpdf` of three nights against a grid named over
-      `alpha` and `beta` evaluates every pair without reshapes or `outer=True`. `ai.map` calls a
+      `alpha` and `beta` evaluates every pair without reshapes. `ai.map` calls a
       function written for one object over named axes.
-    * `support=` together with `to_unconstrained` and `from_unconstrained` keeps an optimiser inside
-      the allowed region.
+    * `support=` together with `ai.LatentSpace` and its `from_parameter` and `to_parameter` keeps
+      an optimiser inside the allowed region.
 
     Notebook 3 fits the light curve of a star with a transiting planet. It gives the data class a
     `plot` method and checks the fit against posterior predictive light curves.
