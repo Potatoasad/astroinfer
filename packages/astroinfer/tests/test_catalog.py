@@ -1,9 +1,7 @@
 import json
-import warnings
 from dataclasses import dataclass, replace
 from typing import ClassVar
 
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -132,6 +130,32 @@ def test_content_hash_ignores_float_width():
     assert a.content_hash() != c.content_hash()
 
 
+def test_posterior_with_automatic_axes_and_compact_fields():
+    # x varies over (chain, draw); y over draws only, stored once. The sample
+    # axes are positional whatever order the leaves were stored in.
+    C, D = 2, 5
+    theta = Params(x=np.arange(D, dtype=float), y=np.arange(C * D, dtype=float).reshape(C, D))
+    post = PosteriorData(theta=theta, sample_stats={"prior": np.ones((C, D))},
+                         sample_dims=("chain", "draw"))
+    assert post.batch_shape == (C, D) and post.sizes == {"chain": C, "draw": D}
+    named = post.named_theta
+    assert named.batch_sizes == {"chain": C, "draw": D}
+    assert named.field("x").axes == ("draw",)
+    first = post[0]
+    assert first.sample_dims == ("draw",) and first.theta.batch_axes == ("__batch0",)
+    np.testing.assert_array_equal(post.isel(draw=2).theta.y, [2.0, 7.0])
+    flat = post.stack_samples()
+    np.testing.assert_array_equal(flat.theta.x, np.tile(np.arange(D), C))
+    np.testing.assert_array_equal(flat.theta.y, np.arange(C * D))
+    assert list(flat.to_dataframe().columns) == ["x", "y", "prior", "chain"]
+    # Explicit axis names, in layout order, are the default sample dims.
+    assert PosteriorData(theta=named).sample_dims == named.batch_axes
+    named_post = PosteriorData(theta=named.broadcast().transpose_axes("chain", "draw"))
+    assert named_post.sample_dims == ("chain", "draw")
+    np.testing.assert_array_equal(named_post.variables(["x"])["x"], np.tile(np.arange(D), (C, 1)))
+    assert post["y"] is theta.y
+
+
 # ------------------------------------------------------------ fitting and staleness
 
 def test_fit_staleness_and_refit_only_stale(catalog):
@@ -199,7 +223,8 @@ def test_save_load_round_trip(tmp_path, catalog):
         np.testing.assert_array_equal(np.asarray(a.theta.x), b.theta.x)
         np.testing.assert_array_equal(np.asarray(a.extras["label"]), b.extras["label"])
         assert b.metadata == {"event_name": e, "snr": float(a.metadata["snr"])}
-        assert b.observed_data == a.observed_data
+        assert type(b.observed_data) is Data
+        assert float(b.observed_data.x_obs) == float(a.observed_data.x_obs)
         assert loaded.source_key(e) == catalog.source_key(e)
     for key in ("x", "y", "prior"):
         np.testing.assert_allclose(loaded.dataproduct()[key], catalog.dataproduct()[key])

@@ -6,10 +6,12 @@ from html import escape
 from math import prod
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 
+from .axes import AUTO_PREFIX, NamedArray, auto_names, is_auto
 from .display import RichDisplay, array_node, inline_row, shape_badge
 from .parameters import Parameters
 
@@ -70,6 +72,91 @@ def _indexed_dims(dims: tuple[str, ...], key) -> tuple[str, ...]:
     key = key if isinstance(key, tuple) else (key,)
     kept = [d for d, k in zip(dims, key) if not _is_scalar_index(k)]
     return tuple(kept) + tuple(dims[len(key):])
+
+
+# ============================================================
+# Batch axes by position
+#
+# A posterior's sample axes are positional (``sample_dims`` names them in
+# order), while a Parameters object names its batch axes: automatically
+# (``__batch1``, ``__batch0``, counted from the right) or explicitly. These
+# helpers translate between the two.
+# ============================================================
+
+def _positional_axes(p) -> tuple[str, ...]:
+    """The batch axes of ``p`` from first to last dimension.
+
+    Automatic names are ordered by position (``__batchK`` first, ``__batch0``
+    last), which does not depend on which leaf was stored first; explicit
+    names keep the layout order.
+    """
+    names = p.batch_axes
+    if names and all(is_auto(a) for a in names):
+        return tuple(sorted(names, key=lambda a: -int(a[len(AUTO_PREFIX):])))
+    return names
+
+
+def _positional_shape(p) -> tuple[int, ...]:
+    lay = p.batch_layout
+    return tuple(lay.size(a) for a in _positional_axes(p))
+
+
+def _canonical(p):
+    """``p`` with automatic names renumbered to match the positions left."""
+    axes = _positional_axes(p)
+    if not axes or not all(is_auto(a) for a in axes):
+        return p
+    mapping = {a: b for a, b in zip(axes, auto_names(len(axes))) if a != b}
+    return p.rename_axes(mapping) if mapping else p
+
+
+def _dense(p):
+    """Every leaf of ``p`` expanded to the full batch shape, axes in position order."""
+    axes = _positional_axes(p)
+    return p.broadcast().transpose_axes(*axes) if axes else p
+
+
+def _dense_flat(p) -> dict[str, Any]:
+    """``{dotted path: array}`` with the batch dimensions first, in position order."""
+    return _dense(p).to_flat_dict()
+
+
+def _flat_items(p):
+    """``[(path, spec, dense array)]`` for every numeric leaf of ``p``."""
+    flat = _dense_flat(p)
+    return [(path, spec, flat[path]) for path, spec in type(p).flat_field_specs().items()
+            if path in flat]
+
+
+def _isel_positional(p, key):
+    """``p`` indexed by position over its leading batch axes (NumPy rules)."""
+    key = key if isinstance(key, tuple) else (key,)
+    axes = _positional_axes(p)
+    if len(key) > len(axes):
+        raise IndexError(f"{len(key)} indices for the {len(axes)} sample axes")
+    sel = {a: k for a, k in zip(axes, key)
+           if not (isinstance(k, slice) and k == slice(None))}
+    return _canonical(p.isel(**sel)) if sel else p
+
+
+def _reshape_leading(p, n: int, shape: tuple[int, ...]):
+    """``p`` with its first ``n`` batch dimensions reshaped (C order) to
+    ``shape``; the result is dense with automatic names."""
+    axes = _positional_axes(p)
+    d = _dense(p)
+    rest = len(axes) - n
+    names = auto_names(len(shape) + rest)
+
+    def one(x):
+        if isinstance(x, NamedArray):
+            v = x.values
+            return NamedArray(v.reshape(tuple(shape) + v.shape[n:]), names)
+        if n == 0 and isinstance(x, (jax.Array, np.ndarray, np.generic, int, float)):
+            v = jnp.asarray(x)
+            return NamedArray(v.reshape(tuple(shape) + v.shape), names)
+        return x
+
+    return jax.tree_util.tree_map(one, d, is_leaf=lambda x: isinstance(x, NamedArray))
 
 
 def _core_dims(name, spec, value, n_batch):
@@ -186,8 +273,14 @@ class PosteriorData[P: Parameters](RichDisplay):
         ``batch_shape + (E,)``. The last axis is named "observation".
 
     sample_dims:
-        Names of the sample axes, one per batch axis of ``theta``, e.g.
-        ``("chain", "draw")``. Defaults to ``("draw",)`` for one batch axis.
+        Names of the sample axes, one per batch axis of ``theta`` in
+        position order, e.g. ``("chain", "draw")``. Defaults to theta's own
+        axis names when they are explicit, else ``("draw",)`` for one batch
+        axis.
+
+    ``theta`` is stored as given (usually with automatic axis names, since
+    sample_stats and extras are positional arrays); ``named_theta`` is the
+    same draws with the sample dims as axis names.
     """
 
     theta: P
@@ -204,7 +297,10 @@ class PosteriorData[P: Parameters](RichDisplay):
 
     def __post_init__(self):
         shape = self.batch_shape
+        axes = _positional_axes(self.theta)
 
+        if self.sample_dims is None and axes and not any(is_auto(a) for a in axes):
+            self.sample_dims = axes
         if self.sample_dims is None:
             if len(shape) > 1:
                 raise ValueError(
@@ -247,7 +343,7 @@ class PosteriorData[P: Parameters](RichDisplay):
                 )
 
         if self.local is not None:
-            local_shape = self.local.batch_shape
+            local_shape = _positional_shape(self.local)
             if (
                 len(local_shape) != len(shape) + 1
                 or local_shape[:len(shape)] != shape
@@ -259,7 +355,8 @@ class PosteriorData[P: Parameters](RichDisplay):
 
     @property
     def batch_shape(self) -> tuple[int, ...]:
-        return self.theta.batch_shape
+        """The sample shape, in the order of ``sample_dims``."""
+        return _positional_shape(self.theta)
 
     @property
     def sizes(self) -> dict[str, int]:
@@ -280,25 +377,21 @@ class PosteriorData[P: Parameters](RichDisplay):
         roots become NamedArrays. Other posteriors give theta itself with the
         sample dims as batch axes.
         """
-        from .axes import NamedArray, with_axes
-
-        from .axes import Axis
-        dims = tuple(Axis.auto(d) for d in self.sample_dims)
+        dims = tuple(self.sample_dims)
         theta = self.theta
         if not getattr(type(theta), "_ai_roots", False):
-            lay = theta._ai_layout()
-            return theta if lay is not None and lay.ndim else with_axes(theta, dims)
+            return theta.rename_axes(dict(zip(_positional_axes(theta), dims)))
+        theta = _dense(theta)
         out = {}
         for name, spec in type(theta).field_specs().items():
             v = getattr(theta, name)
             if isinstance(v, Parameters):
                 origin = getattr(type(v), "_ai_origin", None)
-                names = dims
                 if origin is not None:
                     cls, axes = origin
-                    v = cls.from_dict(v.to_flat_dict())
-                    names = dims + tuple(axes)
-                out[name] = with_axes(v, names)
+                    out[name] = cls.from_dict(v.to_flat_dict(), batch_axes=dims + tuple(axes))
+                else:
+                    out[name] = v.rename_axes(dict(zip(_positional_axes(v), dims)))
             else:
                 out[name] = NamedArray(v, dims + tuple(spec.index))
         return NamedFields(out)
@@ -331,7 +424,7 @@ class PosteriorData[P: Parameters](RichDisplay):
 
     def variables(self, names) -> dict[str, Any]:
         """``{name: per-draw array}`` for theta fields, extras or sample_stats."""
-        theta = self.theta.broadcast().to_flat_dict()
+        theta = _dense_flat(self.theta)
         out = {}
         for name in names:
             if name in self.extras:
@@ -449,7 +542,10 @@ class PosteriorData[P: Parameters](RichDisplay):
         # Access individual variables by name.
         if isinstance(key, str):
             if key in self.parameter_names or key in self.theta.field_specs():
-                return self.theta[key]
+                value = self.theta
+                for part in key.split("."):
+                    value = getattr(value, part)
+                return value
 
             if key in self.sample_stats:
                 return self.sample_stats[key]
@@ -466,7 +562,7 @@ class PosteriorData[P: Parameters](RichDisplay):
 
         # Index all sample-aligned quantities together.
         return type(self)(
-            theta=self.theta[key],
+            theta=_isel_positional(self.theta, key),
             sample_stats={
                 k: v[key] for k, v in self.sample_stats.items()
             },
@@ -475,7 +571,7 @@ class PosteriorData[P: Parameters](RichDisplay):
             },
             metadata=self.metadata.copy(),
             observed_data=self.observed_data,
-            local=None if self.local is None else self.local[key],
+            local=None if self.local is None else _isel_positional(self.local, key),
             sample_dims=_indexed_dims(self.sample_dims, key),
         )
 
@@ -518,11 +614,10 @@ class PosteriorData[P: Parameters](RichDisplay):
 
         local = None
         if self.local is not None:
-            E = self.local.batch_shape[-1]
-            local = self.local.reshape_batch((n, E))
+            local = _reshape_leading(self.local, k, (n,))
 
         return type(self)(
-            theta=self.theta.reshape_batch((n,)),
+            theta=_reshape_leading(self.theta, k, (n,)),
             sample_stats=sample_stats,
             extras={name: flat(v) for name, v in self.extras.items()},
             metadata=self.metadata.copy(),
@@ -575,7 +670,7 @@ class PosteriorData[P: Parameters](RichDisplay):
             if name.startswith("local."):
                 if self.local is None or name[6:] not in local_names:
                     raise KeyError(f"local has no field {name[6:]!r}")
-                values = self.local.broadcast()[name[6:]]
+                values = _dense_flat(self.local)[name[6:]]
             else:
                 values = self.variables([name])[name]
             rows += _summary_rows(name, values, chained, prob, expand)
@@ -607,13 +702,13 @@ class PosteriorData[P: Parameters](RichDisplay):
             post = self
         elif self.sample_dims == ("draw",):
             post = PosteriorData(
-                theta=self.theta.reshape_batch((1,) + self.batch_shape),
+                theta=_reshape_leading(self.theta, 1, (1,) + self.batch_shape),
                 sample_stats={k: np.asarray(v)[None] for k, v in self.sample_stats.items()},
                 extras={k: np.asarray(v)[None] for k, v in self.extras.items()},
                 metadata=self.metadata,
                 observed_data=self.observed_data,
                 local=None if self.local is None
-                else self.local.reshape_batch((1,) + self.local.batch_shape),
+                else _reshape_leading(self.local, 1, (1,) + self.batch_shape),
                 sample_dims=("chain", "draw"),
             )
         else:
@@ -624,13 +719,13 @@ class PosteriorData[P: Parameters](RichDisplay):
 
         posterior, dims = {}, {}
 
-        for name, spec, value in post.theta.broadcast()._flat_items():
+        for name, spec, value in _flat_items(post.theta):
             value = np.asarray(value)
             posterior[name] = value
             dims[name] = list(_core_dims(name, spec, value, 2))
 
         if post.local is not None:
-            for name, spec, value in post.local.broadcast()._flat_items():
+            for name, spec, value in _flat_items(post.local):
                 value = np.asarray(value)
                 posterior[f"local.{name}"] = value
                 dims[f"local.{name}"] = [OBSERVATION_DIM] + list(
@@ -640,7 +735,7 @@ class PosteriorData[P: Parameters](RichDisplay):
         for name, value in post.extras.items():
             value = np.asarray(value)
             posterior[name] = value
-            if post.local is not None and value.shape[:3] == post.local.batch_shape:
+            if post.local is not None and value.shape[:3] == _positional_shape(post.local):
                 dims[name] = [OBSERVATION_DIM] + [
                     f"{name}_dim_{i}" for i in range(value.ndim - 3)
                 ]
@@ -656,7 +751,7 @@ class PosteriorData[P: Parameters](RichDisplay):
         if isinstance(post.observed_data, Parameters):
             od = post.observed_data
             observed = {}
-            for name, spec, value in od._flat_items():
+            for name, spec, value in _flat_items(od):
                 value = np.asarray(value)
                 observed[name] = value
                 # ArviZ's dims apply to every group, so a name shared with
@@ -743,10 +838,8 @@ class PosteriorData[P: Parameters](RichDisplay):
         ``local`` is not exported.
         """
         post = self.stack_samples()
-        theta = post.theta.broadcast()
-
         values = {
-            **theta.to_flat_dict(),
+            **_dense_flat(post.theta),
             **post.sample_stats,
             **post.extras,
         }
@@ -770,7 +863,7 @@ class PosteriorData[P: Parameters](RichDisplay):
     def __repr__(self) -> str:
         local = (
             f", local={type(self.local).__name__}"
-            f"{tuple(self.local.batch_shape)}"
+            f"{_positional_shape(self.local)}"
             if self.local is not None else ""
         )
         return (
