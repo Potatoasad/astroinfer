@@ -187,10 +187,17 @@ def _site_numpyro(law, names, sizes):
 
 
 def _first(law):
-    """ONE element of a batched law, for shapes."""
-    return jax.tree_util.tree_map(
-        lambda x: x.values[(0,) * len(x.axes)] if isinstance(x, NamedArray) else x,
-        law, is_leaf=is_named)
+    """ONE element of a batched law, for shapes. Only the law's batch axes
+    are indexed; inner axes (a mixture's components, say) are kept."""
+    batch = set(law.batch_axes)
+
+    def one(x):
+        if isinstance(x, NamedArray):
+            sel = {a: 0 for a in x.axes if a in batch}
+            return x.isel(**sel) if sel else x
+        return x
+
+    return jax.tree_util.tree_map(one, law, is_leaf=is_named)
 
 
 def _template(law, name):

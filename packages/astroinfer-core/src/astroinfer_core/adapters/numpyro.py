@@ -258,10 +258,15 @@ class _NumPyroDistribution(Distribution):
                                ("node",), normalized=True)
 
     def _display_title(self):
-        return self.name
+        return f"NumPyro {self.name}"
 
     def _display_math(self):
-        return None
+        from .._law_display import numpyro_tex
+
+        try:
+            return r"x \sim " + numpyro_tex(self.batched_numpyro())
+        except Exception:  # noqa: BLE001
+            return r"x \sim \mathrm{" + self.name + "}"
 
 
 def _hermite(n):

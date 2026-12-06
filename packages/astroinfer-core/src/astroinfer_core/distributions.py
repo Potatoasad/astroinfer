@@ -96,6 +96,60 @@ class _LawBase(RichDisplay):
     def _display_title(self):
         return getattr(type(self), "_display_name", type(self).__name__)
 
+    # --- notebook display
+
+    _describe_display = True
+
+    def _out_tex(self):
+        from ._law_display import type_tex
+
+        return type_tex(getattr(self, "output_type", None))
+
+    def _in_tex(self):
+        from ._law_display import type_tex
+
+        return type_tex(getattr(self, "input_type", None), "c")
+
+    def _display_model(self) -> str:
+        return ""
+
+    def _display_rows(self):
+        return []
+
+    def _ai_safe_layout(self):
+        try:
+            return self.batch_layout
+        except Exception:  # noqa: BLE001 - stale names inside a transformation
+            return None
+
+    def describe(self):
+        from .display import (
+            MethodDescription,
+            ObjectDescription,
+            dataclass_configuration,
+            first_paragraph,
+            implemented_methods,
+        )
+
+        from .display import RichDisplay
+
+        cls = type(self)
+        if cls._display_body is not RichDisplay._display_body:
+            # A subclass with its own display body keeps it.
+            return RichDisplay.describe(self)
+        user = cls.__module__.split(".")[0] not in ("astroinfer", "astroinfer_core")
+        doc = first_paragraph(cls.__doc__) if user and cls.__doc__ and not cls.__doc__.startswith(cls.__name__ + "(") else None
+        base = ConditionalDistribution if isinstance(self, ConditionalDistribution) else Distribution
+        return ObjectDescription(
+            title=self._display_title(), category=self._display_category(),
+            equation=self._display_math(), doc=doc or None,
+            model_html=self._display_model(),
+            fields=dataclass_configuration(self) if user else {},
+            methods=tuple(MethodDescription(*r) for r in self._display_rows()),
+            implementation=implemented_methods(self, self._contract_methods, base) if user else (),
+            batch_layout=self._ai_safe_layout(),
+        )
+
 
 class Distribution[T](_LawBase):
     """A normalized probability law over values of ``output_type``."""
@@ -103,6 +157,21 @@ class Distribution[T](_LawBase):
     output_type: ClassVar[Any] = None
     _category = "Distribution"
     _contract_methods = ("sample_single", "logpdf_single", "from_unit_single")
+
+    def _display_math(self):
+        return r"p\!\left(" + self._out_tex() + r"\right)"
+
+    def _display_rows(self):
+        x = self._out_tex()
+        rows = [(".sample", rf"(\mathrm{{key}}, N)\longrightarrow {x}", "Draw samples"),
+                (".logpdf", rf"({x})\longrightarrow \log p", "The log density")]
+        try:
+            if self.unit_dim is not None:
+                rows.append((".from_unit", rf"(u \in [0,1]^{{{self.unit_dim}}})\longrightarrow {x}",
+                             "Transport uniform coordinates"))
+        except Exception:  # noqa: BLE001
+            pass
+        return rows
 
     def sample_single(self, key) -> T:
         raise _missing(self, "sample_single")
@@ -148,6 +217,15 @@ class ConditionalDistribution[C, T](_LawBase):
     output_type: ClassVar[Any] = None
     _category = "Conditional distribution"
     _contract_methods = ("sample_single", "logpdf_single", "from_unit_single")
+
+    def _display_math(self):
+        return r"p\!\left(" + self._out_tex() + r"\mid " + self._in_tex() + r"\right)"
+
+    def _display_rows(self):
+        x, c = self._out_tex(), self._in_tex()
+        return [(".sample", rf"({c}, \mathrm{{key}}, N)\longrightarrow {x}", "Draw samples"),
+                (".logpdf", rf"({x}, {c})\longrightarrow \log p", "The log density"),
+                (".condition", rf"({c})\longrightarrow p\!\left({x}\right)", "Bind the input")]
 
     def sample_single(self, inputs, key):
         raise _missing(self, "sample_single")
@@ -206,6 +284,17 @@ class _BoundDistribution(Distribution):
     def _display_title(self):
         return f"{self.kernel._display_title()} | inputs"
 
+    def _display_math(self):
+        return (r"p\!\left(" + self._out_tex() + r"\mid " + self.kernel._in_tex()
+                + r" = \cdot\right)")
+
+    def _display_model(self):
+        from .display import section
+
+        inputs = self.inputs
+        body = inputs._repr_html_() if hasattr(inputs, "_repr_html_") else repr(inputs)
+        return section("Kernel", self.kernel._repr_html_()) + section("Input", body)
+
 
 class _FactoryConditional(ConditionalDistribution):
     """A conditional law from a function that returns ONE law for ONE input."""
@@ -238,6 +327,15 @@ class _FactoryConditional(ConditionalDistribution):
     def _display_title(self):
         name = getattr(self.factory, "__name__", "factory")
         return f"conditional({name})"
+
+    def _display_model(self):
+        from .display import first_paragraph, math_block
+
+        name = getattr(self.factory, "__name__", "factory").replace("_", r"\_")
+        doc = first_paragraph(getattr(self.factory, "__doc__", None))
+        line = (self._out_tex() + r"\mid " + self._in_tex() + r" \sim \mathtt{" + name + "}("
+                + self._in_tex() + ")")
+        return math_block([line]) + (f'<div style="opacity:0.8">{doc}</div>' if doc else "")
 
 
 def conditional(factory, *, input_type, output_type) -> ConditionalDistribution:
@@ -438,6 +536,48 @@ class _StructuredDistribution(Distribution):
 
     def _display_title(self):
         return f"Distribution over {self.output_type.__name__}"
+
+    def _display_math(self):
+        from .display import latex_name
+
+        specs = self.output_type.field_specs()
+        factors = [r"p\!\left(" + (specs[n].latex or latex_name(n)) + r"\right)"
+                   for n in self.order if n in self.laws]
+        return r"p\!\left(" + self._out_tex() + r"\right) = " + (r"\,".join(factors) or "1")
+
+    def _display_model(self):
+        from ._law_display import fmt, numpyro_tex
+        from .adapters.numpyro import _NumPyroDistribution
+        from .display import latex_name, math_block, section
+        from .parameters import Parameters
+
+        specs = self.output_type.field_specs()
+        html, lines = [], []
+
+        def flush():
+            if lines:
+                html.append(math_block(list(lines)))
+                lines.clear()
+
+        for name in self.order:
+            sym = specs[name].latex or latex_name(name)
+            title = specs[name].name or name
+            if name in self.laws:
+                law = self.laws[name]
+                if isinstance(law, _NumPyroDistribution):
+                    lines.append(sym + r" \sim " + numpyro_tex(law.batched_numpyro()))
+                else:
+                    flush()
+                    html.append(section(title, law._repr_html_(), opened=True))
+            elif name in self.fixed:
+                v = self.fixed[name]
+                if isinstance(v, Parameters):
+                    flush()
+                    html.append(section(title + " (fixed)", v._repr_html_()))
+                else:
+                    lines.append(sym + " = " + fmt(v) + r"\quad\text{(fixed)}")
+        flush()
+        return "".join(html)
 
 
 class _IndependentNested(Distribution):

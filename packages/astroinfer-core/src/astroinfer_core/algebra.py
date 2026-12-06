@@ -54,7 +54,15 @@ class _ProductDistribution(Distribution):
         return tuple(out)
 
     def _display_title(self):
-        return " × ".join(f._display_title() for f in self.factors)
+        return "Independent product"
+
+    def _display_math(self):
+        return r"p(x_1, \ldots) = \prod_j p_j(x_j)"
+
+    def _display_model(self):
+        from .display import section
+
+        return "".join(section(f"Factor {j + 1}", f._repr_html_()) for j, f in enumerate(self.factors))
 
 
 def product(*factors) -> Distribution:
@@ -197,7 +205,24 @@ class MixtureDistribution[T](Distribution):
         return f"Mixture of {self.n_components} components"
 
     def _display_math(self):
-        return r"p(x)=\sum_k w_k\,p_k(x)"
+        x = self._out_tex()
+        return rf"p\!\left({x}\right)=\sum_k w_k\,p_k\!\left({x}\right)"
+
+    def _display_model(self):
+        from ._law_display import fmt
+        from .display import format_layout, math_block, section
+
+        lw = self.log_weights
+        w = r"w_k = " + (fmt(jnp.exp(lw.values)) if not lw.axes[1:] and lw.axes == (self.component_axis,)
+                         else r"\mathrm{weights}\ (" + format_layout(lw.layout).replace("_", r"\_") + ")")
+        html = math_block([w])
+        if self.homogeneous:
+            html += section(f"Components (one law along '{self.component_axis}')",
+                            self.components._repr_html_(), opened=True)
+        else:
+            for k, c in enumerate(self.components):
+                html += section(f"Component {k + 1}", c._repr_html_())
+        return html
 
 
 def _as_log_weights(weights, logits, axis, K):

@@ -545,3 +545,25 @@ def test_numpyro_site_value_is_named_by_its_plates():
     with handlers.seed(rng_seed=0):
         x = model()
     assert isinstance(x, NamedArray) and x.axes == ("events",)
+
+
+def test_mixture_as_a_latent_site():
+    import numpyro
+    from numpyro import handlers
+
+    @ai.parameter_dataclass
+    class SpinsM:
+        chi: float = ai.parameter(support=dist.constraints.unit_interval)
+
+    m = ai.mixture([SpinsM.distribution(chi=dist.Beta(2.0, 6.0)),
+                    SpinsM.distribution(chi=dist.Beta(2.0, 3.0))], weights=jnp.array([0.3, 0.7]))
+    with handlers.seed(rng_seed=0):
+        s = ai.sample("s", m)
+    assert 0.0 < float(s.chi) < 1.0
+
+    def model():
+        ai.sample("s", m)
+
+    post = ai.infer(model, seed=0, num_warmup=200, num_samples=400, summary=False)
+    chi = np.asarray(post.named_theta.s.chi).ravel()
+    np.testing.assert_allclose(chi.mean(), 0.3 * 0.25 + 0.7 * 0.4, atol=0.03)
