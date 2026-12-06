@@ -358,6 +358,29 @@ class _StructuredDistribution(Distribution):
     def _build(self, values):
         return self.output_type(**values)
 
+    def sample(self, *, key, N=None, axis=None):
+        out = super().sample(key=key, N=N, axis=axis)
+        return self._compact_fixed(out)
+
+    def _compact_fixed(self, out):
+        """Fixed fields keep their stored (unbatched) values in samples."""
+        from .parameters import Parameters
+
+        if not self.fixed or not isinstance(out, Parameters):
+            return out
+        obj = object.__new__(type(out))
+        obj.__dict__.update(out.__dict__)
+        leaf_axes = dict(out._leaf_axes)
+        for name, v in self.fixed.items():
+            if isinstance(v, NamedArray):
+                obj.__dict__[name] = v.values
+                leaf_axes[name] = v.axes
+            else:
+                obj.__dict__[name] = v
+                leaf_axes.pop(name, None)
+        obj.__dict__["_leaf_axes"] = leaf_axes
+        return obj
+
     def sample_single(self, key):
         keys = jax.random.split(key, max(len(self.laws), 1))
         values = dict(self.fixed)
