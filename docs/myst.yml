@@ -56,6 +56,11 @@ project:
         - file: user-guide/population-models.md
         - file: user-guide/population-inference.md
         - file: user-guide/catalogs.md
+    - title: Core package
+      children:
+        - file: core/index.md
+        - file: core/api.md
+        - file: core/examples.md
     - title: Explanation and reference
       children:
         - file: map.md
