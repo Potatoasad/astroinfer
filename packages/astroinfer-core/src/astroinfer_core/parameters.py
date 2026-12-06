@@ -439,7 +439,15 @@ class Parameters(RichDisplay):
         return self._map_leaves(leaf)
 
     def __getitem__(self, key):
-        """Positional indexing over the batch axes, in layout order."""
+        """Positional indexing over the batch axes, in layout order; a string
+        is a (dotted) field path and returns the stored field."""
+        if isinstance(key, str):
+            obj = self
+            for part in key.split("."):
+                if part not in {f.name for f in fields(obj)}:
+                    raise KeyError(f"{type(obj).__name__} has no field {part!r}")
+                obj = getattr(obj, part)
+            return obj
         if isinstance(key, Mapping):
             return self.isel(**key)
         if not isinstance(key, tuple):

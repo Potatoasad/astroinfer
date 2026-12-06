@@ -1,72 +1,35 @@
-"""Numerical integration: discrete measures, rules and integration.
-
-    measure     DiscreteMeasure: weighted physical points
-    rules       DiscretizationRule and the built-in rules; SeedBank
-    integrate   integrate and log_integrate
-    marginal    MarginalizationRule, Marginal, marginalize, overlaps
-    gaussian    Gaussian, gaussian_affine, TruncatedGaussian
-    contract    contract and log_contract over named axes
-"""
-from .contract import contract, log_contract
-from .gaussian import (
+"""Numerical measures, rules and integration: re-exported from ``astroinfer_core``."""
+from astroinfer_core import (  # noqa: F401
+    DiscreteMeasure,
+    DiscretizationRule,
     Gaussian,
-    GaussianAffine,
-    TruncatedGaussian,
-    gaussian_affine,
-    truncated_gaussian_product,
-)
-from .integrate import integrate, log_integrate
-from .marginal import (
+    GaussianFactor,
     GaussianQuadratic,
+    Importance,
     LogDensity,
     Marginal,
     MarginalizationRule,
     MixtureOverlap,
-    TruncatedGaussianOverlap,
+    MonteCarlo,
+    Quadrature,
+    Sobol,
+    Stratified,
+    contract,
+    discretize,
+    integrate,
+    log_contract,
     log_density,
+    log_integrate,
     log_overlap,
     marginalize,
 )
-from .measure import DiscreteMeasure
-from .rules import (
-    DiscretizationRule,
-    Importance,
-    MonteCarlo,
-    Quadrature,
-    SeedBank,
-    Sobol,
-    Stratified,
-    discretize,
-    numerical_product,
-)
+from ..distributions import numerical_product  # noqa: F401
 
-__all__ = [
-    "Gaussian",
-    "GaussianAffine",
-    "GaussianQuadratic",
-    "LogDensity",
-    "Marginal",
-    "MarginalizationRule",
-    "MixtureOverlap",
-    "TruncatedGaussian",
-    "TruncatedGaussianOverlap",
-    "contract",
-    "gaussian_affine",
-    "log_contract",
-    "log_density",
-    "log_overlap",
-    "marginalize",
-    "truncated_gaussian_product",
-    "DiscreteMeasure",
-    "DiscretizationRule",
-    "Importance",
-    "MonteCarlo",
-    "Quadrature",
-    "SeedBank",
-    "Sobol",
-    "Stratified",
-    "discretize",
-    "integrate",
-    "log_integrate",
-    "numerical_product",
-]
+
+def __getattr__(name):
+    """The truncated-Gaussian classes moved to ``astroinfer_tgmm``."""
+    if name in ("TruncatedGaussian", "TruncatedGaussianOverlap", "truncated_gaussian_product"):
+        import astroinfer_tgmm
+
+        return getattr(astroinfer_tgmm, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

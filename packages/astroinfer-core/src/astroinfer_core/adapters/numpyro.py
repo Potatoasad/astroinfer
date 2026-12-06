@@ -112,7 +112,11 @@ def _closed_form_icdf(d) -> bool:
                  RightTruncatedDistribution)
     if isinstance(d, truncated):
         return isinstance(d.base_dist, (npd.Normal, npd.Cauchy, npd.Logistic))
-    return type(d) in plain
+    if type(d) in plain:
+        return True
+    # A subclass written outside NumPyro that defines its own icdf is trusted.
+    owner = next((k for k in type(d).__mro__ if "icdf" in k.__dict__), None)
+    return owner is not None and not owner.__module__.startswith("numpyro")
 
 
 def _bounds(d):

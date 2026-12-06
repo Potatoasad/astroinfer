@@ -159,3 +159,10 @@ def test_vector_layout():
     assert ac.map(lay.pack, batch).shape == (5, 4)
     with pytest.raises(AxisError):
         ac.VectorLayout.from_template(batch)
+
+
+def test_string_keys_are_field_paths():
+    s = Scene(background=1.0, sources=Source(flux=jnp.ones(2), position=jnp.zeros((2, 2))))
+    assert s["sources.flux"].shape == (2,) and float(s["background"]) == 1.0
+    with pytest.raises(KeyError):
+        s["nothing"]
