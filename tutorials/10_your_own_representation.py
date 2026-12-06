@@ -219,9 +219,13 @@ def _():
 
     `measure_single` describes the event as a measure. The fit supports one target, `"posterior"`,
     for which it returns `N` draws from the Gaussian with equal weights, as a `DiscreteMeasure`
-    over the posterior's parameter type. `ai.Gaussian.from_affine` builds the Gaussian from a
-    typed mean and a Cholesky factor of $\Sigma$, and `ai.discretize` with an `ai.MonteCarlo` rule
-    draws the points. Any other target goes to `BaseFit.measure_single`, which rejects it.
+    over the posterior's parameter type. `ai.Gaussian(mean, scale_tril)` builds the Gaussian from
+    the mean vector and a Cholesky factor of $\Sigma$, and `ai.discretize` with an `ai.MonteCarlo`
+    rule draws the points. The Gaussian is a law over the vector of columns rather than over
+    `Star`, because `ai.Gaussian` refuses a typed mean with a constrained field: the distance of a
+    `Star` is positive, and a Gaussian reaches every real value. `ai.map` turns each drawn vector
+    into a `Star`, and `ai.DiscreteMeasure` combines these points with the rule's weights. Any
+    other target goes to `BaseFit.measure_single`, which rejects it.
     """)
     return
 
@@ -255,10 +259,13 @@ class GaussianFit(BaseFit):
         point_type = source.parameter_type
         if tuple(self.columns) != tuple(point_type.flat_field_specs()):
             raise ValueError(f"the columns {self.columns} are not the fields of {point_type.__name__}")
-        mean = point_type(**dict(zip(self.columns, self.mean)))
-        gaussian = ai.Gaussian.from_affine(mean, np.linalg.cholesky(self.cov), point_type)
-        rule = ai.MonteCarlo(N=500 if N is None else N)
-        return ai.discretize(gaussian, rule=rule, key=seed)
+        # The Gaussian is a law over the vector of columns: a Gaussian over `Star` itself is
+        # refused, because `distance` is positive and a Gaussian reaches every real value.
+        gaussian = ai.Gaussian(jnp.asarray(self.mean), jnp.asarray(np.linalg.cholesky(self.cov)))
+        nodes = ai.discretize(gaussian, rule=ai.MonteCarlo(N=500 if N is None else N), key=seed)
+        points = ai.map(lambda x: point_type(**dict(zip(self.columns, x))), nodes.points)
+        return ai.DiscreteMeasure(points, nodes.log_weight_factors, nodes.integration_axes,
+                                  normalized=True)
 
     def save(self, directory):
         ai.io.write_json(directory / "gaussian.json", {

@@ -683,15 +683,23 @@ def _():
 def _(Lambda_true, found_injections, population):
     detected_population = found_injections.reweight(
         log_values=population(Lambda_true).logpdf(found_injections.points))
-    detected_population
+
+    _log_w = detected_population.log_weights.values
+    _ess = jnp.exp(2 * jax.scipy.special.logsumexp(_log_w)
+                   - jax.scipy.special.logsumexp(2 * _log_w))
+    mo.vstack([
+        detected_population,
+        mo.md(f"`detected_population.log_mass` = {float(detected_population.log_mass):.3f}; "
+              f"effective sample size of the weights: {float(_ess):,.0f}."),
+    ])
     return (detected_population,)
 
 
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    The log mass is $-0.740$, the $\log\hat\alpha$ found above, and the effective sample size in
-    `detected_population.diagnostics()` is 15,708, the selection $N_\mathrm{eff}$. Resampled in
+    The log mass is $-0.740$, the $\log\hat\alpha$ found above, and the effective sample size of
+    the weights, $(\sum_j w_j)^2/\sum_j w_j^2$, is 15,708, the selection $N_\mathrm{eff}$. Resampled in
     proportion to their weights, these points should look like the detected stars of the
     simulated survey:
     """)
@@ -735,7 +743,7 @@ def _(Lambda_true, detection_probability, population):
 def _():
     mo.md(r"""
     $\log\alpha = -0.733$. Its derivative with respect to $\mu_L$ is 1.08, because a brighter
-    population is easier to detect, and its derivative with respect to $\sigma_L$ is 0.064.
+    population is easier to detect, and its derivative with respect to $\sigma_L$ is 0.063.
 
     ## Summary
 

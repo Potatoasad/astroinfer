@@ -413,7 +413,8 @@ def _():
 def _():
     mo.md(r"""
     The data are five observations of 20 flips. The display of the data lists the batch axis
-    $j$, with 5 entries, and the core axis $k$, with 20.
+    $j$, with 5 entries, under *Batch*, and the core axis `flip` under *Intrinsic*. The field
+    `heads` has shape (5, 20), and $k$ indexes the flips.
     """)
     return
 

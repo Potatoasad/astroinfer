@@ -24,6 +24,7 @@ with app.setup:
     import astroinfer as ai
     from astroinfer import MeasurementProcess, parameter, parameter_dataclass
     from astroinfer.generative import Distribution, GenerativeModel, TruncatedNormal, product
+    from astroinfer.representations import measure_info
 
     import _style as style
 
@@ -532,18 +533,27 @@ def _():
 @app.cell
 def _(catalog):
     events = catalog.measure(target="likelihood")
-    events
+    _info = measure_info(events)
+    _log_mass = np.asarray(events.log_mass.values)
+    mo.vstack([
+        events,
+        mo.md(f"`measure_info(events)`: representation `{_info['representation']}`, target "
+              f"`{_info['target']}`, columns `{_info['columns']}`, normalization "
+              f"`{_info['normalization']}`, {len(_info['events'])} events. `events.log_mass` "
+              f"runs from {_log_mass.min():.4f} to {_log_mass.max():.4f}."),
+    ])
     return (events,)
 
 
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    The display writes the integral against event $e$ as a weighted sum over its draws,
-    $\sum_p w_{ep}\,f(\theta_{ep})$. Its axes table lists the `event` axis, with 40 entries, which
-    integration keeps, and the `pe_node` axis, with 1000 draws per event, which integration sums
-    over. Below the points and weights come the export metadata. The log mass of every event is
-    2.4849, or $\ln 12$, because the PE prior is the constant $1/12$. The normalization is
+    The display writes the measure of event $e$ as a weighted sum of point masses at its draws,
+    $\mu_e=\sum_p w_p\,\delta_{x_p}$. Its axes table lists the `event` axis, with 40 entries,
+    which integration keeps, and the `pe_node` axis, with 1000 draws per event, which integration
+    sums over. The export metadata are not part of the display:
+    `astroinfer.representations.measure_info(events)` returns them as a dict. The log mass of every
+    event is 2.4849, or $\ln 12$, because the PE prior is the constant $1/12$. The normalization is
     relative because the weights leave out each event's PE evidence, a constant that does not
     depend on $\Lambda$. The draws are the same as those of `catalog.dataproduct()`.
 
