@@ -13,14 +13,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..axes import with_axes
 from ..display import latex_name
-from ..parameters import Parameters, coerce, parameter, parameter_dataclass
+from ..measurement import coerce, plain
+from ..parameters import Parameters, parameter, parameter_dataclass
 from ..population import as_population_model
-from ..posterior import PosteriorData, _is_sample_stat
 from .likelihoods import (
+    OBSERVATION,
     FixedDataLikelihood,
     JointPopulationLikelihood,
     PopulationLikelihood,
+    observations,
 )
 from .runner import _resolve_seed
 
@@ -28,6 +31,32 @@ from .runner import _resolve_seed
 LOCAL_PREFIX = "theta."
 # numpyro scope for the internal sites of prior blocks used as local priors.
 _BLOCK_SCOPE = "_local"
+
+
+def _posterior_parts():
+    from ..posterior import PosteriorData, _is_sample_stat
+
+    return PosteriorData, _is_sample_stat
+
+
+def _named(value, dims):
+    """A typed value with its batch axes named ``dims``."""
+    if value.batch_axes == tuple(dims):
+        return value
+    return with_axes(value, tuple(dims))
+
+
+def _plain_dict(values, dims):
+    """``{name: plain array}`` with the axes ``dims`` first."""
+    return {k: plain(v, dims) for k, v in dict(values).items()}
+
+
+def _supports(parameter_type):
+    """``{dotted path: NumPyro constraint}``; fields without one are real."""
+    from numpyro.distributions import constraints
+
+    return {k: (s if s is not None else constraints.real)
+            for k, s in parameter_type.leaf_supports().items()}
 
 
 def _prior_variables(key, prior) -> tuple[str, ...]:
@@ -155,6 +184,7 @@ def _hyperparameter_posterior(
     other site an extra. Without one, theta gets a type built from every
     sampled hyperparameter (including variables set by prior blocks).
     """
+    PosteriorData, _is_sample_stat = _posterior_parts()
     stats = dict(sample_stats)
     others = {}
     for name, value in sites.items():
@@ -180,7 +210,8 @@ def _hyperparameter_posterior(
             "give every hyperparameter a prior."
         )
 
-    theta = cls.from_dict({k: jnp.asarray(others.pop(k)) for k in names})
+    theta = cls.from_dict({k: jnp.asarray(others.pop(k)) for k in names},
+                          batch_axes=sample_dims)
     return PosteriorData(
         theta=theta,
         sample_stats=stats,
@@ -241,6 +272,7 @@ def parameter_estimation(
     else:
         d = {k: float(v) for k, v in dict(d).items()}
 
+    PosteriorData, _is_sample_stat = _posterior_parts()
     seed = _resolve_seed(seed)
 
     sampler = run_sampler(
@@ -262,7 +294,8 @@ def parameter_estimation(
             len(sample_dims),
             latex=r"\theta",
         )
-    theta = parameter_type.from_dict({k: jnp.asarray(sites[k]) for k in names})
+    theta = parameter_type.from_dict({k: jnp.asarray(sites[k]) for k in names},
+                                     batch_axes=sample_dims)
 
     stats = dict(sample_stats)
     extras = {}
@@ -278,7 +311,8 @@ def parameter_estimation(
     )
 
     taken = set(names) | set(stats) | set(extras)
-    for name, value in measurement.derived_parameters(theta).items():
+    derived = _plain_dict(measurement.derived_parameters(theta), sample_dims)
+    for name, value in derived.items():
         if name not in taken:
             extras[name] = value
 
@@ -422,7 +456,7 @@ def _core_shape(parameter_type, name, template):
             f"{parameter_type.__name__}.{name} has core axes; their lengths "
             "come from init, so pass init= a Proposal or a typed theta."
         )
-    return tuple(np.shape(template[name])[-n:])
+    return tuple(np.shape(template.to_flat_dict()[name])[-n:])
 
 
 def _local_prior_block(local_priors, factors, num_obs):
@@ -470,13 +504,18 @@ def _feasible_start(theta, Lambda, data, measurement, population, supports,
     ``attempts`` times; any left over raise an error.
     """
     num_obs = data.batch_shape[0]
+    cls = type(theta)
+
+    def flat(theta):
+        return {k: jnp.asarray(v) for k, v in theta.broadcast().to_flat_dict().items()}
 
     def feasible(theta):
-        ok = jnp.isfinite(
-            measurement.logpdf(data, theta) + population.logpdf(theta, Lambda)
-        )
+        logp = (plain(measurement.logpdf(data, theta), (OBSERVATION,))
+                + plain(population.logpdf(theta, Lambda), (OBSERVATION,)))
+        ok = jnp.isfinite(logp)
+        values = flat(theta)
         for name, support in supports.items():
-            inside = jnp.asarray(support.check(jnp.asarray(theta[name])))
+            inside = jnp.asarray(support.check(values[name]))
             ok &= inside.reshape(num_obs, -1).all(axis=1)
         return np.asarray(ok)
 
@@ -485,13 +524,12 @@ def _feasible_start(theta, Lambda, data, measurement, population, supports,
         if ok.all():
             break
         key, sub = jax.random.split(key)
-        fresh = redraw.sample(data, sub, Lambda=Lambda)
-
-        def keep_feasible(old, new, ok=ok):
-            mask = ok.reshape((num_obs,) + (1,) * (jnp.ndim(old) - 1))
-            return jnp.where(mask, old, new)
-
-        theta = jax.tree_util.tree_map(keep_feasible, theta, fresh)
+        fresh = flat(redraw.sample(data, sub, Lambda=Lambda))
+        old = flat(theta)
+        theta = cls.from_dict({
+            k: jnp.where(ok.reshape((num_obs,) + (1,) * (old[k].ndim - 1)), old[k], fresh[k])
+            for k in old
+        }, batch_axes=(OBSERVATION,))
         ok = feasible(theta)
 
     if not ok.all():
@@ -575,7 +613,6 @@ def joint_population_inference(
     from numpyro.distributions import Distribution, ImproperUniform
     from numpyro.infer import init_to_value
 
-    from ..latent import LatentSpace
     from ..measurement import Proposal
 
     seed = _resolve_seed(seed)
@@ -583,10 +620,10 @@ def joint_population_inference(
     if parameter_type is None or measurement.data_type is None:
         raise TypeError("MeasurementProcess must define parameter_type and data_type")
 
-    data = coerce(data, measurement.data_type)
-    if len(data.batch_shape) != 1 or data.batch_shape[0] == 0:
-        raise ValueError(f"Expected data.batch_shape == (E,), got {data.batch_shape}")
+    data = observations(data, measurement.data_type)
     num_obs = data.batch_shape[0]
+    if num_obs == 0:
+        raise ValueError("No observations provided")
 
     population = as_population_model(pop_model, parameter_type, conditioned_on)
     if population.parameter_type is not parameter_type:
@@ -617,6 +654,7 @@ def joint_population_inference(
         theta0 = coerce(init, parameter_type)
         if theta0.batch_shape != (num_obs,):
             raise ValueError(f"init must have batch shape ({num_obs},), got {theta0.batch_shape}")
+        theta0 = _named(theta0, (OBSERVATION,))
         init_kind = "theta"
     else:
         theta0 = None
@@ -640,7 +678,7 @@ def joint_population_inference(
     if set_only:
         raise KeyError(f"local_priors set {sorted(set_only)} without a density")
 
-    supports = LatentSpace.default(parameter_type).supports
+    supports = _supports(parameter_type)
     local_sites = {}
     if local_priors:
         local_sites["_local_priors"] = _local_prior_block(local_priors, factors, num_obs)
@@ -672,8 +710,9 @@ def joint_population_inference(
             theta0, Lambda0, data, measurement, population, site_supports,
             redraw=init if isinstance(init, Proposal) else None, key=key,
         )
+        start = theta0.broadcast().to_flat_dict()
         values = {
-            LOCAL_PREFIX + k: jnp.asarray(theta0[k]) for k in site_supports
+            LOCAL_PREFIX + k: jnp.asarray(start[k]) for k in site_supports
         }
         # Lambda starts where theta_i was drawn, for hyperpriors that are
         # plain distributions (sites of prior blocks keep the default).
@@ -696,9 +735,12 @@ def joint_population_inference(
     measurement.population_sampler = sampler
 
     # ---------------------------------------------- assemble the posterior
+    PosteriorData, _ = _posterior_parts()
     sites, sample_stats, sample_dims = _sampler_arrays(sampler)
+    local_dims = tuple(sample_dims) + (OBSERVATION,)
     local = parameter_type.from_dict(
-        {k: jnp.asarray(sites[LOCAL_PREFIX + k]) for k in field_names}
+        {k: jnp.asarray(sites[LOCAL_PREFIX + k]) for k in field_names},
+        batch_axes=local_dims,
     )
     hyper_sites = {
         k: v for k, v in sites.items()
@@ -721,8 +763,9 @@ def joint_population_inference(
         },
     )
 
-    derived = dict(population.derived_parameters(local, posterior.theta))
-    for name, value in measurement.derived_parameters(local).items():
+    Lambda = _named(posterior.theta, sample_dims)
+    derived = _plain_dict(population.derived_parameters(local, Lambda), local_dims)
+    for name, value in _plain_dict(measurement.derived_parameters(local), local_dims).items():
         if name in derived:
             raise ValueError(
                 f"Derived quantity {name!r} is defined by both the population "

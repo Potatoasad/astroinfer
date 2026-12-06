@@ -2,7 +2,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
-
 from astroinfer import MeasurementProcess, parameter_dataclass
 from astroinfer.detection import DetectionTrigger, ThresholdTrigger
 
@@ -29,7 +28,7 @@ class ToyMeasurement(MeasurementProcess):
         return jax.scipy.stats.norm.logpdf(d.snr, theta.x, 1.0)
 
     def derived_parameters(self, theta):
-        return {"x2": jnp.asarray(theta["x"]) ** 2}
+        return {"x2": jnp.asarray(theta.x) ** 2}
 
 
 def test_detect_typed_data():
@@ -63,8 +62,8 @@ def test_trigger_display():
     assert "threshold" in html and "8" in html and ".injections" in html
 
 
-def test_parameters_mask_and_index_arrays():
+def test_parameters_index_arrays():
     t = Theta(x=np.arange(5.0))
-    np.testing.assert_array_equal(t[np.array([True, False, True, False, False])].x, [0.0, 2.0])
+    np.testing.assert_array_equal(t[np.array([0, 2])].x, [0.0, 2.0])
     np.testing.assert_array_equal(t[[4, 1]].x, [4.0, 1.0])
     assert t[np.int64(3)].batch_shape == ()

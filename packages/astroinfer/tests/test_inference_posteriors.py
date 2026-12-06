@@ -12,6 +12,7 @@ import numpy as np
 import numpyro.distributions as dist
 import pytest
 from astroinfer import (
+    AxisError,
     Catalog,
     MeasurementProcess,
     PopulationModel,
@@ -81,6 +82,9 @@ class TypedGaussian(Gaussian):
     """Declares a hyperparameter type, so Lambda arrives typed."""
     hyperparameter_type = Hyper
 
+    def sample_single(self, Lambda, key):
+        return Theta(x=Lambda.mu + Lambda.sigma * jax.random.normal(key))
+
     def logpdf_single(self, theta, Lambda):
         assert isinstance(Lambda, Hyper)
         return norm.logpdf(theta.x, Lambda.mu, Lambda.sigma)
@@ -99,7 +103,7 @@ class AroundData(Proposal):
 
 @pytest.fixture(scope="module")
 def data():
-    theta = Gaussian().sample(TRUTH, key=1, shape=(E,))
+    theta = Gaussian().sample(TRUTH, key=1, N=E)
     return Noisy().sample(theta, key=2)
 
 
@@ -262,7 +266,7 @@ LAMBDAS = Hyper(mu=jnp.array([-1.0, 0.0, 2.0]), sigma=jnp.array([0.5, 1.0, 2.0])
 
 @pytest.mark.parametrize("population", [Gaussian(), TypedGaussian()])
 def test_batched_lambda(population):
-    theta = population.sample(LAMBDAS, key=0, shape=(2000,))
+    theta = population.sample(LAMBDAS, key=0, N=2000)
     assert theta.batch_shape == (3, 2000)
     np.testing.assert_allclose(theta.x.mean(axis=1), LAMBDAS.mu, atol=0.15)
     np.testing.assert_allclose(theta.x.std(axis=1), LAMBDAS.sigma, rtol=0.1)
@@ -271,19 +275,20 @@ def test_batched_lambda(population):
     expected = norm.logpdf(theta.x, LAMBDAS.mu[:, None], LAMBDAS.sigma[:, None])
     np.testing.assert_allclose(logp, expected, rtol=1e-5)
 
-    with pytest.raises(ValueError, match="must start with"):
+    # Automatic names pair from the right: 2 draws cannot pair with 3 Lambdas.
+    with pytest.raises(AxisError):
         population.logpdf(Theta(x=jnp.zeros((4, 2))), LAMBDAS)
 
 
 def test_dict_lambda_is_one_point():
-    theta = Gaussian().sample({"mu": 0.0, "sigma": 1.0}, key=0, shape=(5,))
+    theta = Gaussian().sample({"mu": 0.0, "sigma": 1.0}, key=0, N=5)
     assert theta.batch_shape == (5,)
 
 
 def test_batched_lambda_reaches_generative_populations():
     model = GenerativeModel(TruncatedNormal("x", "mu", "sigma", -50.0, 50.0), order=["x"])
     population = PopulationModel.from_generative(model, Theta)
-    theta = population.sample(LAMBDAS, key=0, shape=(2000,))
+    theta = population.sample(LAMBDAS, key=0, N=2000)
     assert theta.batch_shape == (3, 2000)
     np.testing.assert_allclose(theta.x.mean(axis=1), LAMBDAS.mu, atol=0.15)
     logp = population.logpdf(theta, LAMBDAS)

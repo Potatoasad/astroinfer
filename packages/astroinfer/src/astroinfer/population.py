@@ -1,41 +1,34 @@
 """The population model p(theta | Lambda).
 
-Users subclass ``PopulationModel`` and write the unbatched model:
+Users subclass ``PopulationModel`` and write the model for ONE object:
 ``sample_single(Lambda, key)`` and ``logpdf_single(theta, Lambda)``. It is a
-:class:`~astroinfer.distributions.ConditionalDistribution` with theta as the
-output and Lambda as the condition, so batching, keys and the display are
-shared with ``MeasurementProcess``.
+core ``ConditionalDistribution`` with input Lambda (``hyperparameter_type``)
+and output theta (``parameter_type``), so batching over named axes, keys and
+``.condition`` come from ``astroinfer_core``.
 
-Lambda, the hyperparameter dict, is passed unbatched to every element. Under
-``vmap``, terms that depend only on Lambda (normalisation constants, CDF
-grids) are computed once per call, not once per element.
+Lambda reaches the ``*_single`` methods as a dict of floats, or as a
+``hyperparameter_type`` object when one is declared. A dict Lambda is one
+point shared by every element; a typed Lambda with batch axes is mapped over.
 
-``PopulationLikelihood`` calls the batched ``sample`` and ``logpdf``. When the
-code being wrapped is already batched, override those directly instead of the
-single versions.
-
-A ``GenerativeModel`` is adapted with ``PopulationModel.from_generative``;
-``PopulationLikelihood`` does this automatically.
+A ``GenerativeModel`` (the dict-based machinery of :mod:`astroinfer.generative`)
+is adapted with ``PopulationModel.from_generative`` and a core law with
+``DistributionPopulation``; ``as_population_model`` picks the adapter.
 """
 import inspect
-import contextvars
-import warnings
 from dataclasses import dataclass
 from functools import wraps
-from math import prod
+from typing import Any, ClassVar
 
 import jax
+import jax.numpy as jnp
+from astroinfer_core._batch import discover
+from astroinfer_core._random import as_key, keys_for
 
-from . import axes as _axes
-from .distributions import ConditionalDistribution
-from .distributions.base import (
-    _named_keys,
-    _positional_names,
-    sample_shape,
-)
-from .distributions.schema import is_parameter_type, or_untyped
+from .axes import AxisLayout, map
+from .distributions import ConditionalDistribution, Distribution
 from .generative import GenerativeModel
-from .parameters import Parameters, coerce
+from .measurement import _alias_types, _ScienceDisplay, coerce, draw_axes, resolve_key
+from .parameters import Parameters
 
 # Seeds for GenerativeModel draws stay strictly inside (0, 1), so the
 # inverse CDF never lands on a support edge.
@@ -58,211 +51,76 @@ def _is_generative(model):
     return all(hasattr(model, a) for a in ("order", "sample", "log_prob"))
 
 
-def _lambda_batch_shape(Lambda):
-    """Batch axes of Lambda. Only a typed Lambda has any; a dict is one point."""
-    return Lambda.batch_shape if isinstance(Lambda, Parameters) else ()
+# Position of Lambda among the arguments (after self) of each single method.
+_LAMBDA_ARGUMENT = {
+    "sample_single": 0,
+    "logpdf_single": 1,
+    "from_unit_single": 1,
+    "derived_parameters_single": 1,
+}
 
 
-# Set while an old-style override (``sample(..., shape=())``) runs with a
-# ``shape`` that the wrapper derived from ``N``, so that the override passing
-# it on to ``super().sample(shape=...)`` does not warn.
-_SHAPE_FROM_N = contextvars.ContextVar("_SHAPE_FROM_N", default=False)
-
-
-def _resolve_n(N, shape):
-    """``N``, or the deprecated ``shape=`` in its place."""
-    if shape is None:
-        return N
-    if N is not None:
-        raise TypeError("Pass N or shape, not both")
-    if _SHAPE_FROM_N.get():
-        return shape
-    warnings.warn(
-        "PopulationModel.sample(shape=) is deprecated; use N= instead.",
-        DeprecationWarning, stacklevel=3,
-    )
-    return shape
-
-
-def _lambda_layout(Lambda):
-    """Named layout of a typed Lambda; empty for a dict; None if unnamed batched."""
-    return Lambda.batch_layout if isinstance(Lambda, Parameters) else _axes.AxisLayout()
-
-
-def _name_like(out, names):
-    """Name the leading axes of every array or object in ``out`` with ``names``."""
-    if not names:
-        return out
-
-    def one(x):
-        if _axes.is_unit(x) or (hasattr(x, "ndim") and x.ndim >= len(names)):
-            return _axes.with_axes(x, names)
-        return x
-
-    return jax.tree_util.tree_map(one, out, is_leaf=_axes.is_unit)
-
-
-def _over_lambda_sample(fn):
-    """Let an overridden ``sample`` take a typed Lambda with batch axes.
-
-    Each Lambda element gets its own key, through ``ai.map``. With named
-    Lambda axes the output has those axes followed by the sample axis
-    ``axis``; without names, batch shape ``Lambda.batch_shape + N``.
-    Overrides written against the old ``sample(Lambda, key, shape=())``
-    signature receive ``shape=``. Other keywords of the override (such as
-    ``seeds=``) are passed through, the same for every Lambda.
-    """
-    if getattr(fn, "_over_lambda", False):
+def _typed_lambda(fn, position):
+    """``fn`` with its Lambda argument converted by ``self._user_lambda``."""
+    if getattr(fn, "_typed_lambda", False):
         return fn
-    takes_n = "N" in inspect.signature(fn).parameters
+    try:
+        names = list(inspect.signature(fn).parameters)[1:]
+    except (TypeError, ValueError):
+        names = []
+    keyword = names[position] if position < len(names) else None
 
     @wraps(fn)
-    def sample(self, Lambda, key=None, *, N=None, shape=None, axis=None, **kwargs):
-        N = _resolve_n(N, shape)
-        size = {"N": N} if takes_n else {"shape": sample_shape(N)}
-        # A key is resolved only if given: an override drawing from a fixed
-        # seed bank (``seeds=``) needs none.
-        rng = None if key is None else self._resolve_key(key)
-        layout = _lambda_layout(Lambda)
-        token = _SHAPE_FROM_N.set(not takes_n)
-        try:
-            if layout is None:
-                # Unnamed batched Lambda: positional, sample axes last.
-                batch = Lambda.batch_shape
-                names = _positional_names(batch)
-                L = Lambda.broadcast()._with_names(names)
-                keys = None if rng is None else _named_keys(
-                    rng, _axes.AxisLayout(names, batch)
-                )
+    def method(self, *args, **kwargs):
+        if len(args) > position:
+            args = list(args)
+            args[position] = self._user_lambda(args[position])
+        elif keyword in kwargs:
+            kwargs[keyword] = self._user_lambda(kwargs[keyword])
+        return fn(self, *args, **kwargs)
 
-                def one(L, k):
-                    return fn(self, self._user_lambda(L), k, **size, **kwargs)
-
-                return _axes._map(one, (L, keys), {}, positional_output=True)
-
-            if N is not None and (layout.ndim or axis is not None):
-                if axis is None:
-                    raise _axes.AxisError(
-                        "Lambda has named axes, so name the sample axis too: "
-                        "sample(Lambda, key, N=n, axis='draw')"
-                    )
-            sample_names = (axis,) if (axis is not None and N is not None) else ()
-
-            def one(L, k):
-                out = fn(self, self._user_lambda(L), k, **size, **kwargs)
-                return _name_like(out, sample_names)
-
-            if not layout.ndim:
-                return one(Lambda, rng)
-            keys = None if rng is None else _named_keys(rng, layout)
-            return _axes.map(one, Lambda, keys)
-        finally:
-            _SHAPE_FROM_N.reset(token)
-
-    sample._over_lambda = True
-    return sample
-
-
-def _over_lambda_density(fn):
-    """Let an overridden ``fn(theta, Lambda)`` take a typed Lambda with batch axes.
-
-    The override is batched over theta and takes ONE Lambda, so ``ai.map``
-    maps over Lambda's axes only; theta keeps its other axes. Without names,
-    theta's batch shape must start with Lambda's: Lambda element k applies
-    to theta[k, ...].
-    """
-    if getattr(fn, "_over_lambda", False):
-        return fn
-
-    @wraps(fn)
-    def density(self, theta, Lambda):
-        layout = _lambda_layout(Lambda)
-        theta = coerce(theta, self.parameter_type)
-
-        if layout is None:
-            batch = Lambda.batch_shape
-            theta = theta.broadcast()
-            if theta.batch_shape[:len(batch)] != batch:
-                raise ValueError(
-                    f"theta batch shape {theta.batch_shape} must start with "
-                    f"the Lambda batch shape {batch}"
-                )
-            lead = _positional_names(batch)
-            rest = _positional_names(theta.batch_shape[len(batch):], "__rest")
-            t = theta._with_names(lead + rest) if theta.batch_shape else theta
-            L = Lambda.broadcast()._with_names(lead)
-
-            def one(t, L):
-                return fn(self, t, self._user_lambda(L))
-
-            return _axes._map(
-                one, (t, L), {}, only=lead, inner_names=False,
-                positional_output=True,
-            )
-
-        def one(t, L):
-            out = fn(self, t, self._user_lambda(L))
-            names = t.batch_axes if isinstance(t, Parameters) else ()
-            return _name_like(out, names or ())
-
-        if not layout.ndim:
-            return one(theta, Lambda)
-        return _axes._map(one, (theta, Lambda), {}, only=layout.names)
-
-    density._over_lambda = True
-    return density
+    method._typed_lambda = True
+    return method
 
 
 @dataclass(eq=False)
-class PopulationModel(ConditionalDistribution):
+class PopulationModel(_ScienceDisplay, ConditionalDistribution):
     """
-    Population model p(theta | Lambda).
+    Population model p(theta | Lambda) for ONE object.
 
     Subclasses define:
-        parameter_type                      the theta type, e.g. GWParams
-        logpdf_single(theta, Lambda)        -> log p(theta | Lambda), a scalar
+        parameter_type                      the theta type (core: output_type)
         sample_single(Lambda, key)          -> one theta ~ p(. | Lambda)
+        logpdf_single(theta, Lambda)        -> log p(theta | Lambda), a scalar
 
     Optionally:
         hyperparameter_type                 a parameter dataclass for Lambda
+                                            (core: input_type)
         derived_parameters_single(theta, Lambda)
-                                            -> dict of quantities that depend
-                                               on theta and Lambda, e.g.
-                                               subpopulation membership
+                                            -> dict of quantities of one theta
+                                               under one Lambda
 
-    The base class provides the batched ``logpdf(theta, Lambda)``,
-    ``sample(Lambda, key=None, N=None)`` and
-    ``derived_parameters(theta, Lambda)``. As a ``ConditionalDistribution``
-    its output type is ``parameter_type`` (also readable as ``data_type``)
-    and its condition type is ``hyperparameter_type``.
+    ``sample(Lambda, key, N=, axis=)`` puts the draw axes after Lambda's
+    batch axes; ``N`` may be a tuple, with one name per entry in ``axis``.
 
-    Lambda reaches the ``_single`` methods as a dict of floats, or as a
-    ``hyperparameter_type`` object when one is declared. ``sample``,
-    ``logpdf`` and ``derived_parameters`` also accept a typed Lambda with
-    batch axes (e.g. ``posterior.theta`` from population inference) and vmap
-    over them; this holds for subclasses that override those methods too.
-
-    PopulationLikelihood without a proposal estimates each event's integral
-    with draws from ``sample`` under a fixed key, and differentiates through
-    them. That needs ``sample_single`` to be a smooth function of
-    (key, Lambda): location-scale transforms or inverse CDFs of uniforms, not
-    rejection sampling or a hard categorical choice of subpopulation. If
-    ``sample_single`` is not smooth in Lambda, set
-    ``differentiable_sample = False``. The likelihood then refuses to run
-    without a proposal, and ``sample`` remains usable at fixed Lambda, for
-    instance for injections or predictive checks.
+    The population likelihood without a proposal differentiates through
+    draws made with a fixed key. That needs ``sample_single`` to be a smooth
+    function of (key, Lambda): location-scale transforms or inverse CDFs of
+    uniforms. Otherwise set ``differentiable_sample = False``; the likelihood
+    then asks for a proposal.
 
     ``logpdf_single`` should return -inf outside the support without an
     infinite derivative: evaluate at a safe point and mask with
-    ``jnp.where``, otherwise out-of-support proposal draws give NaN
-    gradients for the whole batch.
+    ``jnp.where``, otherwise out-of-support draws give NaN gradients.
     """
 
     _category = "Population model"
+    _contract_methods = ("sample_single", "logpdf_single", "from_unit_single",
+                         "derived_parameters_single")
 
-    parameter_type = None
-    hyperparameter_type = None
-    differentiable_sample = True
+    parameter_type: ClassVar[Any] = None
+    hyperparameter_type: ClassVar[Any] = None
+    differentiable_sample: ClassVar[bool] = True
 
     density_latex = r"\pi"
     _output_symbol = r"\theta"
@@ -270,33 +128,23 @@ class PopulationModel(ConditionalDistribution):
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
-        # Overrides of the batched methods also accept batched Lambda.
-        for name, wrap in (
-            ("sample", _over_lambda_sample),
-            ("logpdf", _over_lambda_density),
-            ("derived_parameters", _over_lambda_density),
-        ):
+        _alias_types(cls, "hyperparameter_type", "parameter_type")
+        for name, position in _LAMBDA_ARGUMENT.items():
             if name in cls.__dict__:
-                setattr(cls, name, wrap(cls.__dict__[name]))
+                setattr(cls, name, _typed_lambda(cls.__dict__[name], position))
+
+    @property
+    def input_type(self):
+        return self.hyperparameter_type
+
+    @property
+    def output_type(self):
+        return self.parameter_type
 
     @property
     def data_type(self):
         """The output type, theta; the same as ``parameter_type``."""
         return self.parameter_type
-
-    def _output_type(self):
-        return or_untyped(self.parameter_type)
-
-    def _condition_type(self):
-        return or_untyped(self.hyperparameter_type)
-
-    # A dict Lambda stays whole and a typed Lambda is batched; each element
-    # is converted by _user_lambda.
-    def _coerce_conditions(self, values):
-        return values
-
-    def _single_conditions(self, values):
-        return (self._user_lambda(values[0]),)
 
     def _user_lambda(self, Lambda):
         """Lambda as the user's code expects it: typed if declared, else a dict."""
@@ -306,7 +154,7 @@ class PopulationModel(ConditionalDistribution):
         if isinstance(Lambda, cls):
             return Lambda
         if isinstance(Lambda, Parameters):
-            Lambda = Lambda.to_dict()
+            Lambda = Lambda.to_flat_dict()
         return cls.from_dict(Lambda)
 
     # ========================================================
@@ -314,14 +162,10 @@ class PopulationModel(ConditionalDistribution):
     # ========================================================
 
     def sample_single(self, Lambda, key):
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement sample_single"
-        )
+        raise NotImplementedError(f"{type(self).__name__} does not implement sample_single")
 
     def logpdf_single(self, theta, Lambda):
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement logpdf_single"
-        )
+        raise NotImplementedError(f"{type(self).__name__} does not implement logpdf_single")
 
     def derived_parameters_single(self, theta, Lambda):
         """Quantities of one theta under one Lambda; none by default."""
@@ -331,31 +175,32 @@ class PopulationModel(ConditionalDistribution):
     # Batched API
     # ========================================================
 
-    def sample(self, Lambda, key=None, *, N=None, shape=None, axis=None):
-        """
-        Draw theta ~ p(theta | Lambda) with sample axes ``N``.
+    def _draw_keys(self, Lambda, key, N, axis):
+        lay = AxisLayout.union(self.batch_layout, discover(Lambda), what="sample")
+        sizes, names = draw_axes(N, axis, lay.names)
+        full = AxisLayout(lay.names + names, lay.shape + sizes)
+        return keys_for(as_key(resolve_key(key)), full)
 
-        A typed Lambda with named batch axes gives those axes followed by
-        the sample axis ``axis``; an unnamed batched Lambda gives batch shape
-        ``Lambda.batch_shape + N``. ``shape=`` is a deprecated name for ``N``.
-
-        key:
-            Required: a JAX key, int seed, or ``np.random.Generator``.
+    def sample(self, Lambda, key=None, *, N=None, axis=None):
         """
-        return super().sample(Lambda, key, N=_resolve_n(N, shape), axis=axis)
+        theta ~ p(theta | Lambda): one per Lambda, or ``N`` per Lambda along
+        new axes ``axis`` (default ``draw``) after Lambda's batch axes. ``N``
+        may be a tuple of sizes with a tuple of names.
+        """
+        keys = self._draw_keys(Lambda, key, N, axis)
+        return map(lambda p, L, k: p.sample_single(L, key=k), self, Lambda, keys)
 
     def logpdf(self, theta, Lambda):
-        """log p(theta | Lambda), with theta's batch shape."""
-        return super().logpdf(theta, Lambda)
+        """log p(theta | Lambda), aligned by axis name."""
+        return super().logpdf(coerce(theta, self.parameter_type), Lambda)
 
     def derived_parameters(self, theta, Lambda):
-        """``derived_parameters_single`` over theta's batch shape."""
-        if (
-            type(self).derived_parameters_single
-            is PopulationModel.derived_parameters_single
-        ):
+        """``derived_parameters_single`` mapped over theta's and Lambda's axes."""
+        if (getattr(type(self).derived_parameters_single, "__wrapped__", None)
+                or type(self).derived_parameters_single) is _BASE_DERIVED:
             return {}
-        return self._evaluate("derived_parameters_single", (theta,), (Lambda,), {})
+        theta = coerce(theta, self.parameter_type)
+        return map(lambda p, t, L: p.derived_parameters_single(t, L), self, theta, Lambda)
 
     # ========================================================
     # Adapters
@@ -364,9 +209,7 @@ class PopulationModel(ConditionalDistribution):
     @staticmethod
     def from_generative(model, parameter_type, *, conditioned_on=None):
         """A ``GenerativeModel`` as a population model over ``parameter_type``."""
-        return GenerativePopulation(
-            model, parameter_type, conditioned_on=conditioned_on
-        )
+        return GenerativePopulation(model, parameter_type, conditioned_on=conditioned_on)
 
     # ========================================================
     # Display
@@ -380,10 +223,11 @@ class PopulationModel(ConditionalDistribution):
             ),
             ".logpdf": "Log population density",
         }
-        return [
-            (name, sig, text.get(name, desc))
-            for name, sig, desc in super()._display_methods(cond_tex, out_tex)
-        ]
+        return [(name, sig, text.get(name, desc))
+                for name, sig, desc in super()._display_methods(cond_tex, out_tex)]
+
+
+_BASE_DERIVED = PopulationModel.derived_parameters_single
 
 
 class GenerativePopulation(PopulationModel):
@@ -413,39 +257,48 @@ class GenerativePopulation(PopulationModel):
         missing_ext = self.external - set(self.conditioned_on)
         if missing_ext:
             raise ValueError(
-                f"The model conditions on external variables "
-                f"{sorted(missing_ext)}; supply them in conditioned_on."
+                f"The model conditions on external variables {sorted(missing_ext)}; "
+                "supply them in conditioned_on."
             )
-
         required = set(parameter_type.flat_field_specs())
         missing = required - set(model.order) - set(self.conditioned_on)
         if missing:
-            raise ValueError(
-                f"Population model is missing parameters {sorted(missing)}"
-            )
+            raise ValueError(f"Population model is missing parameters {sorted(missing)}")
 
-    def sample(self, Lambda, key=None, *, N=None):
-        shape = sample_shape(N)
-        seeds = uniform_seeds(self.model.order, self._resolve_key(key), shape)
-        drawn = self.model.sample(
-            Lambda, seeds=seeds, conditioned_on=self.conditioned_on
-        )
-        theta = self.parameter_type.from_dict(drawn)
-        if theta.batch_shape != shape:
-            theta = theta.broadcast(shape)
-        return theta
+    def _draw(self, Lambda, key, sizes, names):
+        seeds = uniform_seeds(self.model.order, key, sizes)
+        drawn = self.model.sample(self._user_lambda(Lambda), seeds=seeds,
+                                  conditioned_on=self.conditioned_on)
+        values = {k: jnp.broadcast_to(drawn[k], sizes)
+                  for k in self.parameter_type.flat_field_specs()}
+        return self.parameter_type.from_dict(values, batch_axes=names or None)
+
+    def sample_single(self, Lambda, key):
+        return self._draw(Lambda, key, (), ())
+
+    def sample(self, Lambda, key=None, *, N=None, axis=None):
+        """Draws from one seed bank per Lambda: the same uniforms for every
+        Lambda given the same key."""
+        lay = discover(Lambda)
+        sizes, names = draw_axes(N, axis, lay.names)
+        key = as_key(resolve_key(key))
+        if not lay.ndim:
+            return self._draw(Lambda, key, sizes, names)
+        keys = keys_for(key, lay)
+        return map(lambda L, k: self._draw(L, k, sizes, names), Lambda, keys)
+
+    def logpdf_single(self, theta, Lambda):
+        return self.model.log_prob(theta.to_flat_dict(), Lambda)
 
     def logpdf(self, theta, Lambda):
         if self.external:
             raise ValueError(
-                "logpdf needs p(theta | Lambda) for every parameter, but the "
-                "model conditions on external variables "
-                f"{sorted(self.external)}, so it only has the "
-                "conditional density. Override log_weights, or write a "
+                "logpdf needs p(theta | Lambda) for every parameter, but the model "
+                f"conditions on external variables {sorted(self.external)}, so it only "
+                "has the conditional density. Override log_weights, or write a "
                 "PopulationModel with the full density."
             )
-        theta = coerce(theta, self.parameter_type)
-        return self.model.log_prob(theta.to_flat_dict(), Lambda)
+        return super().logpdf(theta, Lambda)
 
     def _display_config(self):
         config = {"Order": ", ".join(self.model.order)}
@@ -456,76 +309,64 @@ class GenerativePopulation(PopulationModel):
 
 class DistributionPopulation(PopulationModel):
     """
-    A ``ConditionalDistribution`` over theta, conditioned on Lambda or on
-    nothing, as a ``PopulationModel``.
+    A core law over theta, conditioned on Lambda (a ``ConditionalDistribution``)
+    or on nothing (a ``Distribution``), as a ``PopulationModel``.
 
-    ``sample`` and ``logpdf`` call the distribution's own. Its draws are
-    treated as differentiable in Lambda only if it implements
-    ``Reparameterizable`` (see :mod:`astroinfer.distributions.transport`);
-    otherwise ``differentiable_sample`` is False and ``PopulationLikelihood``
-    asks for a proposal. ``joint_population_inference`` uses only
-    ``logpdf`` and works either way. For a structured distribution, convert
-    it with ``prior.as_generative(...)`` to draw differentiably instead.
+    Draws count as differentiable in Lambda when the law declares a
+    transport from uniforms (``unit_dim``); sampling then goes through
+    ``from_unit_single``. Otherwise ``differentiable_sample`` is False and
+    the population likelihood asks for a proposal.
     """
 
     def __init__(self, distribution, parameter_type=None):
-        from .distributions.transport import Reparameterizable
-
-        out = distribution._output_type()
+        out = distribution.output_type
         if parameter_type is not None and out is not parameter_type:
             raise TypeError(
                 f"The distribution's output type is {getattr(out, '__name__', out)}, "
                 f"not the parameter type {getattr(parameter_type, '__name__', parameter_type)}"
             )
-        schema = distribution._condition_schema()
-        if schema.kind not in ("none", "single"):
-            raise TypeError(
-                "A population model takes one condition (Lambda) or none; the "
-                f"distribution's conditions are {schema}"
-            )
+        if not isinstance(distribution, (Distribution, ConditionalDistribution)):
+            raise TypeError(f"Expected a core law, got {type(distribution).__name__}")
         self.distribution = distribution
-        self.parameter_type = out
-        cond = schema.types[0] if schema.kind == "single" else None
-        self.hyperparameter_type = cond if is_parameter_type(cond) else None
-        self._unconditioned = schema.kind == "none"
-        self.differentiable_sample = isinstance(distribution, Reparameterizable)
-
-    def _lambda_args(self, Lambda):
-        return () if self._unconditioned else (Lambda,)
-
-    def sample(self, Lambda, key=None, *, N=None):
-        return self.distribution.sample(
-            *self._lambda_args(Lambda), self._resolve_key(key), N=N
+        self.parameter_type = out if out is not None else parameter_type
+        self._unconditioned = isinstance(distribution, Distribution)
+        cond = None if self._unconditioned else distribution.input_type
+        self.hyperparameter_type = (
+            cond if isinstance(cond, type) and issubclass(cond, Parameters) else None
         )
+        try:
+            unit = distribution.unit_dim
+        except Exception:  # noqa: BLE001 - a conditional may not know it
+            unit = None
+        self.unit = unit
+        self.differentiable_sample = unit is not None
 
-    # The wrapped distribution does its own batching over Lambda.
-    sample._over_lambda = True
+    def sample_single(self, Lambda, key):
+        law = self.distribution
+        if self.unit is not None:
+            u = jax.random.uniform(key, (self.unit,), minval=_SEED_EPS, maxval=1.0 - _SEED_EPS)
+            return (law.from_unit_single(u) if self._unconditioned
+                    else law.from_unit_single(u, Lambda))
+        return law.sample_single(key=key) if self._unconditioned else law.sample_single(Lambda, key=key)
 
-    def logpdf(self, theta, Lambda):
-        return self.distribution.logpdf(theta, *self._lambda_args(Lambda))
-
-    logpdf._over_lambda = True
+    def logpdf_single(self, theta, Lambda):
+        law = self.distribution
+        return law.logpdf_single(theta) if self._unconditioned else law.logpdf_single(theta, Lambda)
 
     def _display_title(self):
         return f"{type(self).__name__}[{self.distribution._display_title()}]"
-
-    def _display_model(self):
-        return self.distribution._display_model()
-
-    def _display_config(self):
-        return self.distribution._display_config()
 
 
 def as_population_model(pop_model, parameter_type, conditioned_on=None):
     """
     A ``PopulationModel`` for ``pop_model``.
 
-    A PopulationModel (including ``prior.as_generative(...)``) passes
-    through. Any other ``ConditionalDistribution`` over ``parameter_type``
-    with one condition or none is wrapped in ``DistributionPopulation``. A
-    GenerativeModel (or duck type) is wrapped in ``GenerativePopulation``.
+    A PopulationModel passes through. Any other core law over
+    ``parameter_type`` (unconditional, or conditional on Lambda) is wrapped
+    in ``DistributionPopulation``. A GenerativeModel (or duck type) is
+    wrapped in ``GenerativePopulation``.
     """
-    if isinstance(pop_model, ConditionalDistribution):
+    if isinstance(pop_model, (ConditionalDistribution, Distribution)):
         if conditioned_on:
             raise TypeError(
                 "conditioned_on applies only to a GenerativeModel; a "
@@ -539,7 +380,16 @@ def as_population_model(pop_model, parameter_type, conditioned_on=None):
             pop_model, parameter_type, conditioned_on=conditioned_on
         )
     raise TypeError(
-        "pop_model must be a PopulationModel, a ConditionalDistribution, or "
-        "a GenerativeModel (or an object with its order/sample/log_prob "
+        "pop_model must be a PopulationModel, a core distribution, or a "
+        "GenerativeModel (or an object with its order/sample/log_prob "
         f"interface), got {type(pop_model).__name__}"
     )
+
+
+__all__ = [
+    "DistributionPopulation",
+    "GenerativePopulation",
+    "PopulationModel",
+    "as_population_model",
+    "uniform_seeds",
+]

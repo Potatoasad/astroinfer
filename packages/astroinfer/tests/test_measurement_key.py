@@ -4,7 +4,6 @@ from dataclasses import dataclass
 import jax
 import numpy as np
 import pytest
-
 from astroinfer import MeasurementProcess, parameter_dataclass
 
 
@@ -68,3 +67,15 @@ def test_custom_init_without_super_samples():
 
 def test_instances_stay_hashable():
     hash(Toy())
+
+
+def test_draws_follow_named_axes():
+    m = Toy()
+    theta = Theta(x=np.zeros(4), batch_axes=("event",))
+    d = m.sample(theta, key=0, N=3, axis="noise")
+    assert d.batch_axes == ("event", "noise")
+    assert d.batch_shape == (4, 3)
+
+
+def test_core_type_names():
+    assert Toy().input_type is Theta and Toy().output_type is Obs
