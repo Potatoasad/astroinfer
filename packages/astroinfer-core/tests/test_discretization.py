@@ -134,3 +134,27 @@ def test_importance():
     assert not mu.normalized
     np.testing.assert_allclose(mu.log_mass, 0.0, atol=1e-6)
     np.testing.assert_allclose(ac.integrate(lambda x: x, over=mu), 1.0, atol=1e-6)
+
+
+@ac.parameter_dataclass
+class Thing:
+    m: float
+    s: X
+
+
+def test_mixture_fields_are_stratified():
+    spin = ac.mixture([normal_x(0.0), normal_x(10.0)], weights=jnp.array([0.2, 0.8]))
+    pop = Thing.distribution(m=dist.Normal(30.0, 5.0), s=spin)
+    for rule in (ac.Sobol(256), ac.MonteCarlo(2000), ac.Stratified(ac.Quadrature(8, family="matched"))):
+        mu = ac.discretize(pop, rule=rule, key=1)
+        assert mu.integration_axes[0] == "component"
+        np.testing.assert_allclose(ac.integrate(lambda t: t.s.x, over=mu), 8.0, atol=0.05)
+    # Weights that depend on a batch axis stay a separate factor.
+    f = ac.with_axes(jnp.array([0.1, 0.9]), ("hyper",))
+    w = ac.with_axes(jnp.stack([f.values, 1 - f.values], -1), ("hyper", "component"))
+    comps = ac.with_axes(ac.as_distribution(dist.Normal(jnp.array([0.0, 10.0]), 0.5)), ("component",))
+    pop2 = Thing.distribution(m=dist.Normal(30.0, 5.0),
+                              s=ac.mixture(X.distribution(x=comps), weights=w))
+    mu2 = ac.discretize(pop2, rule=ac.Sobol(256), key=1)
+    np.testing.assert_allclose(ac.integrate(lambda t: t.s.x, over=mu2).values, [9.0, 1.0], atol=0.03)
+    assert pop.sample(key=0, N=5).batch_shape == (5,)

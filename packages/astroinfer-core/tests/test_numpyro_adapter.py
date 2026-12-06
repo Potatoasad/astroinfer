@@ -105,3 +105,32 @@ def test_named_adapter_maps_inside_jit():
     assert d.batch_axes == ("component",)
     f = jax.jit(lambda law: law.logpdf(jnp.asarray(0.5)))
     assert f(d).axes == ("component",)
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize("d", [
+    dist.Normal(1.0, 2.0), dist.Uniform(-1.0, 3.0), dist.TruncatedNormal(0.5, 1.0, low=0.0, high=2.0),
+    dist.Beta(2.0, 3.0), dist.Exponential(1.5), dist.LogNormal(0.0, 0.5), dist.HalfNormal(2.0),
+    dist.Cauchy(0.0, 1.0), dist.Laplace(0.0, 1.0),
+])
+def test_transport_is_the_quantile_function(d):
+    law = ac.as_distribution(d)
+    assert law.unit_dim == 1
+    u = jnp.linspace(0.05, 0.95, 7)
+    x = ac.map(lambda v: law.from_unit_single(jnp.array([v])), ac.with_axes(u, ("i",)))
+    np.testing.assert_allclose(d.cdf(x.values), u, atol=1e-6)
+    mu = ac.discretize(d, rule=ac.Sobol(4096), key=0)
+    np.testing.assert_allclose(ac.integrate(lambda v: jnp.arctan(v), over=mu),
+                               jnp.mean(jnp.arctan(d.sample(jax.random.key(1), (200_000,)))), atol=5e-3)
+
+
+def test_bisection_transport_for_bounded_laws():
+    # Beta has no closed-form inverse CDF in JAX; it is inverted by bisection.
+    # (JAX's betainc has no gradient in the shape parameters, so this
+    # transport is not differentiable in them.)
+    mu = ac.discretize(dist.Beta(2.0, 3.0), rule=ac.Sobol(1024), key=0)
+    np.testing.assert_allclose(ac.integrate(lambda v: v, over=mu), 2.0 / 5.0, atol=1e-3)
+    g = jax.grad(lambda s: ac.integrate(lambda v: s * v, over=mu))(1.0)
+    np.testing.assert_allclose(g, 0.4, atol=1e-3)

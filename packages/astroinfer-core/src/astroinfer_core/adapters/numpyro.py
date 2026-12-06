@@ -97,18 +97,62 @@ def _base(d):
     return d.base_dist if isinstance(d, npd.Independent) else d
 
 
-def _has_icdf(d) -> bool:
-    return type(d).icdf is not npd.Distribution.icdf
+def _closed_form_icdf(d) -> bool:
+    """Whether NumPyro's ``icdf`` of ``d`` is a differentiable closed form
+    (Beta and Gamma are not: theirs needs tensorflow_probability)."""
+    from numpyro.distributions.truncated import (
+        LeftTruncatedDistribution,
+        RightTruncatedDistribution,
+        TwoSidedTruncatedDistribution,
+    )
+
+    plain = (npd.Uniform, npd.Normal, npd.LogNormal, npd.Exponential, npd.Cauchy,
+             npd.Logistic, npd.HalfNormal, npd.HalfCauchy, npd.Laplace, npd.Gumbel)
+    truncated = (TwoSidedTruncatedDistribution, LeftTruncatedDistribution,
+                 RightTruncatedDistribution)
+    if isinstance(d, truncated):
+        return isinstance(d.base_dist, (npd.Normal, npd.Cauchy, npd.Logistic))
+    return type(d) in plain
+
+
+def _bounds(d):
+    """Concrete finite support bounds of a scalar law, else None."""
+    s = d.support
+    lo, hi = getattr(s, "lower_bound", None), getattr(s, "upper_bound", None)
+    try:
+        lo, hi = float(np.asarray(lo).reshape(-1)[0]), float(np.asarray(hi).reshape(-1)[0])
+    except (TypeError, ValueError, jax.errors.ConcretizationTypeError, IndexError):
+        return None
+    if not (np.all(np.asarray(d.support.lower_bound) == lo)
+            and np.all(np.asarray(d.support.upper_bound) == hi)):
+        return None
+    return (lo, hi) if np.isfinite(lo) and np.isfinite(hi) else None
+
+
+def _transport(d):
+    """``(kind, bounds)``: how ONE draw is made from uniforms, if at all."""
+    if isinstance(d, npd.MultivariateNormal):
+        return "mvn", None
+    base = _base(d)
+    if isinstance(base, (npd.MultivariateNormal, npd.Independent)) or base.is_discrete:
+        return None, None
+    if _closed_form_icdf(base):
+        return "icdf", None
+    try:
+        bounds = _bounds(base)
+    except Exception:  # noqa: BLE001 - supports without bounds
+        bounds = None
+    if bounds is not None and type(base).cdf is not npd.Distribution.cdf:
+        return "bisect", bounds
+    return None, None
 
 
 def _unit_dim(d):
-    if isinstance(d, npd.MultivariateNormal):
+    kind, _ = _transport(d)
+    if kind is None:
+        return None
+    if kind == "mvn":
         return int(d.event_shape[0])
-    base = _base(d)
-    if isinstance(base, (npd.MultivariateNormal, npd.Independent)):
-        return None
-    if base.is_discrete or not _has_icdf(base):
-        return None
     return int(prod(d.event_shape)) if d.event_shape else 1
 
 
@@ -117,13 +161,14 @@ class _NumPyroDistribution(Distribution):
 
     _category = "Distribution (NumPyro)"
 
-    def __init__(self, treedef, leaves, tree_ext, event_shape, unit_dim, name):
+    def __init__(self, treedef, leaves, tree_ext, event_shape, unit_dim, name, transport=(None, None)):
         self.treedef = treedef
         self.leaves = tuple(leaves)
         self.tree_ext = tree_ext
         self.event_shape = tuple(event_shape)
         self._unit = unit_dim
         self.name = name
+        self.transport = transport
 
     # The treedef and sizes are static configuration.
     @property
@@ -168,9 +213,16 @@ class _NumPyroDistribution(Distribution):
             raise NotImplementedError(f"{self.name} has no transport from uniforms")
         if isinstance(d, npd.MultivariateNormal):
             return d.loc + d.scale_tril @ ndtri(u)
-        if d.event_shape:
-            return _base(d).icdf(jnp.reshape(u, d.event_shape))
-        return d.icdf(u[0])
+        base = _base(d)
+        v = jnp.reshape(u, d.event_shape) if d.event_shape else u[0]
+        kind, bounds = self.transport
+        if kind == "bisect":
+            from .._inversion import bisection_ppf
+
+            leaves, td = jax.tree_util.tree_flatten(base)
+            cdf = lambda x, params: jax.tree_util.tree_unflatten(td, params).cdf(x)  # noqa: E731
+            return bisection_ppf(cdf, leaves, v, *bounds)
+        return base.icdf(v)
 
     def matched_quadrature(self, nodes):
         """Gauss-Hermite (Normal, MVN) or Gauss-Legendre (Uniform) nodes for
@@ -246,7 +298,8 @@ def from_numpyro(d, axes=None):
     name = type(d).__name__
     if isinstance(d, npd.Independent):
         name = type(d.base_dist).__name__
-    return _NumPyroDistribution(td, wrapped, len(B), tuple(c.event_shape), _unit_dim(c), name)
+    return _NumPyroDistribution(td, wrapped, len(B), tuple(c.event_shape), _unit_dim(c), name,
+                                _transport(c))
 
 
 def reinterpret(d, rank, batch_axes, where):

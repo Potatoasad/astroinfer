@@ -103,6 +103,40 @@ def _mixture_type():
     return MixtureDistribution
 
 
+def _lift(d):
+    """A typed law with a mixture field, as a mixture of copies of the typed
+    law (one per component of that field); otherwise None."""
+    from .distributions import _StructuredDistribution
+
+    if not isinstance(d, _StructuredDistribution):
+        return None
+    Mix = _mixture_type()
+    for name, law in d.laws.items():
+        if not isinstance(law, Mix):
+            inner = _lift(law)
+            if inner is None:
+                continue
+            law = inner
+        def copy(field_law, name=name):
+            obj = object.__new__(type(d))
+            obj.__dict__.update(d.__dict__)
+            obj.__dict__["laws"] = {**d.laws, name: field_law}
+            return obj
+        if law.homogeneous:
+            comps = copy(law.components)
+        else:
+            comps = tuple(copy(c) for c in law.components)
+        return Mix(comps, law.log_weights, law.component_axis)
+    return None
+
+
+def _as_mixture(d):
+    """``d`` if it is a mixture, its lifted form if a field is one, else None."""
+    if isinstance(d, _mixture_type()):
+        return d
+    return _lift(d)
+
+
 def discretize(distribution, *, rule, key=None, share_over=()) -> DiscreteMeasure:
     """
     Apply ``rule`` to every law in the batch of ``distribution``.
@@ -125,8 +159,9 @@ def discretize(distribution, *, rule, key=None, share_over=()) -> DiscreteMeasur
     for a in shared:
         if a not in lay:
             raise AxisError(f"share_over names {display_name(a)!r}, which is not a batch axis {lay}")
-    if isinstance(d, _mixture_type()) and getattr(rule, "_handles_mixtures", False):
-        return _mixture_measure(d, rule, key, shared)
+    mix = _as_mixture(d) if getattr(rule, "_handles_mixtures", False) else None
+    if mix is not None:
+        return _mixture_measure(mix, rule, key, shared)
     if rule.stochastic:
         keys = keys_for(as_key(key), lay, shared)
         return map(lambda dd, rr, kk: rr.discretize_single(dd, key=kk), d, rule, keys)
@@ -296,8 +331,9 @@ class MonteCarlo(DiscretizationRule):
         return self.stratify
 
     def discretize_single(self, distribution, *, key=None):
-        if self.stratify and isinstance(distribution, _mixture_type()):
-            return _single_mixture(self, distribution, key)
+        mix = _as_mixture(distribution) if self.stratify else None
+        if mix is not None:
+            return _single_mixture(self, mix, key)
         pts = distribution.sample(key=key, N=self.N, axis=self.axis)
         return DiscreteMeasure(pts, jnp.asarray(-np.log(self.N)), (self.axis,), normalized=True)
 
@@ -323,8 +359,9 @@ class Sobol(DiscretizationRule):
 
     def discretize_single(self, distribution, *, key=None):
         d = distribution
-        if self.stratify and isinstance(d, _mixture_type()):
-            return _single_mixture(self, d, key)
+        mix = _as_mixture(d) if self.stratify else None
+        if mix is not None:
+            return _single_mixture(self, mix, key)
         dim = _needs_transport(self, d)
         base = jnp.asarray(_sobol(int(self.N), int(dim)))
         if self.randomize:
@@ -490,6 +527,7 @@ class Stratified(DiscretizationRule):
         return dataclasses.replace(self, rule=self.rule._resolved(taken))
 
     def discretize_single(self, distribution, *, key=None):
-        if isinstance(distribution, _mixture_type()):
-            return _single_mixture(self, distribution, key)
+        mix = _as_mixture(distribution)
+        if mix is not None:
+            return _single_mixture(self, mix, key)
         return self.rule.discretize_single(distribution, key=key)
