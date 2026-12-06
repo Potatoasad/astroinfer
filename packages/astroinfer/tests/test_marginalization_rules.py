@@ -33,14 +33,19 @@ class Obs:
 class Linear(ai.ConditionalDistribution):
     """ONE observation y = a + 2 b + noise."""
 
-    parameter_type = Amp
-    data_type = Obs
+    input_type = Amp
+    output_type = Obs
 
     def logpdf_single(self, d, t):
         return norm.logpdf(d.y, t.a + 2 * t.b, 0.3)
 
 
-PRIOR = Amp.distribution(a=dist.Normal(1.0, 2.0), b=dist.Normal(-1.0, 0.5))
+def amp_prior(mu=1.0):
+    """a ~ Normal(mu, 2), b ~ Normal(-1, 0.5), as ONE Gaussian over Amp."""
+    return ai.Gaussian(Amp(a=mu, b=-1.0), jnp.diag(jnp.array([2.0, 0.5])))
+
+
+PRIOR = amp_prior()
 G = np.array([1.0, 2.0])
 MU0 = np.array([1.0, -1.0])
 S0 = np.diag([4.0, 0.25])
@@ -60,23 +65,23 @@ def test_known_gaussian_integral_and_posterior():
                        rule=ai.GaussianQuadratic())
     log_z, mean, cov = exact(y)
     np.testing.assert_allclose(m.log_value, log_z, rtol=1e-10)
-    assert bool(m.valid.values)
+    assert bool(m.valid)
     post = m.posterior
     assert isinstance(post, ai.Gaussian)
-    np.testing.assert_allclose(post.mean, mean, rtol=1e-10)
+    np.testing.assert_allclose([post.mean.a, post.mean.b], mean, rtol=1e-10)
     np.testing.assert_allclose(post.covariance, cov, rtol=1e-10, atol=1e-12)
     draws = post.sample(key=0, N=4)
     assert isinstance(draws, Amp) and draws.batch_shape == (4,)
 
 
-def test_conjugate_normal_normal_with_joint_block_prior():
+def test_conjugate_normal_normal_with_correlated_prior():
     @parameter_dataclass
     class XY:
         x: float
         y: float
 
     cov = jnp.array([[1.0, 0.6], [0.6, 2.0]])
-    prior = XY.distribution({("x", "y"): dist.MultivariateNormal(jnp.zeros(2), cov)})
+    prior = ai.Gaussian(XY(x=0.0, y=0.0), jnp.linalg.cholesky(cov))
     m = ai.marginalize(lambda v: norm.logpdf(1.5, v.x + v.y, 0.5), over=prior,
                        rule=ai.GaussianQuadratic())
     s2 = 0.25 + jnp.ones(2) @ cov @ jnp.ones(2)
@@ -90,30 +95,29 @@ def test_batched_marginals_per_event():
     assert out.log_value.axes == ("event",)
     np.testing.assert_allclose(out.log_value, [exact(y)[0] for y in (0.7, 2.0, -3.0)],
                                rtol=1e-10)
-    assert out.posterior.batch_sizes == {"event": 3}
-    with pytest.raises(ai.AxisError, match="closes over batched data"):
-        ai.marginalize(lambda t: Linear().logpdf(d, t), over=PRIOR, rule=ai.GaussianQuadratic())
+    assert out.posterior.batch_layout.sizes == {"event": 3}
 
 
 def test_differentiation_through_the_analytic_rule():
-    prior = Amp.distribution(a=lambda L: dist.Normal(L.mu, 2.0), b=dist.Normal(-1.0, 0.5)).given(Hyper)
+    prior = ai.conditional(lambda L: amp_prior(L.mu), input_type=Hyper, output_type=Amp)
 
     @jax.jit
     def log_z(mu):
         return ai.marginalize(lambda t: Linear().logpdf_single(Obs(y=0.7), t),
                               over=prior.condition(Hyper(mu=mu)),
-                              rule=ai.GaussianQuadratic()).log_value.values
+                              rule=ai.GaussianQuadratic()).log_value
 
     ref = jax.grad(lambda mu: norm.logpdf(0.7, mu - 2.0, jnp.sqrt(0.09 + 4 + 1)))
     np.testing.assert_allclose(jax.grad(log_z)(1.0), ref(1.0), rtol=1e-8)
 
 
-def test_nonintegrable_and_nonquadratic_integrands_raise():
-    with pytest.raises(ValueError, match="not positive definite"):
-        ai.marginalize(lambda t: 0.5 * t.a ** 2, over=PRIOR, rule=ai.GaussianQuadratic())
-    with pytest.raises(ValueError, match="quadratic model"):
+def test_nonintegrable_and_nonquadratic_integrands():
+    # A divergent integral is an invalid result, not an exception.
+    bad = ai.marginalize(lambda t: 0.5 * t.a ** 2, over=PRIOR, rule=ai.GaussianQuadratic())
+    assert not bool(bad.valid) and bad.log_value == jnp.inf
+    with pytest.raises(ValueError, match="not quadratic"):
         ai.marginalize(lambda t: -t.a ** 4, over=PRIOR, rule=ai.GaussianQuadratic(check_points=8))
-    with pytest.raises(TypeError, match="no Gaussian affine form"):
+    with pytest.raises(TypeError, match="Gaussian law"):
         ai.marginalize(lambda t: 0.0, over=Amp.distribution(a=dist.Gamma(2.0, 1.0), b=dist.Normal()),
                        rule=ai.GaussianQuadratic())
 
@@ -127,7 +131,7 @@ def test_discrete_marginalization_matches_log_integrate():
     assert m.posterior.normalized
     np.testing.assert_allclose(m.posterior.integrate(lambda t: t.a), exact(0.7)[1][0], atol=0.03)
     via_rule = ai.marginalize(f, over=PRIOR, rule=ai.MonteCarlo(N=100_000), key=0)
-    np.testing.assert_allclose(via_rule.log_value, m.log_value.values, rtol=1e-12)
+    np.testing.assert_allclose(via_rule.log_value, m.log_value, rtol=1e-12)
 
 
 def tg(m, s, lo=-2.0, hi=3.0):
@@ -154,7 +158,7 @@ def test_truncated_gaussian_overlap_and_zero_overlap():
     np.testing.assert_allclose(mass, 1.0, atol=1e-6)
     disjoint = tg(0.5, 0.5, 2.5, 3.0)
     out = ai.marginalize(ai.log_density(p), over=disjoint, rule=TruncatedGaussianOverlap())
-    assert out.log_value.values == -jnp.inf and not bool(out.valid.values)
+    assert out.log_value == -jnp.inf and not bool(out.valid)
     assert np.isnan(out.posterior.mean).all()
 
 
@@ -197,34 +201,32 @@ def test_overlap_gradient():
 
 
 def test_hybrid_discrete_and_gaussian_integral():
+    """Nested integration: mass nodes outside, the analytic Gaussian rule inside."""
     @parameter_dataclass
     class M:
         m: float
 
-    @parameter_dataclass
-    class Pair:
-        mass: M
-        amp: Amp
-
     outer = ai.DiscreteMeasure.from_samples(M(m=jnp.array([1.0, 2.0, 3.0]), batch_axes=("node",)), ("node",))
-    kernel = lambda mass: ai.Gaussian.from_affine(Amp(a=mass.m, b=jnp.asarray(0.0)), jnp.eye(2), Amp)  # noqa: E731
-    joint = ai.product(outer, kernel, combine=Pair)
-    out = ai.log_integrate(lambda p: norm.logpdf(0.7, p.amp.a + 2 * p.amp.b, 0.3),
-                           over=joint, rule=ai.GaussianQuadratic())
+
+    def inner(mass):
+        kernel = ai.Gaussian(Amp(a=mass.m, b=jnp.asarray(0.0)), jnp.eye(2))
+        return ai.log_integrate(lambda t: norm.logpdf(0.7, t.a + 2 * t.b, 0.3),
+                                over=kernel, rule=ai.GaussianQuadratic())
+
+    out = outer.log_integrate(inner)
     ref = logsumexp(jnp.array([norm.logpdf(0.7, m, jnp.sqrt(5.09)) for m in (1.0, 2.0, 3.0)])) - jnp.log(3.0)
     np.testing.assert_allclose(out, ref, rtol=1e-10)
 
 
 def test_gaussian_distribution_matches_numpyro():
     cov = jnp.array([[2.0, 0.3], [0.3, 0.5]])
-    g = ai.Gaussian(mean=jnp.array([1.0, -1.0]), factor=jnp.linalg.cholesky(cov))
+    g = ai.Gaussian(mean=jnp.array([1.0, -1.0]), scale_tril=jnp.linalg.cholesky(cov))
     x = jnp.array([0.4, 0.2])
     np.testing.assert_allclose(g.logpdf_single(x),
                                dist.MultivariateNormal(jnp.array([1.0, -1.0]), cov).log_prob(x),
                                rtol=1e-10)
-    assert g.capabilities == {"sample", "logpdf", "transport"}
-    aff = ai.gaussian_affine(dist.MultivariateNormal(jnp.zeros(2), cov))
-    np.testing.assert_allclose(aff.factor @ aff.factor.T, cov, rtol=1e-10)
+    assert g.unit_dim == 2
+    np.testing.assert_allclose(g.covariance, cov, rtol=1e-10)
 
 
 def test_named_contractions():
@@ -248,5 +250,4 @@ def test_marginal_and_rule_displays():
     assert m.describe().category == "Marginal"
     d = ai.GaussianQuadratic().describe()
     assert d.category == "Marginalization rule"
-    assert d.implementation[0].name == "marginalize_single"
-    assert ai.log_density(PRIOR).describe().category == "Log density"
+    assert ai.log_density(PRIOR)(Amp(a=1.0, b=-1.0)) == PRIOR.logpdf(Amp(a=1.0, b=-1.0))

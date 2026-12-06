@@ -77,7 +77,7 @@ def test_named_plates_line_up_with_named_data():
     def model():
         mu = numpyro.sample("mu", dist.Normal(0.0, 10.0))
         with numpyro.plate("event", 4):
-            star = ai.sample("star", Star.distribution(flux=lambda m: dist.Normal(m, 1.0)).given(float), mu)
+            star = ai.sample("star", Star.distribution(flux=dist.Normal(mu, 1.0)))
             assert star.batch_axes == ("event",)
             ai.sample("d", Photometry(), star, obs=data)
 
@@ -136,7 +136,11 @@ class Obs:
     y: float
 
 
-PRIOR = Amp.distribution(a=lambda L: dist.Normal(L.mu, 2.0), b=dist.Normal(-1.0, 0.5)).given(Hyper)
+# a ~ Normal(mu, 2), b ~ Normal(-1, 0.5), as ONE Gaussian over Amp (the analytic rule needs
+# a Gaussian law).
+PRIOR = ai.conditional(
+    lambda L: ai.Gaussian(Amp(a=L.mu, b=-1.0), jnp.diag(jnp.array([2.0, 0.5]))),
+    input_type=Hyper, output_type=Amp)
 Y = jnp.array([0.7, 2.0, -3.0, 1.0])
 
 

@@ -1,26 +1,27 @@
 """Unconstrained coordinates for a parameter type.
 
-Each field of a ``@parameter_dataclass`` may declare its domain as a numpyro
+Each field of a ``@parameter_dataclass`` may declare its domain as a NumPyro
 constraint, ``parameter(..., support=constraints.interval(0, 1))``. A
-``LatentSpace`` maps every field to the real line with
-``numpyro.distributions.transforms.biject_to(support)`` and back. Supports
-can also be given (or overridden) when building the space, as constraints or
-as numpyro distributions (whose ``.support`` is used).
+``LatentSpace`` maps every leaf to the real line with
+``numpyro.distributions.transforms.biject_to(support)`` and back. Supports can
+also be given (or overridden) when building the space, as constraints or as
+NumPyro distributions (whose ``.support`` is used).
 
-The latent point is stored in the same parameter type, so arithmetic,
+The latent point is stored in the same parameter type, with the same axes, so
 ``jax.grad`` and batching work on it unchanged::
 
-    z = d.to_unconstrained()
-    for _ in range(200):
-        z = z + lr * jax.grad(lambda z: f(type(d).from_unconstrained(z)))(z)
-    d_opt = type(d).from_unconstrained(z)
+    space = LatentSpace.default(type(d))
+    z = space.from_parameter(d)
+    step = jax.grad(lambda z: f(space.to_parameter(z)))(z)
+    z = jax.tree_util.tree_map(lambda a, g: a + lr * g, z, step)
 """
-from dataclasses import fields
 from functools import cache
 from html import escape
 
+import jax
 import jax.numpy as jnp
 
+from .axes import NamedArray
 from .display import RichDisplay, html_table, inline_math, latex_name
 from .parameters import coerce
 
@@ -41,17 +42,18 @@ def _as_constraint(value, name):
 
 
 class LatentSpace(RichDisplay):
-    """Bijection between a parameter type and the real line, field by field.
+    """Bijection ``z = T⁻¹(d)`` between ONE value of a parameter type and real coordinates,
+    leaf by leaf.
 
     LatentSpace(GWMockCatData)                         # declared supports
     LatentSpace(GWMockCatData, {"snr": constraints.positive,
                                 "chi_eff": dist.Uniform(-1, 1)})
 
-    ``supports`` overrides the declared support of the fields it names.
-    Fields of nested parameter types are named by dotted path
-    (``"masses.m1"``), and ``supports`` and ``transforms`` use those keys.
-    ``children`` holds the space of each nested field.
+    ``supports`` overrides the declared support of the leaves it names, by dotted path
+    (``"masses.m1"``). ``children`` holds the space of each nested field.
     """
+
+    _category = "Latent space"
 
     def __init__(self, parameter_type, supports=None):
         from numpyro.distributions.transforms import biject_to
@@ -60,21 +62,15 @@ class LatentSpace(RichDisplay):
         supports = dict(supports or {})
         unknown = set(supports) - set(specs)
         if unknown:
-            raise KeyError(
-                f"{parameter_type.__name__} has no fields {sorted(unknown)}"
-            )
-
+            raise KeyError(f"{parameter_type.__name__} has no fields {sorted(unknown)}")
         self.parameter_type = parameter_type
-        self.supports = {
-            k: _as_constraint(supports.get(k, spec.support), k)
-            for k, spec in specs.items()
-        }
+        self.ranks = {k: len(spec.index) for k, spec in specs.items()}
+        self.supports = {k: _as_constraint(supports.get(k, spec.support), k)
+                         for k, spec in specs.items()}
         self.transforms = {k: biject_to(c) for k, c in self.supports.items()}
         self.children = {
-            name: LatentSpace(child, {
-                k[len(name) + 1:]: c for k, c in self.supports.items()
-                if k.startswith(name + ".")
-            })
+            name: LatentSpace(child, {k[len(name) + 1:]: c for k, c in self.supports.items()
+                                      if k.startswith(name + ".")})
             for name, child in parameter_type.nested_types().items()
         }
 
@@ -87,47 +83,44 @@ class LatentSpace(RichDisplay):
     def _coerce(self, obj):
         obj = coerce(obj, self.parameter_type)
         if type(obj) is not self.parameter_type:
-            raise TypeError(
-                f"Expected {self.parameter_type.__name__}, "
-                f"got {type(obj).__name__}"
-            )
+            raise TypeError(f"Expected {self.parameter_type.__name__}, got {type(obj).__name__}")
         return obj
 
-    def _map(self, obj, inverse):
-        values = {}
-        for f in fields(self.parameter_type):
-            v = getattr(obj, f.name)
-            if f.name in self.children:
-                values[f.name] = self.children[f.name]._map(v, inverse)
-            else:
-                t = self.transforms[f.name]
-                values[f.name] = (t.inv if inverse else t)(jnp.asarray(v))
-        return self.parameter_type(**values)
+    def _map(self, obj, fn):
+        """``obj`` with ``fn(transform, leaf)`` applied to every stored leaf (axes kept)."""
+        obj = self._coerce(obj)
+        leaves, treedef = jax.tree_util.tree_flatten(obj)
+        paths = list(obj.to_flat_dict())
+        if len(paths) != len(leaves):
+            raise ValueError(f"{type(obj).__name__} has fields without values")
+        new = [fn(self.transforms[p], jnp.asarray(v)) for p, v in zip(paths, leaves)]
+        return jax.tree_util.tree_unflatten(treedef, new)
 
     def from_parameter(self, d):
         """Physical point d -> latent point z (same type, real-valued)."""
-        return self._map(self._coerce(d), inverse=True)
+        return self._map(d, lambda t, v: t.inv(v))
 
     def to_parameter(self, z):
         """Latent point z -> physical point d inside the supports."""
-        return self._map(self._coerce(z), inverse=False)
+        return self._map(z, lambda t, v: t(v))
 
     def log_abs_det_jacobian(self, z):
-        """log |d to_parameter(z) / dz|, summed over fields and core axes.
+        """``log |det ∂T(z)/∂z|`` of ONE value, summed over leaves and intrinsic dimensions;
+        a NamedArray over z's batch axes for a batch.
 
-        Not needed for optimization; add it to a log density when sampling or
-        when moving a density into latent space. Shape: z's batch shape.
-        Nested fields are included.
+        Not needed for optimization; add it to a log density when sampling, or when moving
+        a density into latent space.
         """
         z = self._coerce(z)
         total = 0.0
-        for k, spec, zk in z._flat_items():
-            t = self.transforms[k]
-            zk = jnp.asarray(zk)
-            ladj = jnp.broadcast_to(t.log_abs_det_jacobian(zk, t(zk)), zk.shape)
-            n = len(spec.index)
-            total = total + (ladj.sum(axis=tuple(range(-n, 0))) if n else ladj)
-        return jnp.broadcast_to(total, z.batch_shape)
+        for path in z.to_flat_dict():
+            x = z.field(path)
+            v, t = jnp.asarray(x.values), self.transforms[path]
+            ladj = jnp.broadcast_to(t.log_abs_det_jacobian(v, t(v)), v.shape)
+            n = self.ranks[path]
+            ladj = ladj.sum(axis=tuple(range(-n, 0))) if n else ladj
+            total = total + (NamedArray(ladj, x.axes) if x.axes else ladj)
+        return total
 
     # ========================================================
     # Display
