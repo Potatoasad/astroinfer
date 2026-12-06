@@ -118,7 +118,7 @@ class Distribution[T](_LawBase):
         axis after the law's batch axes (default name ``draw``)."""
         lay = self._draw_layout(self.batch_layout, N, axis)
         keys = keys_for(as_key(key), lay)
-        return map(lambda d, k: d.sample_single(k), self, keys)
+        return map(lambda d, k: d.sample_single(key=k), self, keys)
 
     def logpdf(self, value):
         """The log density of ``value``, aligned with the law by axis name."""
@@ -162,7 +162,7 @@ class ConditionalDistribution[C, T](_LawBase):
         lay = AxisLayout.union(self.batch_layout, discover(inputs), what="sample")
         lay = self._draw_layout(lay, N, axis)
         keys = keys_for(as_key(key), lay)
-        return map(lambda d, i, k: d.sample_single(i, k), self, inputs, keys)
+        return map(lambda d, i, k: d.sample_single(i, key=k), self, inputs, keys)
 
     def logpdf(self, value, inputs):
         return map(lambda d, v, i: d.logpdf_single(v, i), self, self._as_value(value), inputs)
@@ -195,7 +195,7 @@ class _BoundDistribution(Distribution):
         return self.kernel.unit_dim
 
     def sample_single(self, key):
-        return self.kernel.sample_single(self.inputs, key)
+        return self.kernel.sample_single(self.inputs, key=key)
 
     def logpdf_single(self, value):
         return self.kernel.logpdf_single(value, self.inputs)
@@ -219,7 +219,7 @@ class _FactoryConditional(ConditionalDistribution):
         return as_distribution(self.factory(inputs))
 
     def sample_single(self, inputs, key):
-        return self._law(inputs).sample_single(key)
+        return self._law(inputs).sample_single(key=key)
 
     def logpdf_single(self, value, inputs):
         return self._law(inputs).logpdf_single(value)
@@ -362,7 +362,7 @@ class _StructuredDistribution(Distribution):
         keys = jax.random.split(key, max(len(self.laws), 1))
         values = dict(self.fixed)
         for k, (name, law) in zip(keys, self.laws.items()):
-            values[name] = law.sample_single(k)
+            values[name] = law.sample_single(key=k)
         return self._build(values)
 
     def logpdf_single(self, value):
@@ -441,7 +441,7 @@ class _IndependentNested(Distribution):
     def sample_single(self, key):
         lay = self.law.batch_layout.select(self.inner)
         keys = keys_for(key, lay)
-        draws = map(lambda d, k: d.sample_single(k), self.law, keys)
+        draws = map(lambda d, k: d.sample_single(key=k), self.law, keys)
         return draws._consume(len(self.inner), self.index, "nested field")
 
     def logpdf_single(self, value):

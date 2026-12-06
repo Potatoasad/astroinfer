@@ -39,7 +39,7 @@ class _ProductDistribution(Distribution):
 
     def sample_single(self, key):
         keys = jax.random.split(key, len(self.factors))
-        return tuple(f.sample_single(k) for f, k in zip(self.factors, keys))
+        return tuple(f.sample_single(key=k) for f, k in zip(self.factors, keys))
 
     def logpdf_single(self, value):
         return sum(f.logpdf_single(v) for f, v in zip(self.factors, value))
@@ -184,8 +184,8 @@ class MixtureDistribution[T](Distribution):
         k1, k2 = jax.random.split(key)
         idx = jax.random.categorical(k1, self._log_weight_values())
         if self.homogeneous:
-            return self._take(idx).sample_single(k2)
-        branches = [lambda k, c=c: c.sample_single(k) for c in self.components]
+            return self._take(idx).sample_single(key=k2)
+        branches = [lambda k, c=c: c.sample_single(key=k) for c in self.components]
         return jax.lax.switch(idx, branches, k2)
 
     def leaf_supports(self):
