@@ -23,7 +23,7 @@ import numpyro
 import numpyro.distributions as dist
 from astroinfer.display import RichDisplay, kv_table, math_block, method_row, section
 
-from ..physics import RedshiftToLuminosityDistance, isotropic_projection_factor
+from ..physics import RedshiftToLuminosityDistance, field, isotropic_projection_factor
 
 DISTANCE_PRIORS = ("comoving", "luminosity")
 
@@ -119,7 +119,7 @@ class DetectorFramePrior(gp.PriorBlock, RichDisplay):
 
     def log_prob(self, theta):
         """log p(mass_1_source, mass_ratio, redshift); -inf outside the support."""
-        mass_1, q, z = theta["mass_1_source"], theta["mass_ratio"], theta["redshift"]
+        mass_1, q, z = (field(theta, n) for n in ("mass_1_source", "mass_ratio", "redshift"))
         low, high = self.mass_det
         mass_1_det = mass_1 * (1 + z)
         mass_2_det = q * mass_1_det

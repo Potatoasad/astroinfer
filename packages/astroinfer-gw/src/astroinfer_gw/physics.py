@@ -3,11 +3,12 @@ distance and comoving volume, and the projection factor.
 
 All functions take numpy or jnp inputs (and traced JAX values), so they
 work on arrays, inside vmapped measurement methods, and inside samplers.
-Mappings ``theta`` may be dicts, DataFrames rows or Parameters objects
-(anything with ``theta["name"]``).
+``theta`` may be a dict, a DataFrame or row, or a typed parameter value
+(fields are read with ``field``).
 """
 import jax.numpy as jnp
 import numpy as np
+from astroinfer import Parameters
 
 CHI_EFF_BOUNDS = (-1.0, 1.0)
 CHI_P_BOUNDS = (0.0, 1.0)
@@ -18,6 +19,11 @@ PROJECTION_BOUNDS = (0.0, 1.0)
 # ============================================================
 # Masses and spins (q = m2 / m1 <= 1)
 # ============================================================
+
+def field(theta, name):
+    """``theta.name`` for a typed value, ``theta[name]`` for a mapping or frame."""
+    return getattr(theta, name) if isinstance(theta, Parameters) else theta[name]
+
 
 def chirp_mass_from_mass_ratio(mass_1, mass_ratio):
     return mass_1 * mass_ratio**0.6 / (1 + mass_ratio) ** 0.2
@@ -33,11 +39,12 @@ def symmetric_mass_ratio(mass_ratio):
 
 def effective_spins(theta):
     """``(chi_eff, chi_p)`` from spin magnitudes and tilt cosines."""
-    q = theta["mass_ratio"]
-    c1, c2 = theta["cos_tilt_1"], theta["cos_tilt_2"]
-    chi_eff = (theta["chi_1"] * c1 + q * theta["chi_2"] * c2) / (1 + q)
-    chi_p = jnp.maximum(theta["chi_1"] * jnp.sqrt(1 - c1**2),
-                        (4 * q + 3) / (4 + 3 * q) * q * theta["chi_2"] * jnp.sqrt(1 - c2**2))
+    q = field(theta, "mass_ratio")
+    c1, c2 = field(theta, "cos_tilt_1"), field(theta, "cos_tilt_2")
+    chi_1, chi_2 = field(theta, "chi_1"), field(theta, "chi_2")
+    chi_eff = (chi_1 * c1 + q * chi_2 * c2) / (1 + q)
+    chi_p = jnp.maximum(chi_1 * jnp.sqrt(1 - c1**2),
+                        (4 * q + 3) / (4 + 3 * q) * q * chi_2 * jnp.sqrt(1 - c2**2))
     return chi_eff, chi_p
 
 
