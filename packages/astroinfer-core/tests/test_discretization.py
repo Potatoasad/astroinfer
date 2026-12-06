@@ -176,3 +176,17 @@ def test_performance_gate_compact_quadrature():
     assert mu.n_points == 10_240 and mu.batch_layout.sizes == {"mass": 1000}
     out = mu.integrate(lambda x: x)
     assert out.axes == ("mass",)
+
+
+def test_laws_from_map_get_independent_keys_however_written():
+    """A law built in ai.map from Python floats is batched like one from arrays."""
+    nodes = ac.with_axes(jnp.arange(4.0), ("mass_node",))
+    for make in (lambda m: X.distribution(x=dist.Normal(0.5, 0.15)),
+                 lambda m: X.distribution(x=dist.Normal(jnp.asarray(0.5), jnp.asarray(0.15)))):
+        laws = ac.map(make, nodes)
+        assert laws.batch_axes == ("mass_node",)
+        x = ac.discretize(laws, rule=ac.Sobol(8), key=0).points.field("x").transpose("mass_node", "node").values
+        assert not np.allclose(x[0], x[1])
+        shared = ac.discretize(laws, rule=ac.Sobol(8), key=0, share_over="mass_node")
+        y = shared.points.field("x").transpose("mass_node", "node").values
+        np.testing.assert_allclose(y[0], y[1])

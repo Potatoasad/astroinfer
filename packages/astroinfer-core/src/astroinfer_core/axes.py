@@ -483,7 +483,11 @@ class NamedArray:
             raise TypeError("Index a named axis with x.isel(name=i) or x['name', i]")
         if not isinstance(key, tuple):
             key = (key,)
-        if any(k is None or isinstance(k, (jax.Array, np.ndarray, list)) for k in key):
+        if any(k is None for k in key):
+            # New dimensions have no axis to name: the result is a plain array
+            # (as matplotlib and NumPy code expect).
+            return self._values[key]
+        if any(isinstance(k, (jax.Array, np.ndarray, list)) for k in key):
             raise IndexError(
                 "NamedArray supports integers, slices and ... by position; use .isel for "
                 "index arrays on named axes, or .values for other indexing"

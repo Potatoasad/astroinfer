@@ -297,6 +297,10 @@ def from_numpyro(d, axes=None):
     for leaf in leaves:
         if B and _is_array(leaf) and jnp.ndim(leaf) >= len(B):
             wrapped.append(NamedArray(jnp.asarray(leaf), names))
+        elif isinstance(leaf, (float, int, np.generic, np.ndarray)) and not isinstance(leaf, bool):
+            # Python and NumPy numbers become arrays, so that a law behaves the
+            # same under jit and ai.map however its parameters were written.
+            wrapped.append(jnp.asarray(leaf))
         else:
             wrapped.append(leaf)
     name = type(d).__name__
