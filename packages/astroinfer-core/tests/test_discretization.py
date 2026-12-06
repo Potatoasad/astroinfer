@@ -158,3 +158,21 @@ def test_mixture_fields_are_stratified():
     mu2 = ac.discretize(pop2, rule=ac.Sobol(256), key=1)
     np.testing.assert_allclose(ac.integrate(lambda t: t.s.x, over=mu2).values, [9.0, 1.0], atol=0.03)
     assert pop.sample(key=0, N=5).batch_shape == (5,)
+
+
+def test_performance_gate_compact_quadrature():
+    """Gate 2 of the specification: mass=1000, component=20, spin_node=512."""
+    K = 20
+    comps = ac.with_axes(ac.as_distribution(dist.Normal(jnp.linspace(0, 1, K), 0.1)), ("component",))
+    m = jnp.linspace(5.0, 100.0, 1000)
+    logits = ac.with_axes(-((m[:, None] - jnp.linspace(5, 100, K)[None]) / 20.0) ** 2,
+                          ("mass", "component"))
+    mu = ac.discretize(ac.mixture(comps, logits=logits),
+                       rule=ac.Stratified(ac.Quadrature(512, family="matched", axes="spin_node")))
+    sizes = sorted(int(np.size(x)) for x in jax.tree_util.tree_leaves(mu))
+    assert max(sizes) == 20_000, sizes                  # mixture weights over (mass, component)
+    assert sizes.count(10_240) >= 2                     # nodes and node weights over (component, spin_node)
+    assert sum(sizes) < 50_000                          # never the 10.24 million dense weights
+    assert mu.n_points == 10_240 and mu.batch_layout.sizes == {"mass": 1000}
+    out = mu.integrate(lambda x: x)
+    assert out.axes == ("mass",)
