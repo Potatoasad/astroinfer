@@ -134,3 +134,15 @@ def test_bisection_transport_for_bounded_laws():
     np.testing.assert_allclose(ac.integrate(lambda v: v, over=mu), 2.0 / 5.0, atol=1e-3)
     g = jax.grad(lambda s: ac.integrate(lambda v: s * v, over=mu))(1.0)
     np.testing.assert_allclose(g, 0.4, atol=1e-3)
+
+
+def test_density_is_minus_infinity_outside_the_support():
+    u = ac.as_distribution(dist.Uniform(-1.0, 1.0))
+    np.testing.assert_allclose(u.logpdf(jnp.array([0.5, 1.5, -3.0])).values,
+                               [-np.log(2.0), -np.inf, -np.inf])
+    b = Scalar.distribution(x=dist.Beta(2.0, 2.0))
+    assert b.logpdf(Scalar(x=1.5)) == -jnp.inf
+    g = jax.grad(lambda v: Scalar.distribution(x=dist.Beta(2.0, 2.0)).logpdf(Scalar(x=v)))(1.5)
+    assert np.isfinite(g)
+    t = ac.as_distribution(dist.TruncatedNormal(3.0, 1.0, low=0.0, high=20.0))
+    assert t.logpdf(jnp.asarray(-1.0)) == -jnp.inf and np.isfinite(t.logpdf(jnp.asarray(3.0)))

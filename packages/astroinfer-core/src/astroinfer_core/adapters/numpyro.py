@@ -209,7 +209,17 @@ class _NumPyroDistribution(Distribution):
         return self.numpyro().sample(key)
 
     def logpdf_single(self, value):
-        return self.numpyro().log_prob(value)
+        """``log p(value)``, and -inf outside the support (NumPyro does not
+        check the support unless asked to validate)."""
+        d = self.numpyro()
+        value = jnp.asarray(value)
+        support = d.support
+        try:
+            ok = jnp.all(support.check(value))
+            safe = jnp.where(ok, value, support.feasible_like(value))
+        except (NotImplementedError, AttributeError):
+            return d.log_prob(value)
+        return jnp.where(ok, d.log_prob(safe), -jnp.inf)
 
     def from_unit_single(self, u):
         d = self.numpyro()
