@@ -215,13 +215,14 @@ def _without_info(measure):
 
 def pad_discrete_measures(measures):
     """
-    Discrete measures over one integration axis, padded to equal size.
+    Discrete measures with the same integration axes, padded to equal sizes.
 
-    A measure with ``n`` points along the axis gets ``n_max - n`` extra
-    points with weight zero (log weight ``-inf``); each extra point is a
-    copy of its first point, so the padded points stay finite and an
-    integrand evaluated on them stays finite too. Every measure of a
-    padded set is rebuilt with one log weight factor, so that they stack.
+    Along each integration axis, a measure with ``n`` points gets
+    ``n_max - n`` extra points with weight zero (log weight ``-inf``); each
+    extra point is a copy of its first point along that axis, so the padded
+    points stay finite and an integrand evaluated on them stays finite too.
+    Every padded measure is rebuilt with one log weight factor, so that the
+    set stacks.
     """
     measures = list(measures)
     integ = measures[0].integration_axes
@@ -234,23 +235,22 @@ def pad_discrete_measures(measures):
     sizes = [m.integration_layout.shape for m in measures]
     if len(set(sizes)) == 1:
         return measures
-    if len(integ) != 1:
-        raise ValueError(
-            "Measures with several integration axes and different sizes cannot be padded; "
-            "group events of equal size instead"
-        )
-    (axis,) = integ
-    target = max(s[0] for s in sizes)
-    if min(s[0] for s in sizes) == 0:
+    if min(min(s) for s in sizes) == 0:
         raise ValueError("Cannot pad a measure with no points")
+    targets = [max(s[j] for s in sizes) for j in range(len(integ))]
     out = []
-    for m in measures:
-        n = m.integration_layout.shape[0]
-        idx = jnp.concatenate([jnp.arange(n), jnp.zeros(target - n, dtype=jnp.int32)])
-        mask = NamedArray(jnp.where(jnp.arange(target) < n, 0.0, -jnp.inf), (axis,))
-        log_w = m.log_weights.isel(**{axis: idx}) + mask
-        padded = DiscreteMeasure(_take(m.points, axis, idx), log_w, integ,
-                                 normalized=m.normalized)
+    for m, shape in zip(measures, sizes):
+        points, log_w = m.points, m.log_weights
+        for axis, n, target in zip(integ, shape, targets):
+            if n == target:
+                continue
+            idx = jnp.concatenate([jnp.arange(n), jnp.zeros(target - n, dtype=jnp.int32)])
+            mask = NamedArray(jnp.where(jnp.arange(target) < n, 0.0, -jnp.inf), (axis,))
+            points = _take(points, axis, idx)
+            if isinstance(log_w, NamedArray) and axis in log_w.axes:
+                log_w = log_w.isel(**{axis: idx})
+            log_w = log_w + mask
+        padded = DiscreteMeasure(points, log_w, integ, normalized=m.normalized)
         if "info" in m.__dict__:
             padded.info = m.info
         out.append(padded)

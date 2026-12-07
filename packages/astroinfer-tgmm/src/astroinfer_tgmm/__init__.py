@@ -5,6 +5,7 @@
     >>> catalog.register_representation("tgmm", TGMMFitter(TGMMConfig(columns=[...], K=8, limits={...})))
     >>> catalog.fit("tgmm")
     >>> catalog.dataproduct(representation="tgmm")
+    >>> catalog.measure(representation="tgmm", target="likelihood")
 
 ``TruncatedGaussian`` and ``TruncatedGaussianOverlap`` (in ``truncated``) are the
 truncated-Gaussian law and its closed-form overlap rule; inside
@@ -16,7 +17,7 @@ The ``tgmm`` kind is registered on import and advertised through the
 """
 from ._tgm import LOGTP_CUTOFF
 from .config import DATAPRODUCT_FIELDS, TGMMConfig, TransformationSpec
-from .fit import TGMMFit, pad_components
+from .fit import TGMMFit, TGMMNode, pad_components
 from .fitter import TGMMFitError, TGMMFitter
 from .truncated import TruncatedGaussian, TruncatedGaussianOverlap, truncated_gaussian_product
 
@@ -27,6 +28,7 @@ __all__ = [
     "TGMMFit",
     "TGMMFitError",
     "TGMMFitter",
+    "TGMMNode",
     "TransformationSpec",
     "TruncatedGaussian",
     "TruncatedGaussianOverlap",
