@@ -62,8 +62,12 @@ class ParameterSpec:
     support: Any = None
 
     def __post_init__(self):
-        object.__setattr__(self, "index", tuple(self.index))
-        object.__setattr__(self, "index_latex", tuple(self.index_latex))
+        # A single string is one index name, not a sequence of letters.
+        index = (self.index,) if isinstance(self.index, str) else tuple(self.index)
+        index_latex = ((self.index_latex,) if isinstance(self.index_latex, str)
+                       else tuple(self.index_latex))
+        object.__setattr__(self, "index", index)
+        object.__setattr__(self, "index_latex", index_latex)
         if self.index_latex and len(self.index_latex) != len(self.index):
             raise ValueError("index_latex must be empty or as long as index")
 
@@ -76,7 +80,7 @@ def parameter(*, name=None, latex=None, index=(), index_latex=(), support=None,
               default: Any = MISSING, default_factory: Any = MISSING) -> Any:
     """A field of a parameter dataclass with its display metadata, intrinsic
     index (one name per intrinsic dimension) and support."""
-    spec = ParameterSpec(name, latex, tuple(index), tuple(index_latex), support)
+    spec = ParameterSpec(name, latex, index, index_latex, support)
     return field(default=default, default_factory=default_factory, metadata={_SPEC_KEY: spec})
 
 
@@ -298,16 +302,23 @@ class Parameters(RichDisplay):
                 f"{where} has intrinsic index {index}; the nested value has batch layout "
                 f"{lay}, without the {m} dimension(s) to use"
             )
-        taken = lay.names[lay.ndim - m:]
-        for a, label in zip(taken, index):
-            if not is_auto(a) and a != label:
-                raise AxisError(
-                    f"{where}: the nested value's axis {a!r} is a named batch axis; only "
-                    f"unnamed dimensions or an axis named {label!r} can become the "
-                    f"intrinsic index {index}"
-                )
-        keep = lay.names[: lay.ndim - m]
-        shift = {a: auto_name(int(a[len("__batch"):]) - m) for a in keep if is_auto(a)}
+        if lay.ndim == m:
+            # Every batch axis becomes intrinsic: nothing to choose.
+            taken = lay.names
+        elif all(label in lay for label in index):
+            taken = tuple(index)
+        else:
+            taken = lay.names[lay.ndim - m:]
+            for a, label in zip(taken, index):
+                if not is_auto(a) and a != label:
+                    raise AxisError(
+                        f"{where} has intrinsic index {index} and the nested value has batch "
+                        f"axes {lay}. Which of them hold the {index} is ambiguous: name that "
+                        f"axis {label!r} (rename_axes) or leave it unnamed and last"
+                    )
+        keep = tuple(a for a in lay.names if a not in taken)
+        # Remaining unnamed axes are renumbered by their position from the right.
+        shift = {a: auto_name(len(keep) - 1 - i) for i, a in enumerate(keep) if is_auto(a)}
         sizes = lay.sizes
 
         def leaf(values, axes, rank):

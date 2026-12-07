@@ -166,3 +166,30 @@ def test_string_keys_are_field_paths():
     assert s["sources.flux"].shape == (2,) and float(s["background"]) == 1.0
     with pytest.raises(KeyError):
         s["nothing"]
+
+
+@ac.parameter_dataclass
+class Field:
+    objects: Source = ac.parameter(index="source")
+
+
+def test_nested_index_takes_the_axis_when_unambiguous():
+    import numpyro.distributions as dist
+
+    assert Field.field_specs()["objects"].index == ("source",)
+    law = Source.distribution(flux=dist.Uniform(0.0, 1.0), position=dist.Normal(jnp.zeros(2), 1.0))
+    many = law.sample(key=1, N=100)               # one axis, named "draw"
+    f = Field(many)
+    assert f.batch_shape == () and f.objects.flux.shape == (100,)
+    named = law.sample(key=1, N=100, axis="source")
+    assert Field(named).batch_shape == ()
+    # With two named axes, the one named like the index is taken.
+    two = Source(flux=ac.with_axes(jnp.ones((3, 5)), ("scene", "source")),
+                 position=ac.with_axes(jnp.zeros((3, 5, 2)), ("scene", "source")))
+    f2 = Field(two)
+    assert f2.batch_axes == ("scene",) and f2.objects.flux.shape == (3, 5)
+    # Two named axes, neither named like the index: ambiguous.
+    bad = Source(flux=ac.with_axes(jnp.ones((3, 5)), ("scene", "draw")),
+                 position=ac.with_axes(jnp.zeros((3, 5, 2)), ("scene", "draw")))
+    with pytest.raises(AxisError, match="ambiguous"):
+        Field(bad)
