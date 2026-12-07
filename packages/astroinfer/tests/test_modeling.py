@@ -567,3 +567,39 @@ def test_mixture_as_a_latent_site():
     post = ai.infer(model, seed=0, num_warmup=200, num_samples=400, summary=False)
     chi = np.asarray(post.named_theta.s.chi).ravel()
     np.testing.assert_allclose(chi.mean(), 0.3 * 0.25 + 0.7 * 0.4, atol=0.03)
+
+
+def test_general_law_with_constrained_fields_initializes_from_joint_draws():
+    from numpyro.infer import init_to_sample
+
+    @ai.parameter_dataclass
+    class Orbit:
+        period: float = ai.parameter(support=dist.constraints.positive)
+        t0: float = ai.parameter(support=dist.constraints.positive)
+
+    @ai.parameter_dataclass
+    class Period:
+        p: float
+
+    law = ai.product(dist.Uniform(1.0, 3.0), lambda p: dist.Uniform(0.0, p),
+                     combine=lambda p, t: Orbit(period=p, t0=t))
+
+    class OrbitLaw(ai.Distribution):
+        output_type = Orbit
+
+        def sample_single(self, key):
+            return law.sample_single(key=key)
+
+        def logpdf_single(self, o):
+            return (dist.Uniform(1.0, 3.0).log_prob(o.period)
+                    + jnp.where((o.t0 > 0) & (o.t0 < o.period), -jnp.log(o.period), -jnp.inf))
+
+    def model():
+        ai.sample("orbit", OrbitLaw())
+
+    post = ai.infer(model, seed=0, num_warmup=300, num_samples=500, summary=False,
+                    sampler_kwargs={"init_strategy": init_to_sample})
+    o = post.named_theta.orbit
+    t0, period = np.asarray(o.t0).ravel(), np.asarray(o.period).ravel()
+    assert np.all(t0 < period)
+    np.testing.assert_allclose(np.mean(t0 / period), 0.5, atol=0.15)

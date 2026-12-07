@@ -269,9 +269,7 @@ class _Leaf(npd.Distribution):
         return self._support
 
     def sample(self, key, sample_shape=()):
-        if sample_shape:
-            raise NotImplementedError("A leaf site draws one value per batch element")
-        return self._draw(key)
+        return self._draw(key, tuple(sample_shape))
 
     def log_prob(self, value):
         return jnp.zeros(jnp.shape(value)[: jnp.ndim(value) - len(self.event_shape)])
@@ -281,17 +279,28 @@ class _Draw:
     """ONE joint draw of a law over the site dimensions, made on first use."""
 
     def __init__(self, law, names, sizes):
-        self.law, self.names, self.sizes, self.leaves = law, names, sizes, None
+        self.law, self.names, self.sizes = law, names, sizes
+        self.cache = {}
+
+    def _joint(self, key):
+        kept = [(a, s) for a, s in zip(self.names, self.sizes) if a is not None]
+        lay = AxisLayout(tuple(a for a, _ in kept), tuple(s for _, s in kept))
+        x = map(lambda d, k: d.sample_single(key=k), self.law, keys_for(key, lay))
+        return [_arrange(v, self.names, self.sizes)
+                for v in jax.tree_util.tree_leaves(x, is_leaf=is_named)]
 
     def leaf(self, i):
-        def draw(key):
-            if self.leaves is None:
-                kept = [(a, s) for a, s in zip(self.names, self.sizes) if a is not None]
-                lay = AxisLayout(tuple(a for a, _ in kept), tuple(s for _, s in kept))
-                x = map(lambda d, k: d.sample_single(key=k), self.law, keys_for(key, lay))
-                self.leaves = [_arrange(v, self.names, self.sizes)
-                               for v in jax.tree_util.tree_leaves(x, is_leaf=is_named)]
-            return self.leaves[i]
+        """The i-th leaf of one joint draw (or ``sample_shape`` joint draws,
+        as NumPyro's init strategies ask); every leaf of the site shares them."""
+        def draw(key, sample_shape=()):
+            if sample_shape not in self.cache:
+                if not sample_shape:
+                    self.cache[sample_shape] = self._joint(key)
+                else:
+                    n = int(np.prod(sample_shape))
+                    many = jax.vmap(self._joint)(jax.random.split(key, n))
+                    self.cache[sample_shape] = [v.reshape(sample_shape + v.shape[1:]) for v in many]
+            return self.cache[sample_shape][i]
         return draw
 
 
