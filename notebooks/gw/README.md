@@ -61,7 +61,14 @@ uv run marimo edit notebooks/gw/01_gw_mock_catalog.py
    distributions. It checks the marginal likelihood against a dense Gaussian, samples the
    remnant, draws the amplitudes back in one batched call, and compares with ringdown. It also
    needs the `ringdown` group.
+9. `09_tgmm_catalog_measure.py` uses TGMM fits as catalog measures. It simulates 60 events
+   with a mass and a spin from a population whose mean spin depends on the mass, fits each
+   event with a TGMM whose spin column has its own covariance block, and builds the event
+   measures with `catalog.measure(representation="tgmm", target="likelihood")`. The spin is
+   integrated in closed form with `log_overlap` and `TruncatedGaussianOverlap`, and the mass
+   over the draws in each component. It compares the log likelihood with the raw-sample
+   estimate and samples the two hyperparameters with `ai.infer`. It starts Julia.
 
 All of them also run as scripts from the repository root, for example
 `uv run python notebooks/gw/01_gw_mock_catalog.py`. Notebook 2 reads the catalog that notebook 1
-saves; notebooks 3 to 5 need no saved data, and notebooks 6 and 7 download theirs.
+saves; notebooks 3 to 5 and 9 need no saved data, and notebooks 6 and 7 download theirs.
