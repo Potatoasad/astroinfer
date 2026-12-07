@@ -299,10 +299,27 @@ def _tensor(rule, dim):
     return jnp.asarray(pts), jnp.asarray(weights)
 
 
+def _float_parameters(d):
+    """A continuous law with integer parameters (``high=100``) gets float ones:
+    an integer has no derivative, and NumPyro's hand-written derivatives (of
+    ``DoublyTruncatedPowerLaw``, say) fail on one."""
+    if _base(d).is_discrete:
+        return d
+    leaves, td = jax.tree_util.tree_flatten(d)
+    if not any(isinstance(x, (int, np.integer)) and not isinstance(x, bool)
+               or (hasattr(x, "dtype") and jnp.issubdtype(x.dtype, jnp.integer)) for x in leaves):
+        return d
+    dtype = jnp.result_type(float)
+    new = [jnp.asarray(x, dtype) if (isinstance(x, (int, np.integer)) and not isinstance(x, bool))
+           or (hasattr(x, "dtype") and jnp.issubdtype(x.dtype, jnp.integer)) else x
+           for x in leaves]
+    return jax.tree_util.tree_unflatten(td, new)
+
+
 def from_numpyro(d, axes=None):
     """Adapt a NumPyro distribution; its batch dimensions get ``axes`` (or
     automatic positional names)."""
-    c = _canonical(d)
+    c = _canonical(_float_parameters(d))
     B = tuple(c.batch_shape)
     names = auto_names(len(B)) if axes is None else check_axes(axes)
     if len(names) != len(B):

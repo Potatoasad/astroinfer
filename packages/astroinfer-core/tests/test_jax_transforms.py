@@ -85,3 +85,22 @@ def test_x64_not_enabled_on_import():
     code = "import jax, astroinfer_core; print(jax.config.jax_enable_x64)"
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "False"
+
+
+def test_jacrev_of_a_measure_and_integer_parameters():
+    @ac.parameter_dataclass
+    class Alpha:
+        a: float
+
+    def measure(p):
+        law = XY.distribution(x=dist.DoublyTruncatedPowerLaw(alpha=2.0 * p.a, low=10.0, high=100),
+                              y=dist.Uniform(0.0, 1))
+        return ac.discretize(law, rule=ac.MonteCarlo(50), key=0)
+
+    jac = jax.jacrev(measure)(Alpha(a=0.5))           # a measure of Alphas
+    assert jac.points.x.a.shape == (50,)
+    g = jax.grad(lambda p: measure(p).integrate(lambda v: v.x))(Alpha(a=0.5))
+    eps = 1e-5
+    fd = (measure(Alpha(a=0.5 + eps)).integrate(lambda v: v.x)
+          - measure(Alpha(a=0.5 - eps)).integrate(lambda v: v.x)) / (2 * eps)
+    np.testing.assert_allclose(g.a, fd, rtol=1e-5)

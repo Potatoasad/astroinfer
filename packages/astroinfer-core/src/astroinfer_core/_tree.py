@@ -207,12 +207,20 @@ def _refers_to(value, obj, depth=0) -> bool:
     return False
 
 
+_DYN = "__ai_dynamic__"
+
+
 def flatten_object(obj):
     d = obj.__dict__
-    names = sorted(d)
-    forced = _static_names(type(obj))
-    dyn = tuple(n for n in names
-                if n not in forced and is_dynamic(d[n]) and not _refers_to(d[n], obj))
+    names = sorted(n for n in d if n != _DYN)
+    if _DYN in d:
+        # Rebuilt from a pytree: keep the same split, whatever the leaves now
+        # hold (JAX flattens structures whose leaves are placeholders).
+        dyn = d[_DYN]
+    else:
+        forced = _static_names(type(obj))
+        dyn = tuple(n for n in names
+                    if n not in forced and is_dynamic(d[n]) and not _refers_to(d[n], obj))
     static = tuple((n, Static(d[n])) for n in names if n not in dyn)
     return tuple(wrap(d[n]) for n in dyn), (dyn, static)
 
@@ -224,6 +232,7 @@ def unflatten_object(cls, aux, children):
         obj.__dict__[n] = v.value
     for n, v in zip(dyn, children):
         obj.__dict__[n] = unwrap(v)
+    obj.__dict__[_DYN] = dyn
     return obj
 
 

@@ -118,7 +118,8 @@ class Parameters(RichDisplay):
             v = self.__dict__.get(f.name)
             axes = self._leaf_axes.get(f.name, ())
             if f.name not in nested and axes:
-                children.append(NamedArray(v, axes))
+                # No validation: JAX flattens structures holding placeholders.
+                children.append(NamedArray.tree_unflatten(axes, (v,)))
             else:
                 children.append(v)
         return tuple(children), self._outer_rank
