@@ -354,16 +354,21 @@ def _structured_sites(root, law, prefix, names, sizes, root_type):
             values[field] = law.fixed[field]
             _fixed_sites(root, path, values[field], names, sizes, root_type)
             continue
-        fl = law.laws[field]
-        if isinstance(fl, _NumPyroDistribution):
-            v = numpyro.sample(_join(root, path), _site_numpyro(fl, names, sizes),
-                               infer=_meta(root, "leaf", root_type, path, names))
-            values[field] = _named(v, names)
-        elif isinstance(fl, _StructuredDistribution):
-            values[field] = _structured_sites(root, fl, path, names, sizes, root_type)
-        else:
-            values[field] = _general_sites(root, fl, path, names, sizes, root_type)
+        values[field] = _law_sites(root, law.laws[field], path, names, sizes, root_type)
     return law.output_type(**values)
+
+
+def _law_sites(root, law, path, names, sizes, root_type):
+    """The sites of ONE latent law at ``path`` of the root, by kind of law."""
+    if isinstance(law, _NumPyroDistribution):
+        v = numpyro.sample(_join(root, path) or root, _site_numpyro(law, names, sizes),
+                           infer=_meta(root, "leaf", root_type, path, names))
+        return _named(v, names)
+    if isinstance(law, _StructuredDistribution):
+        return _structured_sites(root, law, path, names, sizes, root_type)
+    if _is_kernel_product(law):
+        return _product_sites(root, law, path, root_type)
+    return _general_sites(root, law, path, names, sizes, root_type)
 
 
 def _factor_site(name, lp, plates, meta):
@@ -440,13 +445,39 @@ def sample(name, law, inputs=None, *, obs=None, marginalize=False):
     names, sizes, opened = _slots(law.batch_layout, plates)
     with ExitStack() as stack:
         _open(stack, opened)
-        if isinstance(law, _NumPyroDistribution):
-            v = numpyro.sample(name, _site_numpyro(law, names, sizes),
-                               infer=_meta(name, "leaf", None, "", names))
-            return _named(v, names)
-        if isinstance(law, _StructuredDistribution):
-            return _structured_sites(name, law, "", names, sizes, law.output_type)
-        return _general_sites(name, law, "", names, sizes, getattr(law, "output_type", None))
+        return _law_sites(name, law, "", names, sizes, getattr(law, "output_type", None))
+
+
+def _is_kernel_product(law):
+    from .distributions import KernelProduct
+
+    return isinstance(law, KernelProduct)
+
+
+def _product_sites(root, law, path, root_type):
+    """``x ~ outer`` and ``y ~ kernel(x)`` as their own sites, so that a
+    support that depends on x (``q ~ Uniform(5 / m1, 1)``) is NumPyro's to
+    transform; the value is ``combine(x, y)``."""
+    from dataclasses import fields as dc_fields
+
+    from .distributions import _combine, _kernel_law
+
+    combine = law.combine
+    if isinstance(combine, type) and issubclass(combine, Parameters) and len(dc_fields(combine)) == 2:
+        outer_name, inner_name = (f.name for f in dc_fields(combine))
+    else:
+        outer_name, inner_name = "outer", "inner"
+    if root_type is None and isinstance(combine, type) and issubclass(combine, Parameters):
+        root_type = combine
+    parts = []
+    for part, make in ((outer_name, lambda: law.outer),
+                       (inner_name, lambda: map(lambda xx: _kernel_law(law.kernel, xx), parts[0]))):
+        sub = make()
+        names, sizes, opened = _slots(sub.batch_layout, _plates())
+        with ExitStack() as stack:
+            _open(stack, opened)
+            parts.append(_law_sites(root, sub, _join(path, part), names, sizes, root_type))
+    return _combine(combine, *parts)
 
 
 def _name_array_by_plates(value):

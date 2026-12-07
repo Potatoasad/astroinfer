@@ -603,3 +603,47 @@ def test_general_law_with_constrained_fields_initializes_from_joint_draws():
     t0, period = np.asarray(o.t0).ravel(), np.asarray(o.period).ravel()
     assert np.all(t0 < period)
     np.testing.assert_allclose(np.mean(t0 / period), 0.5, atol=0.15)
+
+
+def test_conditional_product_becomes_native_sites_with_dependent_support():
+    jax.config.update("jax_enable_x64", True)
+
+    @ai.parameter_dataclass
+    class Masses:
+        m1: float
+        q: float
+
+    law = ai.product(dist.Uniform(5.0, 80.0), lambda m1: dist.Uniform(5.0 / m1, 1.0), combine=Masses)
+
+    def model():
+        ai.sample("masses", law)
+
+    tr = numpyro.handlers.trace(numpyro.handlers.seed(model, 0)).get_trace()
+    assert {"masses.m1", "masses.q"} <= set(tr)
+    post = ai.infer(model, seed=0, num_warmup=400, num_samples=800, summary=False)
+    m = post.named_theta.masses
+    m1, q = np.asarray(m.m1).ravel(), np.asarray(m.q).ravel()
+    assert np.all((m1 > 5) & (m1 < 80)) and np.all(q * m1 > 5.0 - 1e-6) and np.all(q < 1)
+    # p(m1) is uniform: the marginal mean of m1 is 42.5.
+    np.testing.assert_allclose(m1.mean(), 42.5, atol=3.0)
+
+
+def test_conditional_product_sites_in_a_plate():
+    @ai.parameter_dataclass
+    class Masses2:
+        m1: float
+        q: float
+
+    def model():
+        lo = numpyro.sample("lo", dist.Uniform(2.0, 6.0))
+        law = ai.product(dist.Uniform(10.0, 50.0), lambda m1: dist.Uniform(lo / m1, 1.0), combine=Masses2)
+        with numpyro.plate("event", 4):
+            return ai.sample("masses", law)
+
+    tr = numpyro.handlers.trace(numpyro.handlers.seed(model, 1)).get_trace()
+    assert tr["masses.m1"]["value"].shape == (4,) and tr["masses.q"]["value"].shape == (4,)
+    lo = tr["lo"]["value"]
+    assert np.all(tr["masses.q"]["value"] * tr["masses.m1"]["value"] > lo - 1e-6)
+    post = ai.infer(model, seed=0, num_warmup=200, num_samples=200, summary=False)
+    m = post.named_theta.masses
+    assert "event" in m.batch_axes
