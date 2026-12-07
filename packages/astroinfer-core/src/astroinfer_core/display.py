@@ -318,6 +318,23 @@ class ObjectDescription:
     construction: tuple = ()
     body: str | None = None
 
+    def _repr_html_(self) -> str:
+        return render_html(self)
+
+    def _repr_markdown_(self) -> str:
+        return render_markdown(self)
+
+    def __repr__(self) -> str:
+        text = self.title
+        if self.category and self.category != self.title:
+            text += f" ({self.category})"
+        if self.equation:
+            text += f": {self.equation}"
+        for k, v in dict(self.fields).items():
+            if not isinstance(v, HTMLValue):
+                text += f"\n  {k}: {v}"
+        return text
+
 
 _CAPABILITY_TEXT = {
     "sample": "sampling",

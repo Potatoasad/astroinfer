@@ -48,3 +48,10 @@ def test_named_array_repr_is_small():
     r = repr(a)
     assert r.startswith("Array(") and "axes: (e=3)" in r
     assert not hasattr(a, "_repr_html_")
+
+
+def test_descriptions_display_themselves():
+    mu = ac.discretize(Thing.distribution(x=dist.Normal(0.0, 1.0)), rule=ac.MonteCarlo(10), key=0)
+    desc = mu.describe()
+    assert desc._repr_html_() == mu._repr_html_()
+    assert repr(desc).startswith("Discrete measure: ") and "integration axes" in repr(desc)
