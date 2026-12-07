@@ -1,68 +1,117 @@
-# Migrating to named axes and measures
+# Migrating to the core rewrite
 
-This page lists what changed in the architecture built around named batch axes, measures and
-numerical rules, and how to update existing code. Older interfaces that are not mentioned here
-still work.
+astroinfer is now two packages. `astroinfer-core` holds the mathematics: named batch axes, typed
+parameters, probability laws, discrete measures, discretization rules, integration,
+marginalization and Gaussian elimination. `astroinfer` builds measurement processes, NumPyro
+models, population inference and catalogs on top of it, and re-exports every core name, so
+`import astroinfer as ai` keeps working and `ai.Parameters` is `astroinfer_core.Parameters`. This
+page lists what changed and how to update code written for the previous version. The
+[core reference](core/api.md) describes the new contracts.
 
-## Breaking changes
+## One structured input
 
-Distributions no longer store a random key. `sample` needs an explicit `key` (an integer seed or
-a `jax.random.key`), `.key` and `.seed()` are gone, and `condition()` uses no randomness. The
-`key=` constructor arguments of `StructuredDistribution`, `GenerativePopulation`,
-`DistributionPopulation`, `StructuredGenerativePopulation` and `GWMockCatMeasurement` were
-removed. Replace `dist.sample(N=100)` with `dist.sample(key=0, N=100)`.
+A conditional law now takes ONE structured input. Methods are written for one object:
 
-Distributions are immutable JAX pytrees. Their array fields are traced by `jax.jit` and
-`jax.grad`; Python numbers in their fields are static configuration, so pass `jnp` arrays for
-values that change between calls. Do not assign to a distribution's attributes after it is built.
+```python
+class Kernel(ai.ConditionalDistribution):
+    input_type = Hyper
+    output_type = Star
 
-`Parameters.tree_unflatten` no longer runs a user `__post_init__`.
+    def sample_single(self, inputs, key): ...
+    def logpdf_single(self, value, inputs): ...
+```
 
-The field names `batch_axes`, `batch_layout`, `batch_sizes`, `field`, `isel`, `rename_axes`,
-`stack_axes` and `transpose_axes` are reserved in parameter dataclasses.
+The batched forms are `sample(inputs, key=, N=)`, `logpdf(value, inputs)` and
+`condition(inputs)`. A tuple or a parameter dataclass can hold several conditions; there is no
+longer a condition schema with positional, tuple and mapping forms, and no `**context` keywords.
+`MeasurementProcess` subclasses keep `parameter_type` (the input) and `data_type` (the output).
 
-`CapabilityError` (a subclass of `NotImplementedError`) replaces the plain error raised when a
-method such as `logpdf_single` is missing.
+## Populations are functions
 
-## Axes named automatically
+The previous structured distributions accepted functions of the conditions as fields, and
+`.given(type)` declared the conditions. A population is now an ordinary Python function that
+returns ONE law for ONE value of the hyperparameters:
 
-`sample(N=...)` with unbatched or named conditions now returns objects with an automatic `draw`
-axis, and other operations name the axes they make (`node`, `component`, `event`, `chain`,
-`item`). Objects derived from them keep the axis and pair with them. An axis is identified by
-its name alone: two objects with a `draw` axis of the same size pair element by element, and
-renaming one crosses them. An operation that adds an axis to an object that already has one with
-that name uses a free name such as `draw_1`. `batch_axes` compares equal to the plain names, so
-`theta.batch_axes == ("draw",)` holds.
+```python
+def population(L):
+    return Star.distribution(log_L=dist.Normal(L.mu, L.sigma), distance=dist.Uniform(0.5, 2.0))
+```
 
-## Unchanged behaviour without names
+Call it, map it over a named batch of hyperparameters with `ai.map(population, Ls)`, or wrap it
+with `ai.conditional(population, input_type=Hyper, output_type=Star)` when an object with
+`sample(inputs, ...)` and `logpdf(value, inputs)` is needed.
 
-Objects built from plain arrays without names keep the positional NumPy broadcasting rules they
-had before, so existing models run as they did. When named and unnamed batched inputs meet, an
-unnamed input takes the name of the one named axis if its batch shape matches; any other
-combination raises an error asking you to name the axes.
+A field whose law depends on another field drawn before it was written
+`ai.conditional(fn, on="m1")`. It is now a conditional product,
+`ai.product(outer, kernel, combine=Type)`, which draws `x` from `outer` and then from `kernel(x)`,
+or a `Distribution` subclass with its own `sample_single` and `logpdf_single`. Inside an
+`ai.sample` site a conditional product becomes one NumPyro site per part, so a support that
+depends on the outer value is transformed by NumPyro.
 
-## Named arrays
-
-A `NamedArray` behaves as a JAX array: `jnp` and NumPyro functions accept it, `x[0]` and
-`x.sum()` work by position, and arithmetic with a plain array broadcasts by position. Code that
-called `.values` before passing a named array to `jnp` still works. Reductions without an axis now
-reduce every axis instead of raising.
-
-## New ways to do old things
+## Table of old and new names
 
 | Before | Now |
 |---|---|
-| Positional batch shapes and `outer=True` | Named axes: `batch_axes=("event",)`, `ai.map`, `ai.with_axes` ([Named axes](user-guide/named-axes.md)) |
-| `catalog.dataproduct()` dictionaries and hand-written recycling sums | `catalog.measure(target="likelihood")` and `ai.log_integrate` ([Catalogs](user-guide/catalogs.md#events-as-measures)) |
-| `PopulationLikelihood` with a fixed key and `(E, N)` draws | `ai.discretize` with an explicit rule and key, `ai.log_integrate`, and `ai.factor` in an `ai.infer` model ([Integration](user-guide/integration.md)) |
-| `ai.sample(..., marginalize=True)` with conjugate pair rules | `ai.marginalize(..., rule=ai.GaussianQuadratic())`, `ai.factor` and `ai.reconstruct` ([NumPyro models](user-guide/numpyro-models.md#integrating-values-out)) |
-| `ai.product(a, b)` with tuple output | `ai.product(outer, kernel, combine=Binary)`, which keeps a typed output and allows the kernel to depend on the outer value |
-| A list of mixture components | Also one distribution batched along a component axis, with `NamedArray` or conditional weights |
-| Generative seed banks for fixed-randomness inference | `ai.Sobol(..., randomize="shift")` with a fixed key, or `rule.base_points(...)` shared with `from_unit` |
+| `ai.Axis(name, latex=...)` | a string; `ai.Axis` remains as a string carrying a LaTeX symbol |
+| `Type.distribution(x=lambda L: ...).given(Hyper)` | a function `population(L)` returning `Type.distribution(...)` |
+| `ai.conditional(fn, on="path")` fields | `ai.product(outer, kernel, combine=Type)` or a `Distribution` subclass |
+| `ai.conditional_distribution(fn)` | `ai.conditional(fn, input_type=..., output_type=...)` |
+| `law.condition(L=...)`, schemas with several conditions | `law.condition(inputs)` with one structured input |
+| `law.logpdf(x, theta, outer=True)` | different axis names give every combination: `theta.rename_axes(...)` |
+| `Parameters` arithmetic, `obj.copy()` | `obj.replace(...)`, `jax.tree_util.tree_map` |
+| `obj.reshape_batch(shape)` | `ai.with_axes`, `obj.stack_axes(...)` |
+| `theta.to_unconstrained()`, `Type.from_unconstrained(z)` | `ai.LatentSpace(Type).from_parameter(theta)` and `.to_parameter(z)` |
+| `law.capabilities`, `law.graph()` | `law.unit_dim` and the methods a class implements; `ai.model_graph(model)` for NumPyro models |
+| `measure.diagnostics()`, `measure.history`, `measure.info` | `measure.log_mass`, `measure.log_weights`; catalog metadata in `astroinfer.representations.measure_info(m)` |
+| `Gaussian(mean, factor)`, `Gaussian.from_affine`, `gaussian_affine` | `ai.Gaussian(mean, scale_tril)`, `ai.GaussianFactor`, `ai.VectorLayout` |
+| `ai.Quadrature(nodes, axis=...)` | `ai.Quadrature(nodes, family=..., axes=...)` |
+| `ai.SeedBank`, `as_generative` | a fixed key, `share_over=` in `ai.discretize`, or a custom rule |
+| `astroinfer.numerics.TruncatedGaussian`, `TruncatedGaussianOverlap` | `astroinfer_tgmm`; the old import path still works |
+| `PopulationModel.sample(Lambda, shape=...)` | `sample(Lambda, key=, N=...)` |
 
-## Kept for now
+`GenerativeModel`, `PopulationLikelihood`, `Proposal`, `ai.run_sampler`, `MeasurementProcess.PE`,
+`ai.marginal` (with `NormalNormal`, `GammaPoisson` and `LinearGaussian`, now built on
+`ai.GaussianFactor`), catalogs and representations keep their interfaces.
 
-`PopulationLikelihood`, `Proposal`, the `marginalize=True` machinery with its conjugate families,
-`as_generative` and the generative seed banks, and `dataproduct()` all remain. They will be
-deprecated only after their replacements have reproduced their results on the gravitational-wave
-examples; that comparison is not finished.
+## Behaviour changes
+
+Unnamed batch dimensions now have names. The last batch dimension of an unnamed object is called
+`__batch0`, the one before it `__batch1`, and so on; displays show them as `#0`, `#1`. Objects
+whose unnamed batches line up from the right therefore pair element by element, as NumPy arrays
+broadcast. `batch_axes` is never None.
+
+One object may not mix named and unnamed batch dimensions. `Binary(mass=named, spin=unnamed)`
+raises `AxisError`, because the pairing of the two batches would be a guess; name the unnamed one
+with `ai.with_axes` or pass `batch_axes=`.
+
+A plain array passed to `ai.map` is shared by every call; only named and typed arguments are
+mapped. A plain JAX array on the left of an arithmetic operator turns a NamedArray into a plain
+array, so keep the NamedArray on the left when the names matter.
+
+A typed field stores only the axes it depends on. `theta.m` returns the stored array, which may
+have fewer dimensions than the batch; `theta.field("m")` returns it with its axis names, and
+`theta.broadcast()` expands every field to the full batch.
+
+The field rank declared by `parameter(index=...)` now decides the event dimensions of a NumPyro
+field law: `Image.distribution(pixels=dist.Poisson(rate))` reinterprets the image dimensions
+without `.to_event(2)`. A field left out that has a dataclass default is fixed; a different
+value has log density $-\infty$.
+
+The log density of an adapted NumPyro law is $-\infty$ outside its support. NumPyro itself only
+checks the support when `validate_args=True`.
+
+`ai.MonteCarlo(N)` and `ai.Sobol(N)` split a mixture into its components with a total budget of
+`N` points: component $k$ gets $\lfloor N/K\rfloor$ points, plus one for the first $N \bmod K$.
+Before, each component received `N`. `ai.Stratified(rule)` gives every component the whole rule,
+and is required for quadrature on a mixture. A typed law with a mixture field is split in the
+same way.
+
+`ai.GaussianQuadratic()` integrates only against an `ai.Gaussian` law, and returns an invalid
+result (`valid=False`) instead of raising when the integrand is not concave.
+
+## Removed
+
+The condition schemas, `.given`, function-valued fields, `ai.conditional(fn, on=...)`,
+`StructuredDistribution` joint blocks keyed by tuples of field names, distribution capabilities
+and graphs, parameter arithmetic, `copy`, `reshape_batch`, `outer=True` and `SeedBank` are gone.
+A joint law over several fields is an `ai.Gaussian` over the type, or a `Distribution` subclass.
