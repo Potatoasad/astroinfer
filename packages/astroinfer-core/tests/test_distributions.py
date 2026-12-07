@@ -145,3 +145,9 @@ def test_independent_batches_need_distinct_names():
     assert law.logpdf(values).axes == ("event", "draw")
     same = Velocity(v=ac.with_axes(jnp.zeros((4, 3)), ("event",)))
     assert law.logpdf(same).axes == ("event",)
+
+
+def test_conditional_rejects_an_input_of_another_type():
+    kernel = ac.conditional(velocity_given_mass, input_type=Mass, output_type=Velocity)
+    with pytest.raises(TypeError, match="takes a Mass as its input, got a Velocity"):
+        kernel.sample(Velocity(v=jnp.zeros(3)), key=0)

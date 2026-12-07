@@ -236,13 +236,29 @@ class ConditionalDistribution[C, T](_LawBase):
     def from_unit_single(self, u, inputs):
         raise _missing(self, "from_unit_single")
 
+    def _check_input(self, inputs, what="input"):
+        """A typed input of another parameter type is a mistake; say so here
+        rather than deep inside sample_single."""
+        from .parameters import Parameters
+
+        t = self.input_type if what == "input" else self.output_type
+        if (isinstance(t, type) and issubclass(t, Parameters) and isinstance(inputs, Parameters)
+                and not isinstance(inputs, t)):
+            raise TypeError(
+                f"{self._display_title()} takes a {t.__name__} as its {what}, got a "
+                f"{type(inputs).__name__}"
+            )
+
     def sample(self, inputs, *, key, N=None, axis=None):
+        self._check_input(inputs)
         lay = AxisLayout.union(self.batch_layout, discover(inputs), what="sample")
         lay = self._draw_layout(lay, N, axis)
         keys = keys_for(as_key(key), lay)
         return map(lambda d, i, k: d.sample_single(i, key=k), self, inputs, keys)
 
     def logpdf(self, value, inputs):
+        self._check_input(inputs)
+        self._check_input(value, "output")
         return map(lambda d, v, i: d.logpdf_single(v, i), self, self._as_value(value), inputs)
 
     def from_unit(self, u, inputs):
