@@ -82,80 +82,64 @@ def inline_row(*parts: str, separated: bool = False) -> str:
     )
 
 
-def array_preview(value, max_full=8, max_last=3):
-    """Small array preview that preserves dimensional nesting."""
+def preview_text(value, edge=3, full_up_to=20):
+    """A short text preview of an array: every element when there are at most
+    ``full_up_to``, else the first and last ``edge`` along each dimension with
+    ``...`` between them. Only those elements are copied to the host."""
     try:
-        shape = tuple(np.shape(value))
-
-        if not shape:
-            return np.array2string(
-                np.asarray(value), precision=4
-            )
-
-        if prod(shape) <= max_full:
-            limits = shape
+        shape = tuple(int(n) for n in np.shape(value))
+    except Exception:  # noqa: BLE001 - not an array
+        return repr(value)
+    if type(value).__name__ in ("DynamicJaxprTracer", "BatchTracer", "JVPTracer") or \
+            "Tracer" in type(value).__name__:
+        return f"traced {getattr(value, 'dtype', '')}{list(shape)}"
+    if not shape:
+        return np.array2string(np.asarray(value), precision=4)
+    cut = prod(shape) > full_up_to
+    picks = []
+    for n in shape:
+        if cut and n > 2 * edge:
+            picks.append(np.r_[0:edge, n - edge:n])
         else:
-            limits = tuple(
-                min(n, max_last if i == len(shape) - 1 else 1)
-                for i, n in enumerate(shape)
-            )
+            picks.append(np.arange(n))
+    try:
+        small = np.asarray(value[np.ix_(*picks)]) if len(shape) > 1 else np.asarray(value[picks[0]])
+    except Exception:  # noqa: BLE001 - arrays without fancy indexing
+        small = np.asarray(value)[np.ix_(*picks)]
 
-        # Copy only the small corner being displayed.
-        corner = np.asarray(
-            value[tuple(slice(0, n) for n in limits)]
-        )
+    def fmt(x):
+        return np.array2string(np.asarray(x), precision=4, separator=", ").strip("[]") \
+            if np.ndim(x) else np.array2string(np.asarray(x), precision=4)
 
-        def nested(x, axis):
-            if axis == len(shape):
-                return np.array2string(
-                    np.asarray(x), precision=4
-                )
+    def nested(x, axis):
+        n = shape[axis]
+        items = [fmt(e) if axis == len(shape) - 1 else nested(e, axis + 1) for e in x]
+        if cut and n > 2 * edge:
+            items = items[:edge] + ["..."] + items[edge:]
+        sep = ", " if axis == len(shape) - 1 else ",\n" + " " * (axis + 1)
+        return "[" + sep.join(items) + "]"
 
-            items = [
-                nested(sub, axis + 1)
-                for sub in x
-            ]
+    return nested(small, 0)
 
-            if limits[axis] < shape[axis]:
-                items.append("...")
 
-            return "[" + ", ".join(items) + "]"
-
-        return nested(corner, 0)
-
-    except Exception:  # noqa: BLE001 - best-effort preview of arbitrary objects
-        return f"<array shape={np.shape(value)}>"
+def array_preview(value, max_full=8, max_last=3):
+    """A one-line preview of an array for displays."""
+    return " ".join(preview_text(value, edge=max_last, full_up_to=max_full).split())
 
 
 def array_node(value) -> str:
-    """Collapsible preview with the native array repr underneath."""
+    """A one-line preview that opens to a longer (still truncated) preview."""
     preview = escape(array_preview(value))
-
     try:
-        full = escape(repr(value))
+        longer = escape(preview_text(value, edge=6, full_up_to=200))
     except Exception:  # noqa: BLE001 - best-effort preview of arbitrary objects
-        full = "&lt;unavailable&gt;"
-
+        longer = "&lt;unavailable&gt;"
     return (
-        '<details style="display:inline-block;'
-        'max-width:100%;vertical-align:middle">'
-
-        '<summary style="cursor:pointer">'
-        '<code>' + preview + '</code>'
-        '</summary>'
-
-        '<pre style="'
-        'margin:0.4em 0;'
-        'padding:0.5em;'
-        'max-height:250px;'
-        'max-width:80ch;'
-        'overflow:auto;'
-        'white-space:pre;'
-        'background:rgba(128,128,128,0.07);'
-        'border-radius:5px;'
-        'font-size:0.85em">'
-        + full +
-        '</pre></details>'
+        '<details style="display:inline-block;max-width:100%;vertical-align:middle">'
+        '<summary style="cursor:pointer"><code>' + preview + '</code></summary>'
+        '<pre style="margin:0.4em 0;padding:0.5em;max-height:250px;max-width:80ch;'
+        'overflow:auto;white-space:pre;background:rgba(128,128,128,0.07);'
+        'border-radius:5px;font-size:0.85em">' + longer + '</pre></details>'
     )
 
 
@@ -372,12 +356,14 @@ def describe_value(value):
         return name or type(value).__name__
     shape = getattr(value, "shape", None)
     if shape is not None and not isinstance(value, (int, float, bool)):
-        if prod(shape) <= 8:
-            try:
-                return repr(np.asarray(value).tolist())
-            except Exception:  # noqa: BLE001 - traced values
-                return f"array{tuple(shape)}"
-        return f"array{tuple(shape)}, {getattr(value, 'dtype', '')}"
+        axes = getattr(value, "axes", None)
+        values = getattr(value, "values", value)
+        text = array_preview(values)
+        if axes:
+            text += "  (" + ", ".join(f"{a}={n}" for a, n in zip(axes, shape)) + ")"
+        elif tuple(shape):
+            text += f"  shape {tuple(shape)}"
+        return text
     return repr(value)
 
 

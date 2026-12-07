@@ -190,6 +190,13 @@ class Parameters(RichDisplay):
             if f.name in nested:
                 if isinstance(v, Mapping):
                     v = nested[f.name].from_dict(v)
+                if isinstance(v, (list, tuple)) and spec.rank == 1:
+                    # A list of values fills the field's intrinsic index.
+                    from .axes import stack
+
+                    if not v:
+                        raise ValueError(f"{cls.__name__}.{f.name}: an empty list has no entries")
+                    v = stack(v, spec.index[0])
                 if v is None:
                     continue
                 if not isinstance(v, Parameters):
@@ -298,9 +305,10 @@ class Parameters(RichDisplay):
         last ``m`` external axes become intrinsic."""
         lay = self.batch_layout
         if lay.ndim < m:
+            hint = " (pass a list, [value], for one entry)" if m == 1 else ""
             raise AxisError(
                 f"{where} has intrinsic index {index}; the nested value has batch layout "
-                f"{lay}, without the {m} dimension(s) to use"
+                f"{lay}, without the {m} dimension(s) to use{hint}"
             )
         if lay.ndim == m:
             # Every batch axis becomes intrinsic: nothing to choose.

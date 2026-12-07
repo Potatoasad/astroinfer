@@ -564,11 +564,14 @@ class NamedArray:
         return NamedArray(~self._values, self._axes)
 
     def __repr__(self):
+        from .display import preview_text
+
         v = self._values
         if isinstance(v, jax.core.Tracer):
             body = f"traced {v.dtype}{list(v.shape)}"
         else:
-            body = repr(v)
+            text = preview_text(v).replace("\n", "\n      ")
+            body = f"Array({text}, dtype={v.dtype})"
         if not self._axes:
             return body
         return f"{body}\naxes: ({', '.join(f'{display_name(a)}={s}' for a, s in self.sizes.items())})"

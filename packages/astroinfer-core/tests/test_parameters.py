@@ -193,3 +193,20 @@ def test_nested_index_takes_the_axis_when_unambiguous():
                  position=ac.with_axes(jnp.zeros((3, 5, 2)), ("scene", "draw")))
     with pytest.raises(AxisError, match="ambiguous"):
         Field(bad)
+
+
+def test_stack_of_identical_objects_keeps_the_axis():
+    one = Source(flux=1.0, position=jnp.array([0.8, 0.6]))
+    s = ac.stack([one, one, one], "s")
+    assert s.batch_layout.sizes == {"s": 3}
+
+
+def test_a_list_fills_an_indexed_nested_field():
+    a = Source(flux=1.0, position=jnp.array([0.8, 0.6]))
+    b = Source(flux=2.0, position=jnp.array([0.1, 0.2]))
+    f = Field([a, b])
+    assert f.batch_shape == () and f.objects.flux.shape == (2,)
+    np.testing.assert_allclose(f.objects.position[1], [0.1, 0.2])
+    assert Field([a]).objects.flux.shape == (1,)
+    with pytest.raises(AxisError, match=r"\[value\]"):
+        Field(a)

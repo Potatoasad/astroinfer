@@ -160,11 +160,10 @@ def stack_objects(objects, axis):
             lay = AxisLayout.union(*(p.layout for p in named))
             rows = [broadcast_named(p, lay).values for p in named]
             out.append(NamedArray(jnp.stack(rows), (axis,) + lay.names))
-        elif isinstance(parts[0], (jax.Array,)) or hasattr(parts[0], "shape"):
-            if _same(parts):
-                out.append(parts[0])
-            else:
-                out.append(NamedArray(jnp.stack([jnp.asarray(p) for p in parts]), (axis,)))
+        elif hasattr(parts[0], "shape") or isinstance(parts[0], (int, float, complex)):
+            # Always stacked, even when every object holds the same array: the
+            # new axis must exist in the result.
+            out.append(NamedArray(jnp.stack([jnp.asarray(p) for p in parts]), (axis,)))
         else:
             out.append(parts[0])
     return jax.tree_util.tree_unflatten(treedef, out)
