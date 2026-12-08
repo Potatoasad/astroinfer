@@ -23,7 +23,6 @@ with app.setup:
     import astroinfer as ai
     from astroinfer import MeasurementProcess, parameter, parameter_dataclass
     from astroinfer.display import code, html_table, kv_table
-    from astroinfer.generative import Distribution, GenerativeModel, TruncatedNormal, product
     from astroinfer.representations import BaseFit, BaseFitter, config_hash
 
     import _style as style
@@ -102,41 +101,11 @@ def _():
     mo.md(r"""
     ## The survey and its catalog
 
-    The classes are the same as in notebooks 7 and 9. We load the catalog that notebook 9 saved,
-    passing `types=` because the classes are defined in this notebook. If that catalog does not
-    exist yet, a smaller one is built in memory.
+    The parameter types and the telescope are the same as in notebooks 7 and 9. We load the
+    catalog that notebook 9 saved, passing `types=` because the classes are defined in this
+    notebook. If that catalog does not exist yet, a smaller one is built in memory.
     """)
     return
-
-
-@app.class_definition
-class PowerLaw(Distribution):
-    """p(x) ∝ x**index on [lo, hi]. index: a number or a hyperparameter name."""
-
-    def __init__(self, var, index, lo, hi):
-        self.var_names, self.var = [var], var
-        self.index, self.lo, self.hi = index, lo, hi
-
-    def _k(self, L):
-        k = (L[self.index] if isinstance(self.index, str) else self.index) + 1.0
-        return jnp.where(jnp.abs(k) < 1e-6, 1e-6, k)
-
-    def cond_pdf(self, var, val, x, L):
-        k = self._k(L)
-        p = k * val ** (k - 1.0) / (self.hi ** k - self.lo ** k)
-        return jnp.where((val >= self.lo) & (val <= self.hi), p, 0.0)
-
-    def cond_cdf(self, var, val, x, L):
-        k = self._k(L)
-        v = jnp.clip(val, self.lo, self.hi)
-        return (v ** k - self.lo ** k) / (self.hi ** k - self.lo ** k)
-
-    def cond_ppf(self, var, u, x, L):
-        k = self._k(L)
-        return (self.lo ** k + u * (self.hi ** k - self.lo ** k)) ** (1.0 / k)
-
-    def bounds(self, var):
-        return self.lo, self.hi
 
 
 @app.class_definition
@@ -174,25 +143,46 @@ class Telescope(MeasurementProcess):
                 + dist.Normal(1.0 / theta.distance, self.sigma_parallax).log_prob(d.parallax))
 
 
+@app.class_definition
+@parameter_dataclass(name="Hyperparameters", latex=r"\Lambda")
+class Hyper:
+    mu_L: float = parameter(name="Mean log luminosity", latex=r"\mu_L")
+    sigma_L: float = parameter(name="Spread of log luminosity", latex=r"\sigma_L")
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    The population is a function of the hyperparameters that returns a distribution over `Star`.
+    The log luminosity follows a normal distribution truncated to $[-3, 5]$, and the distance a
+    power law $p(r) \propto r^2$ on $[0.5, 2]\,\mathrm{kpc}$, which is NumPyro's
+    `DoublyTruncatedPowerLaw`:
+    """)
+    return
+
+
 @app.cell
 def _():
-    pop_model = GenerativeModel(product([
-        TruncatedNormal("log_L", "mu_L", "sigma_L", -3.0, 5.0),
-        PowerLaw("distance", 2.0, R_MIN, R_MAX)]), order=["log_L", "distance"])
-    Lambda_true = dict(mu_L=0.0, sigma_L=0.7)
+    def population(L):
+        return Star.distribution(
+            log_L=dist.TruncatedNormal(L.mu_L, L.sigma_L, low=-3.0, high=5.0),
+            distance=dist.DoublyTruncatedPowerLaw(alpha=2.0, low=R_MIN, high=R_MAX))
+
+    Lambda_true = Hyper(mu_L=0.0, sigma_L=0.7)
     telescope = Telescope()
     trigger = ai.detection.ThresholdTrigger(threshold=-0.3, statistic="log_flux")
     pe_priors = dict(log_L=dist.Uniform(-3.0, 5.0), distance=dist.Uniform(R_MIN, R_MAX))
-    return Lambda_true, pe_priors, pop_model, telescope, trigger
+    population(Lambda_true)
+    return Lambda_true, pe_priors, population, telescope, trigger
 
 
 @app.cell
-def _(Lambda_true, pe_priors, pop_model, telescope, trigger):
+def _(Lambda_true, pe_priors, population, telescope, trigger):
     if CATALOG_DIR.exists():
         catalog = ai.Catalog.load(CATALOG_DIR, types=[Star, StarObservation])
         _source = f"Loaded notebook 9's catalog from `{CATALOG_DIR.relative_to(TUTORIAL_DIR)}`."
     else:
-        _stars = Star.from_dict(pop_model.sample(Lambda_true, key=jax.random.key(0), shape=(5000,)))
+        _stars = population(Lambda_true).sample(key=0, N=5000)
         _obs = telescope.sample(_stars, key=1)
         _idx = np.flatnonzero(trigger.detect(_obs, np.random.default_rng(2)))[:12]
         catalog = ai.Catalog(raw=ai.RawSamples(columns=["log_L", "distance"], N=1000))
@@ -602,18 +592,18 @@ def _():
 
 
 @app.cell
-def _(pop_model, telescope, trigger):
+def _(population, telescope, trigger):
     # Injections for the selection term, as in notebook 7.
-    Lg = dict(mu_L=0.5, sigma_L=1.5)
-    inj = pop_model.sample(Lg, key=jax.random.key(5), shape=(50000,))
-    found = trigger.detect(telescope.sample(Star.from_dict(inj), key=6), np.random.default_rng(7))
-    inj_found = {k: jnp.asarray(v)[found] for k, v in inj.items()}
-    log_g = pop_model.log_prob(inj_found, Lg)
+    Lg = Hyper(mu_L=0.5, sigma_L=1.5)
+    inj = population(Lg).sample(key=5, N=50000)
+    found = trigger.detect(telescope.sample(inj, key=6), np.random.default_rng(7))
+    inj_found = inj[found]
+    log_g = population(Lg).logpdf(inj_found)
     return inj_found, log_g
 
 
 @app.cell
-def _(catalog, inj_found, log_g, pop_model, staleness_done):
+def _(catalog, inj_found, log_g, population, staleness_done):
     _ = staleness_done
     exports = {
         "raw draws": catalog.measure(target="likelihood", N=1000),
@@ -622,13 +612,12 @@ def _(catalog, inj_found, log_g, pop_model, staleness_done):
     E = len(catalog)
 
     def log_alpha(Lambda):
-        log_r = pop_model.log_prob(inj_found, Lambda) - log_g
-        return jax.scipy.special.logsumexp(log_r) - jnp.log(50000)
+        log_r = population(Lambda).logpdf(inj_found) - log_g
+        return jax.scipy.special.logsumexp(log_r.values) - jnp.log(50000)
 
     def log_likelihood(events, Lambda):
         """The sum of every event's ln Z_i(Lambda), minus E ln alpha(Lambda)."""
-        log_z = events.log_integrate(log_values=ai.map(
-            lambda star: pop_model.log_prob(star.to_dict(), Lambda), events.points))
+        log_z = events.log_integrate(lambda star: population(Lambda).logpdf(star))
         return log_z.sum() - E * log_alpha(Lambda)
 
     mu_grid = jnp.linspace(-2.0, 1.2, 60)
@@ -638,7 +627,7 @@ def _(catalog, inj_found, log_g, pop_model, staleness_done):
         """ln L on the grid, with one row of mu_L values per value of sigma_L."""
         def row(sigma_L):
             return jax.vmap(
-                lambda mu_L: log_likelihood(events, {"mu_L": mu_L, "sigma_L": sigma_L}))(mu_grid)
+                lambda mu_L: log_likelihood(events, Hyper(mu_L=mu_L, sigma_L=sigma_L)))(mu_grid)
         return np.asarray(jax.lax.map(jax.jit(row), sigma_grid))
 
     surfaces = {name: _surface(events) for name, events in exports.items()}
@@ -661,7 +650,7 @@ def _(Lambda_true, mu_grid, sigma_grid, surfaces):
                      alpha=0.12)
         _ax.contour(mu_grid, sigma_grid, _p, levels=_lv, colors=[_color], linewidths=[1.2, 2.0])
         _ax.plot([], [], color=_color, label=_name)
-    _ax.plot(Lambda_true["mu_L"], Lambda_true["sigma_L"], "o", color=style.TRUTH, label="truth")
+    _ax.plot(Lambda_true.mu_L, Lambda_true.sigma_L, "o", color=style.TRUTH, label="truth")
     _ax.set(xlabel=LABELS["mu_L"], ylabel=LABELS["sigma_L"],
             title="68% / 95% regions: raw draws vs Gaussian fits")
     _ax.legend(loc="upper right")
