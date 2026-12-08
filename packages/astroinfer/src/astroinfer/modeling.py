@@ -17,6 +17,11 @@ the plate at its position (``__batch0`` is dim -1, as NumPy aligns arrays), so
 unnamed batches line up with plates. An observed site (``obs=``) is one factor
 with the law's log density at ``obs``.
 
+Broadcasting is permissive and conditioning is strict. Elsewhere, axes with
+different names form every combination; an observed site instead requires
+``obs`` to have the named batch axes of the site (the law's, its inputs' and
+the active plates'), so that data never meet the wrong objects silently.
+
 ``factor`` adds a log density term. ``infer`` runs NUTS (or nested sampling)
 and returns a ``PosteriorData`` whose theta has one field per root: a nested
 field of the root's type for a typed object, an array field otherwise.
@@ -371,6 +376,43 @@ def _law_sites(root, law, path, names, sizes, root_type):
     return _general_sites(root, law, path, names, sizes, root_type)
 
 
+def _check_observed(name, expected, observed):
+    """Raise unless an observed site's data has the batch axes the site expects.
+
+    ``expected`` and ``observed`` are ``{axis: size}``: the axes of the law, of
+    its inputs and of the active plates, and the axes of the data. Elsewhere
+    named axes that differ broadcast to an outer product; an observation that
+    did so would enter the likelihood in silently wrong combinations, so here
+    every axis (of size above one) must be on both sides. One unbatched law
+    may still be observed at a batch of i.i.d. data.
+    """
+    expected = {a: s for a, s in expected.items() if s != 1}
+    observed = {a: s for a, s in observed.items() if s != 1}
+    extra = [a for a in observed if a not in expected]
+    missing = [a for a in expected if a not in observed]
+    if extra and expected:
+        union = {**expected, **observed}
+        raise AxisError(
+            f"Observed site {name!r} would create an implicit Cartesian product.\n\n"
+            f"Expected batch axes: {tuple(expected)}\n"
+            f"Observed batch axes: {tuple(observed)}\n\n"
+            f"This would evaluate {prod(union.values()):,} likelihood terms instead of "
+            f"{prod(observed.values()):,}.\n\n"
+            "Rename the observation axis or explicitly declare an independent observation "
+            "plate. Equal sizes are not matched: name the axes so that they agree."
+        )
+    if missing:
+        raise AxisError(
+            f"Observed site {name!r} would reuse one observation across the batch axes "
+            f"{tuple(missing)}.\n\n"
+            f"Expected batch axes: {tuple(expected)}\n"
+            f"Observed batch axes: {tuple(observed)}\n\n"
+            f"The same observed value would enter the likelihood "
+            f"{prod(expected[a] for a in missing):,} times. Give the observation the axes "
+            f"{tuple(missing)}, or observe it outside the plate."
+        )
+
+
 def _factor_site(name, lp, plates, meta):
     """An observed site adding ``lp`` (named axes on plates, new plates opened)."""
     lay = discover(lp)
@@ -415,7 +457,12 @@ def sample(name, law, inputs=None, *, obs=None, marginalize=False):
             raise TypeError(f"{name}: a NumPyro distribution takes no inputs")
         _marginal.check_unused(name, law)
         if isinstance(obs, NamedArray):
-            obs = _arrange(obs, *_slots(obs.layout, _plates())[:2], full=False)
+            plates = _plates()
+            obs = _to_plates(obs, plates)
+            # A NumPyro law's batch dimensions are positional; only plates are named.
+            _check_observed(name, {p: s for p, (_, s) in plates.items()},
+                            {a: s for a, s in obs.layout.sizes.items() if not is_auto(a)})
+            obs = _arrange(obs, *_slots(obs.layout, plates)[:2], full=False)
         value = numpyro.sample(name, law, obs=obs, infer=_meta(name, "numpyro"))
         return _name_array_by_plates(value) if obs is None else value
     if isinstance(law, ConditionalDistribution):
@@ -435,8 +482,13 @@ def sample(name, law, inputs=None, *, obs=None, marginalize=False):
         obs = _coerce_obs(law, obs)
         x = _to_plates(law._as_value(obs), plates)
         bound = _to_plates(law, plates)
-        lp = (bound.logpdf(x, _to_plates(inputs, plates)) if inputs is not None
-              else bound.logpdf(x))
+        given = _to_plates(inputs, plates)
+        expected = {n: s for n, (_, s) in plates.items()}
+        expected.update(discover(bound).sizes)
+        if given is not None:
+            expected.update(discover(given).sizes)
+        _check_observed(name, expected, discover(x).sizes)
+        lp = bound.logpdf(x, given) if inputs is not None else bound.logpdf(x)
         _factor_site(name, lp, plates, _meta(name, "observed", law.output_type))
         return obs
     if inputs is not None:

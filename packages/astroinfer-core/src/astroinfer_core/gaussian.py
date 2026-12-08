@@ -716,10 +716,35 @@ def _proper_marginal(A, y, c, m, L):
 # ============================================================
 
 def _as_gaussian(measure) -> Gaussian:
-    """ONE Gaussian law from a core Gaussian or an adapted NumPyro Normal/MVN."""
+    """ONE Gaussian law from a core Gaussian, an adapted NumPyro Normal/MVN, or
+    a structured law (``Type.distribution(...)``) whose fields are all such
+    laws: a Gaussian over the type, with one block of the Cholesky factor per
+    field, in the order in which the type's coordinates are packed."""
     if isinstance(measure, Gaussian):
         return measure
     from .adapters.numpyro import _NumPyroDistribution
+    from .distributions import _StructuredDistribution
+
+    if isinstance(measure, _StructuredDistribution):
+        t = measure.output_type
+        if measure.fixed:
+            raise TypeError(
+                f"GaussianQuadratic integrates against a Gaussian over {t.__name__}, whose "
+                f"fields {sorted(measure.fixed)} are fixed; give every field a Gaussian law"
+            )
+        parts = {}
+        for name, law in measure.laws.items():
+            try:
+                parts[name] = _as_gaussian(law)
+            except TypeError as e:
+                raise TypeError(
+                    f"GaussianQuadratic integrates against a Gaussian over {t.__name__}; the "
+                    f"field {name!r} has the law {type(law).__name__}, not a Gaussian"
+                ) from e
+        order = [f for f in t.field_specs() if f in parts]
+        mean = t(**{f: parts[f].mean for f in order})
+        L = jax.scipy.linalg.block_diag(*(_raw(parts[f].scale_tril) for f in order))
+        return Gaussian(mean, L)
 
     if isinstance(measure, _NumPyroDistribution):
         import numpyro.distributions as npd

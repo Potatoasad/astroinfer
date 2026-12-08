@@ -1,5 +1,6 @@
 """astroinfer.sample, factor and infer, and the NumPyro runner."""
 import importlib.util
+from contextlib import ExitStack
 
 import jax
 import jax.numpy as jnp
@@ -8,6 +9,7 @@ import numpyro
 import numpyro.distributions as dist
 import pytest
 from astroinfer import (
+    AxisError,
     ConditionalDistribution,
     Distribution,
     NamedArray,
@@ -689,3 +691,91 @@ def test_conditional_product_sites_in_a_plate():
     post = ai.infer(model, seed=0, num_warmup=200, num_samples=200, summary=False)
     m = post.named_theta.masses
     assert "event" in m.batch_axes
+
+
+# ============================================================
+# Observed sites align strictly with the site's batch axes
+# ============================================================
+
+@parameter_dataclass
+class Obj:
+    x: float
+
+
+@parameter_dataclass
+class Meas:
+    y: float
+
+
+NOISE = ai.conditional(lambda o: Meas.distribution(y=dist.Normal(o.x, 1.0)), input_type=Obj,
+                       output_type=Meas)
+
+
+def _named(axes, *shape):
+    return NamedArray(jnp.arange(float(np.prod(shape))).reshape(shape) / 10, axes)
+
+
+def _site_lp(tr):
+    return tr["d"]["fn"].log_prob(tr["d"]["value"])
+
+
+def _observe(theta, data, plates=(("planet", 167),)):
+    def model():
+        with ExitStack() as stack:
+            for i, (p, n) in enumerate(plates):
+                stack.enter_context(numpyro.plate(p, n, dim=-1 - i))
+            sample("d", NOISE, theta, obs=data)
+
+    return get_trace(model)
+
+
+def test_observed_site_with_matching_axes():
+    theta, data = Obj(x=_named(("planet",), 167)), Meas(y=_named(("planet",), 167) + 0.5)
+    lp = _site_lp(_observe(theta, data))
+    assert lp.shape == (167,)
+    np.testing.assert_allclose(lp, dist.Normal(0.0, 1.0).log_prob(0.5), rtol=1e-6)
+
+
+def test_observed_site_rejects_an_implicit_cartesian_product():
+    theta, data = Obj(x=_named(("planet",), 167)), Meas(y=_named(("system",), 167))
+    with pytest.raises(AxisError, match="implicit Cartesian product") as err:
+        _observe(theta, data)
+    msg = str(err.value)
+    assert "Expected batch axes: ('planet',)" in msg and "Observed batch axes: ('system',)" in msg
+    assert "27,889 likelihood terms instead of 167" in msg
+
+
+def test_observed_site_rejects_one_observation_reused_across_a_batch():
+    theta, data = Obj(x=_named(("planet",), 167)), Meas(y=0.3)
+    with pytest.raises(AxisError, match="reuse one observation across the batch axes"):
+        _observe(theta, data)
+
+
+def test_extra_observation_axes_need_their_own_plate():
+    theta = Obj(x=_named(("star",), 4))
+    data = Meas(y=_named(("star", "exposure"), 4, 3))
+    with pytest.raises(AxisError, match="implicit Cartesian product"):
+        _observe(theta, data, plates=(("star", 4),))
+    tr = _observe(theta, data, plates=(("star", 4), ("exposure", 3)))
+    assert _site_lp(tr).shape == (3, 4)
+
+
+def test_one_law_observed_at_iid_data():
+    data = Meas(y=_named(("draw",), 50))
+
+    def model():
+        sample("d", Meas.distribution(y=dist.Normal(0.0, 1.0)), obs=data)
+
+    lp = _site_lp(get_trace(model))
+    np.testing.assert_allclose(lp.sum(), dist.Normal(0.0, 1.0).log_prob(data.y).sum(), rtol=1e-6)
+
+
+def test_numpyro_site_rejects_an_observation_axis_that_is_not_a_plate():
+    def model(obs):
+        with numpyro.plate("planet", 5):
+            sample("d", dist.Normal(0.0, 1.0), obs=obs)
+
+    get_trace(model, _named(("planet",), 5))
+    get_trace(model, jnp.zeros(5))                       # positional: the plate's dimension
+    with pytest.raises(AxisError, match="implicit Cartesian product"):
+        get_trace(model, _named(("system",), 5))

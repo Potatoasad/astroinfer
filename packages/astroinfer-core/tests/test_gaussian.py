@@ -319,6 +319,34 @@ def test_quadratic_numpyro_measures():
         rule.marginalize_single(log_fn, as_distribution(dist.Uniform(0.0, 1.0)))
 
 
+def test_quadratic_structured_gaussian_law():
+    """A structured law with Gaussian fields is one Gaussian over the type:
+    the integral is the product of the fields' closed forms."""
+    rule = GaussianQuadratic()
+    pos_mu, pos_sd = jnp.array([1.0, -1.0, 0.0]), jnp.array([0.5, 1.0, 1.5])
+    law = Star.distribution(mass=dist.Normal(0.5, 2.0), position=dist.Normal(pos_mu, pos_sd))
+    target = jnp.array([0.3, 0.2, -0.4])
+    log_fn = lambda s: (norm.logpdf(1.0, s.mass, 1.0)
+                        + jnp.sum(norm.logpdf(target, s.position, 0.7)))
+    out = rule.marginalize_single(log_fn, law)
+    expected = (norm.logpdf(1.0, 0.5, np.hypot(1.0, 2.0))
+                + jnp.sum(norm.logpdf(target, pos_mu, jnp.hypot(0.7, pos_sd))))
+    np.testing.assert_allclose(out.log_value, expected, rtol=1e-12)
+    post = out.posterior
+    assert isinstance(post.mean, Star)
+    np.testing.assert_allclose(post.mean.mass, (0.5 / 4 + 1.0) / (1 / 4 + 1), rtol=1e-12)
+    np.testing.assert_allclose(post.mean.position,
+                               (pos_mu / pos_sd**2 + target / 0.49) / (1 / pos_sd**2 + 1 / 0.49), rtol=1e-12)
+
+    with pytest.raises(TypeError, match="field 'mass' has the law"):
+        rule.marginalize_single(log_fn, Star.distribution(mass=dist.Uniform(0.0, 1.0),
+                                                          position=dist.Normal(pos_mu, pos_sd)))
+    with pytest.raises(TypeError, match="fixed"):
+        rule.marginalize_single(log_fn, Star.distribution(mass=1.0, position=dist.Normal(pos_mu, pos_sd)))
+    with pytest.raises(ValueError, match="not truncated automatically"):
+        rule.marginalize_single(lambda b: -b.mass**2, Bounded.distribution(mass=dist.Normal(1.0, 1.0)))
+
+
 def test_quadratic_invalid_non_positive_definite():
     g = Gaussian(jnp.zeros(2), jnp.eye(2))
     log_fn = lambda x: 0.5 * 3.0 * x[0] ** 2  # P = I - H has eigenvalue -2
