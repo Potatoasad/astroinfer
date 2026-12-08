@@ -505,8 +505,9 @@ Population model $\pi(\theta\mid\Lambda)$
 :::
 
 $\log_{10}L$ follows a normal distribution truncated to $[-3, 5]$, and the distance is uniform
-between 0.5 and 2 kpc. The population is a distribution over `Star`, given field by field, and
-conditioned on the hyperparameters, a `Hyper`.
+between 0.5 and 2 kpc. `star_population` returns the distribution of one star for one `Hyper`,
+given field by field, and `ai.conditional` turns it into a distribution of `Star` conditioned on
+the hyperparameters.
 
 ```{literalinclude} snippets/star_population.py
 :start-after: --- population
@@ -629,11 +630,8 @@ The measured log flux and parallax of one star.
 
 :::::
 
-We draw 200 stars from the population with $\mu_L = 0$ and $\sigma_L = 0.7$ and observe each
-one. `population.sample` returns a dictionary of arrays, and `Star.from_dict` turns it into a
-batch of 200 `Star` objects:
-
-We draw 200 stars from the population and measure them:
+We draw 200 stars from the population with $\mu_L = 0$ and $\sigma_L = 0.7$ and measure each
+one. `population.sample` returns one `Star` object holding a batch of 200 stars:
 
 ```{code-cell} python
 Lambda_true = Hyper(mu_L=0.0, sigma_L=0.7)
@@ -672,7 +670,7 @@ posterior = ai.infer(model, data, seed=0, summary=False)
 posterior.summary()
 ```
 
-The posterior gives $\mu_L = 0.08 \pm 0.06$ and $\sigma_L = 0.75 \pm 0.04$, within two standard
+The posterior gives $\mu_L = 0.08 \pm 0.06$ and $\sigma_L = 0.76 \pm 0.04$, within two standard
 deviations of the true values of 0 and 0.7:
 
 ```{code-cell} python
@@ -777,12 +775,19 @@ $\pi(\theta\mid\Lambda)$
 Population model $\pi(\theta\mid\Lambda)$
 :::
 
-`System.distribution` mirrors the nesting of `System`. Every star has the radius of the Sun, a
-fixed value rather than a random one, and a photometric noise level drawn uniformly. The period
-is uniform between 1 and 30 days, and the first transit falls uniformly within the first
-period, so `t0` is a conditional field that reads `period`. The planet radius is the only
-field that depends on $\Lambda$: a function of the hyperparameters, whose type `.given(Hyper)`
-declares.
+The period is uniform between 1 and 30 days, the first transit falls uniformly within the first
+period, and the radius follows a normal distribution truncated to $[0.5, 6]$ Earth radii. The
+first transit depends on the period, so the fields of a planet are not independent, and
+`PlanetPopulation` is written as a distribution of its own: `sample_single` draws one planet,
+`logpdf_single` returns its log density and `from_unit_single` maps three uniform numbers to a
+planet, which lets the population be integrated at Sobol points. `support` gives NUTS the ranges
+of the period and the radius; the first transit keeps the positive support declared by
+`Planet`.
+
+`system_population` returns the distribution of one system for one `Hyper`. `System.distribution`
+mirrors the nesting of `System`: every star has the radius of the Sun, a fixed value rather than
+a random one, and a photometric noise level drawn uniformly. `ai.conditional` turns the function
+into a distribution of `System` conditioned on the hyperparameters.
 
 ```{literalinclude} snippets/transit_survey.py
 :start-after: --- population
@@ -979,20 +984,20 @@ The measurements of the $E$ detected planets.
 
 :::::
 
-The population is a `StructuredDistribution`. Its display lists the fields in the order they
-are drawn, with the fixed stellar radius and the dependence of $T_0$ on $P$:
-
-```{code-cell} python
-population
-```
-
-We draw 400 systems with $\mu_R = 2$ and $\sigma_R = 0.8$, observe them and keep the
-detections. With `.given(Hyper)`, the hyperparameters are the first
-argument of `sample`:
+At $\mu_R = 2$ and $\sigma_R = 0.8$, `population.condition` gives the distribution of one system.
+Its display shows the fixed stellar radius, the law of the noise level and the planet law:
 
 ```{code-cell} python
 truth = Hyper(mu_R=2.0, sigma_R=0.8)
-systems = population.sample(truth, key=0, N=400)
+population.condition(truth)
+```
+
+We draw 400 systems, observe them and keep the detections. The hyperparameters are the first
+argument of `sample`, and `axis="planet"` names the axis of the draws after the plate of the
+model below:
+
+```{code-cell} python
+systems = population.sample(truth, key=0, N=400, axis="planet")
 survey = TransitSurvey()
 observed = survey.sample(systems, key=1)
 detected = trigger.detect(observed, np.random.default_rng(2))
@@ -1000,8 +1005,8 @@ data = observed[detected]
 data
 ```
 
-The survey finds 161 of the 400 planets. The detected planets are larger on average, 2.6 Earth
-radii against 2.1 for all 400, and few of the small ones on long orbits are found:
+The survey finds 167 of the 400 planets. The detected planets are larger on average, 2.6 Earth
+radii against 2.0 for all 400, and few of the small ones on long orbits are found:
 
 ```{code-cell} python
 ai.corner_plot([systems[~detected].planet, systems[detected].planet],
@@ -1024,9 +1029,9 @@ def alpha(L):
 alpha(truth), jax.grad(alpha)(truth)
 ```
 
-The survey detects a fraction 0.355 of the population at the true $\Lambda$, and `jax.grad`
+The survey detects a fraction 0.356 of the population at the true $\Lambda$, and `jax.grad`
 returns the derivatives as a `Hyper`: raising $\mu_R$ by one Earth radius raises $\alpha$ by
-about 0.32. A `Hyper` with a named axis of 50 values of $\mu_R$ gives the whole curve in one
+about 0.33. A `Hyper` with a named axis of 50 values of $\mu_R$ gives the whole curve in one
 call, one value per entry of the `grid` axis:
 
 ```{code-cell} python
@@ -1043,7 +1048,9 @@ The hierarchical model is an ordinary NumPyro model. `ai.sample` draws $\Lambda$
 structured hyperprior and, inside a plate over the catalog, one `System` per planet from the
 population; the observed `ai.sample` adds $\log\mathcal{L}(d_i\mid\theta_i)$;
 and `ai.factor` adds the selection term $-E\log\alpha(\Lambda)$, with $\log\alpha$ computed by
-`ai.log_integrate`:
+`ai.log_integrate`. The plate is named `planet`, like the axis of the data, so each measurement
+lines up with its own system. A named axis of the data without a plate of the same name would get
+a plate of its own, and every system would be compared with every measurement:
 
 :::{div}
 :class: landing-code
@@ -1055,10 +1062,17 @@ and `ai.factor` adds the selection term $-E\log\alpha(\Lambda)$, with $\log\alph
 ```
 :::
 
-`ai.infer` runs NUTS on the model, with and without the selection term:
+`ai.infer` runs NUTS on the model, with and without the selection term. The survey measures each
+period to 0.1% and each first transit to 0.01 days, so a planet started at a random period is
+thousands of standard deviations from its data, and NUTS does not reach the data in the warmup.
+`init_to_value` starts the periods and first transits at their measured values, and the other
+values at NumPyro's default random start:
 
 ```{code-cell} python
+start = init_to_value(values={"system.planet.period": data.period,
+                              "system.planet.t0": data.t0})
 settings = dict(seed=0, num_warmup=500, num_samples=1000, summary=False,
+                sampler_kwargs={"init_strategy": start},
                 mcmc_kwargs={"progress_bar": False})
 corrected = ai.infer(survey_model, data, survey, selection=True, **settings)
 naive = ai.infer(survey_model, data, survey, **settings)
@@ -1066,9 +1080,11 @@ corrected
 ```
 
 `corrected.theta` holds a `Hyper` for $\Lambda$ and a `System` for each detected planet. Without
-the selection term the posterior gives $\mu_R = 2.66 \pm 0.05$ and $\sigma_R = 0.59 \pm 0.04$, the
-population of the detected planets. With it, $\mu_R = 1.95 \pm 0.22$ and
-$\sigma_R = 0.82 \pm 0.10$, within one standard deviation of the true 2 and 0.8:
+the selection term the posterior gives $\mu_R = 2.57 \pm 0.05$ and $\sigma_R = 0.63 \pm 0.04$, the
+population of the detected planets. With it, $\mu_R = 1.21 \pm 0.37$ and
+$\sigma_R = 1.04 \pm 0.13$. The posterior runs along a ridge of smaller means and wider spreads,
+which the few small planets in the catalog cannot rule out, and the true values of 2 and 0.8 are
+about two standard deviations from the posterior means:
 
 ```{code-cell} python
 ai.corner_plot([naive.theta.Lambda, corrected.theta.Lambda, truth],
@@ -1181,8 +1197,9 @@ Population model $\pi(m)\,\pi(\chi\mid m,\Lambda)$
 :::
 
 The primary mass is uniform between 5 and 80 solar masses. The secondary has at least 5 solar
-masses, so the mass ratio $q$ is uniform between $5/m_1$ and 1, a conditional field that reads
-`m1`:
+masses, so the mass ratio $q$ is uniform between $5/m_1$ and 1. `ai.product` draws $m_1$, then
+$q$ from the law that the function returns for that $m_1$, and `combine=Masses` puts the two
+values in a `Masses`:
 
 ```{literalinclude} snippets/spin_population.py
 :start-after: --- masses
@@ -1190,9 +1207,9 @@ masses, so the mass ratio $q$ is uniform between $5/m_1$ and 1, a conditional fi
 :language: python
 ```
 
-The spins are a mixture of two structured distributions over `Spins`. Its weights are a
-function of the conditions, the masses and $\Lambda$, so the mixture is a distribution of the
-spins conditional on both: the fraction of isotropic spins is
+The spins are a mixture of two structured distributions over `Spins`. `spin_population`
+returns the mixture for one $\Lambda$. Its weights are a function of the masses, so the mixture
+is a distribution of the spins conditional on the masses: the fraction of isotropic spins is
 $\eta(m_1) = 1/(1 + e^{-(m_1 - m_t)/5})$.
 
 ```{literalinclude} snippets/spin_population.py
@@ -1316,28 +1333,27 @@ The four measured values of one binary.
 
 :::::
 
-The mixture is a conditional distribution with a mapping of conditions, `masses` and `hyper`.
-Its display shows the weights as a function of the conditions and the two components:
-
-```{code-cell} python
-spin_population
-```
-
-We draw 2000 binaries with $m_t = 35$. `.condition` binds the hyperparameters, which leaves a
-distribution of the spins given the masses, and the masses are a batch that `sample` maps over,
-so the spins inherit their `draw` axis:
+At $m_t = 35$, the mixture is a conditional distribution of the spins $\chi$ given the masses
+$m$:
 
 ```{code-cell} python
 truth = Hyper(m_t=35.0)
-masses = mass_prior.sample(key=0, N=2000)
-spins_at_truth = spin_population.condition(hyper=truth)
-spins = spins_at_truth.sample(key=1, masses=masses)
+spin_population(truth)
+```
+
+We draw 2000 binaries. `axis="binary"` names the axis of the masses after the plate of the model
+below, and the masses are the first argument of `sample`, a batch that it maps over, so the spins
+inherit the `binary` axis:
+
+```{code-cell} python
+masses = mass_prior.sample(key=0, N=2000, axis="binary")
+spins = spin_population(truth).sample(masses, key=1)
 spins
 ```
 
 Below the transition mass most spins are aligned, with $\cos t$ near 1; above it they are
 spread over $[-1, 1]$. The mean of $\cos t$ is 0.87 for binaries below 20 solar masses
-and 0.00 above 60:
+and 0.02 above 60:
 
 ```{code-cell} python
 ai.corner_plot(Binary(masses=masses, spins=spins), fields=["masses.m1", "spins.cos_tilt", "spins.chi"])
@@ -1363,8 +1379,8 @@ data = detector.sample(binaries, key=2)
 data
 ```
 
-The model draws $m_t$, then, for every event, the masses and the spins given the masses and
-$m_t$, and adds the likelihood of the data. The mixture is one sample site whose density sums
+The model draws $m_t$, then, in a plate over the binaries, the masses and the spins given the
+masses and $m_t$, and adds the likelihood of the data. The mixture is one sample site whose density sums
 over the two components, so the component of each binary is never a sampled variable:
 
 :::{div}
@@ -1384,7 +1400,7 @@ posterior = ai.infer(spin_model, data, detector, seed=0, num_warmup=500,
 posterior
 ```
 
-The posterior gives $m_t = 33.1 \pm 1.6$, against the true 35:
+The posterior gives $m_t = 37.4 \pm 1.8$, against the true 35:
 
 ```{code-cell} python
 ai.corner_plot([posterior.theta.Lambda, truth], labels=["posterior", "true value"])
@@ -1405,7 +1421,7 @@ ax.legend(fontsize=8);
 ```
 
 [Distributions over parameter types](user-guide/distributions.md) covers mixtures and
-conditional fields, and [NumPyro models](user-guide/numpyro-models.md) covers `ai.sample` and
+conditional products, and [NumPyro models](user-guide/numpyro-models.md) covers `ai.sample` and
 `ai.infer`.
 
 :::{dropdown} Imports for this example

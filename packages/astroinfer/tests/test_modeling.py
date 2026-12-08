@@ -426,6 +426,48 @@ def test_nested_output_type_uses_nested_supports():
     assert isinstance(post.theta.pair, Pair) and isinstance(post.theta.pair.point, Point)
 
 
+@parameter_dataclass
+class Bounded:
+    a: float = parameter(support=constraints.positive)
+    b: float = parameter(support=constraints.unit_interval)
+    c: float
+
+
+def test_structured_law_uses_the_supports_of_its_field_laws():
+    class OwnSupport(Distribution):
+        """A law over Point that declares a narrower support for a."""
+
+        output_type = Point
+        support = {"a": constraints.interval(1.0, 2.0)}
+
+        def sample_single(self, key):
+            return Point(a=1.5, b=0.5)
+
+        def logpdf_single(self, x):
+            return jnp.zeros(())
+
+    @parameter_dataclass
+    class Outer:
+        inner: Point
+        x: float
+
+    flat = Bounded.distribution(a=dist.Uniform(2.0, 5.0), b=dist.Beta(2.0, 2.0), c=dist.Normal())
+    nested = Outer.distribution(inner=OwnSupport(), x=dist.Exponential())
+    tr = get_trace(lambda: (sample("f", flat), sample("n", nested)))
+    a = tr["f.a"]["fn"].support
+    assert isinstance(a, constraints.interval) and (float(a.lower_bound), float(a.upper_bound)) == (2.0, 5.0)
+    assert isinstance(tr["f.b"]["fn"].support, constraints.interval)        # the Beta's unit interval
+    assert tr["f.c"]["fn"].support is constraints.real
+    a = tr["n.inner.a"]["fn"].support
+    assert (float(a.lower_bound), float(a.upper_bound)) == (1.0, 2.0)
+    assert tr["n.inner.b"]["fn"].support is constraints.unit_interval      # declared by Point
+    assert tr["n.x"]["fn"].support is constraints.positive
+
+    # NUTS starts inside the field laws' supports.
+    post = infer(lambda: sample("f", flat), seed=0, num_warmup=50, num_samples=30, **QUIET)
+    assert np.all((post.theta.f.a > 2.0) & (post.theta.f.a < 5.0))
+
+
 def test_model_graph():
     def model():
         mu = sample("mu", dist.Normal(0.0, 3.0))

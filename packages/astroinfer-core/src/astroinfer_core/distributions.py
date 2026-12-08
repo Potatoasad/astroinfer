@@ -362,6 +362,24 @@ def conditional(factory, *, input_type, output_type) -> ConditionalDistribution:
 type DistributionLike = Distribution
 
 
+def law_supports(law) -> dict:
+    """``{dotted leaf path: constraint}`` that ``law`` reports for its leaves
+    (``""`` for a law over one array): its ``leaf_supports()``, else its
+    ``support`` (a mapping, or one constraint). Empty when it reports none."""
+    from numpyro.distributions import constraints
+
+    fn = getattr(law, "leaf_supports", None)
+    found = fn() if callable(fn) else None
+    if isinstance(found, Mapping):
+        return dict(found)
+    s = getattr(law, "support", None)
+    if isinstance(s, Mapping):
+        return dict(s)
+    if isinstance(s, constraints.Constraint):
+        return {"": s}
+    return {}
+
+
 def as_distribution(value) -> Distribution:
     """A core law: core laws pass through, NumPyro distributions are adapted
     (keeping their batch and event shapes; batch dimensions get automatic
@@ -529,7 +547,15 @@ class _StructuredDistribution(Distribution):
         return self._build(values)
 
     def leaf_supports(self):
-        return self.output_type.leaf_supports()
+        """The supports declared by the output type, replaced by the field
+        laws' own where a law reports one (a NumPyro law's ``support``, or a
+        law's ``leaf_supports()`` or ``support`` mapping)."""
+        out = dict(self.output_type.leaf_supports())
+        for name, law in self.laws.items():
+            for path, c in law_supports(law).items():
+                if c is not None:
+                    out[f"{name}.{path}" if path else name] = c
+        return out
 
     def matched_quadrature(self, nodes):
         """The tensor product of the fields' matched rules: each field keeps

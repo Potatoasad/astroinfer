@@ -39,9 +39,10 @@ class Binary:
 class Hyper:
     m_t: float = parameter(name="Transition mass", latex="m_t")
 # --- masses
-mass_prior = Masses.distribution(
-    m1=dist.Uniform(5.0, 80.0),
-    q=ai.conditional(lambda x: dist.Uniform(5.0 / x["m1"], 1.0), on="m1"),
+mass_prior = ai.product(
+    dist.Uniform(5.0, 80.0),                      # m1
+    lambda m1: dist.Uniform(5.0 / m1, 1.0),       # q given m1
+    combine=Masses,
 )
 # --- spins
 aligned = Spins.distribution(
@@ -57,13 +58,14 @@ def dynamical_fraction(m1, m_t):
     """Fraction of binaries in the isotropic subpopulation at primary mass m1."""
     return jax.nn.sigmoid((m1 - m_t) / 5.0)
 
-spin_population = ai.mixture(
-    [aligned, isotropic],
-    weights=lambda masses, hyper: jnp.stack(
-        [1 - dynamical_fraction(masses.m1, hyper.m_t),
-         dynamical_fraction(masses.m1, hyper.m_t)]),
-    parameter_type={"masses": Masses, "hyper": Hyper},
-)
+def spin_population(L: Hyper):
+    """The distribution of the spins given the masses, for ONE set of
+    hyperparameters."""
+    def weights(masses: Masses):
+        eta = dynamical_fraction(masses.m1, L.m_t)
+        return jnp.stack([1 - eta, eta])
+
+    return ai.mixture([aligned, isotropic], weights=weights, input_type=Masses)
 # --- data
 @parameter_dataclass(name="Event", latex="d")
 class Event:
@@ -102,8 +104,8 @@ class Detector(MeasurementProcess):
 # --- model
 def spin_model(data, detector):
     hyper = ai.sample("Lambda", Hyper.distribution(m_t=dist.Uniform(10.0, 70.0)))
-    with numpyro.plate("events", data.batch_shape[0]):
+    with numpyro.plate("binary", data.batch_shape[0]):
         masses = ai.sample("masses", mass_prior)
-        spins = ai.sample("spins", spin_population, masses=masses, hyper=hyper)
+        spins = ai.sample("spins", spin_population(hyper), masses)
         ai.sample("d", detector, Binary(masses=masses, spins=spins), obs=data)
 # --- end

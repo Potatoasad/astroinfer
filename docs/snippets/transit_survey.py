@@ -12,6 +12,7 @@ import numpyro.distributions as dist
 from jax.scipy.special import log_ndtr
 from jax.scipy.stats import norm
 from numpyro.distributions import constraints
+from numpyro.infer import init_to_value
 
 import astroinfer as ai
 from astroinfer import MeasurementProcess, parameter, parameter_dataclass
@@ -46,19 +47,48 @@ class Hyper:
     sigma_R: float = parameter(name="Width of planet radii", latex=r"\sigma_R",
                                support=constraints.positive)
 # --- population
-population = System.distribution(
-    star=Star.distribution(
-        radius=1.0,                                  # fixed: Sun-like stars
-        noise=dist.Uniform(2e-4, 1e-3),
-    ),
-    planet=Planet.distribution(
-        period=dist.Uniform(1.0, 30.0),
-        t0=ai.conditional(lambda x, L: dist.Uniform(0.0, x["period"]),
-                          on="period"),
-        radius=lambda L: dist.TruncatedNormal(L.mu_R, L.sigma_R,
-                                              low=0.5, high=6.0),
-    ),
-).given(Hyper)
+@dataclass
+class PlanetPopulation(ai.Distribution):
+    """Planets with uniform periods, a first transit uniform within the first
+    period, and truncated normal radii."""
+    mu_R: float
+    sigma_R: float
+
+    output_type = Planet
+    unit_dim = 3
+    support = {"period": constraints.interval(1.0, 30.0),
+               "radius": constraints.interval(0.5, 6.0)}
+
+    def radius_law(self):
+        return dist.TruncatedNormal(self.mu_R, self.sigma_R, low=0.5, high=6.0)
+
+    def from_unit_single(self, u: jax.Array) -> Planet:
+        period = 1.0 + 29.0 * u[0]               # uniform in [1, 30] days
+        return Planet(period=period, t0=period * u[1],
+                      radius=self.radius_law().icdf(u[2]))
+
+    def sample_single(self, key: jax.Array) -> Planet:
+        return self.from_unit_single(jax.random.uniform(key, (3,)))
+
+    def logpdf_single(self, planet: Planet) -> jax.Array:
+        return (dist.Uniform(1.0, 30.0).log_prob(planet.period)
+                + dist.Uniform(0.0, planet.period).log_prob(planet.t0)
+                + self.radius_law().log_prob(planet.radius))
+
+
+def system_population(L: Hyper):
+    """The distribution of ONE system for ONE set of hyperparameters."""
+    return System.distribution(
+        star=Star.distribution(
+            radius=1.0,                              # fixed: Sun-like stars
+            noise=dist.Uniform(2e-4, 1e-3),
+        ),
+        planet=PlanetPopulation(L.mu_R, L.sigma_R),
+    )
+
+
+population = ai.conditional(system_population, input_type=Hyper,
+                            output_type=System)
 # --- data
 @parameter_dataclass(name="Detection", latex="d")
 class Detection:
@@ -112,7 +142,7 @@ def log_p_det(system):
 
 def survey_model(data, survey, selection=False):
     L = ai.sample("Lambda", hyperprior)
-    with numpyro.plate("planets", data.batch_shape[0]):
+    with numpyro.plate("planet", data.batch_shape[0]):
         system = ai.sample("system", population, L)
         ai.sample("d", survey, system, obs=data)
     if selection:
