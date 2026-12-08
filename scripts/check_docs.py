@@ -33,8 +33,8 @@ import nbformat
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 SKIP = ("_build", "_prototype", "snippets")
-CELL = re.compile(r"```\{code-cell\} python\n((?::[^\n]*\n)*)(.*?)\n```", re.S)
-SNIPPET = re.compile(r"^run_snippet\(\s*['\"]([^'\"]+)", re.M)
+CELL = re.compile(r"```\{code-cell\} python\n((?::[^\n]*\n)*)(.*?)\n```", re.DOTALL)
+SNIPPET = re.compile(r"^run_snippet\(\s*['\"]([^'\"]+)", re.MULTILINE)
 
 
 @dataclass

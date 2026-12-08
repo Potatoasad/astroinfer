@@ -24,9 +24,12 @@ from astroinfer_core import (  # noqa: F401
     ConditionalDistribution,
     DiscreteMeasure,
     Distribution,
+    IIDConditionalDistribution,
+    IIDDistribution,
     Measure,
     MixtureDistribution,
     as_distribution,
+    iid,
 )
 from astroinfer_core.algebra import _ProductDistribution as ProductDistribution
 from astroinfer_core.axes import NamedArray, map
@@ -254,7 +257,8 @@ ProductMeasure = DiscreteMeasure
 
 __all__ = [
     "BoundConditionalDistribution", "CapabilityError", "ConditionalDistribution",
-    "ConditionalMixture", "Distribution", "KernelProduct", "Measure", "MixtureDistribution",
+    "ConditionalMixture", "Distribution", "IIDConditionalDistribution", "IIDDistribution",
+    "KernelProduct", "Measure", "MixtureDistribution",
     "ProductDistribution", "ProductMeasure", "StructuredDistribution", "as_distribution",
-    "conditional", "mixture", "numerical_product", "product",
+    "conditional", "iid", "mixture", "numerical_product", "product",
 ]

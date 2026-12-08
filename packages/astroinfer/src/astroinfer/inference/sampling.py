@@ -153,9 +153,20 @@ def _with_leading_axes(cls, axes, latex_axes=None):
     namespace = {"__annotations__": {}, "__module__": __name__, "__doc__": cls.__doc__}
     for name, spec in cls.field_specs().items():
         if name in nested:
-            namespace["__annotations__"][name] = _with_leading_axes(
-                nested[name], axes, symbols
-            )
+            if spec.index:
+                # A nested field with its own index (several objects per parent) keeps
+                # its type; the axes lead the field's index, as they lead the stored values.
+                namespace["__annotations__"][name] = nested[name]
+                namespace[name] = parameter(
+                    name=spec.name,
+                    latex=spec.latex,
+                    index=axes + spec.index,
+                    index_latex=symbols + spec.index_latex if spec.index_latex else (),
+                )
+            else:
+                namespace["__annotations__"][name] = _with_leading_axes(
+                    nested[name], axes, symbols
+                )
             continue
         namespace["__annotations__"][name] = Any
         namespace[name] = parameter(

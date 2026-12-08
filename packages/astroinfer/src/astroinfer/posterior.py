@@ -218,6 +218,15 @@ def _summary_rows(name, values, chained, prob, expand):
 
 
 
+def _enclosing_index(cls, path):
+    """The indices of the nested fields enclosing the leaf ``path`` of ``cls``, outermost first."""
+    out, t = (), cls
+    for part in path.split(".")[:-1]:
+        out += t.field_specs()[part].index
+        t = t.nested_types()[part]
+    return out
+
+
 class NamedFields:
     """Named views of a posterior's roots, by attribute or item: ``f.mu``, ``f["mu"]``."""
 
@@ -389,7 +398,12 @@ class PosteriorData[P: Parameters](RichDisplay):
                 origin = getattr(type(v), "_ai_origin", None)
                 if origin is not None:
                     cls, axes = origin
-                    out[name] = cls.from_dict(v.to_flat_dict(), batch_axes=dims + tuple(axes))
+                    lead = dims + tuple(axes)
+                    # A leaf inside nested fields with an index also leads with those
+                    # indices, which the enclosing fields take back as their own.
+                    out[name] = cls.from_dict({
+                        path: NamedArray(leaf, lead + _enclosing_index(cls, path))
+                        for path, leaf in v.to_flat_dict().items()})
                 else:
                     out[name] = v.rename_axes(dict(zip(_positional_axes(v), dims)))
             else:

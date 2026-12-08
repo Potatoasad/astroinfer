@@ -52,6 +52,7 @@ from astroinfer_core._batch import discover, is_named
 from astroinfer_core._random import keys_for
 from astroinfer_core.adapters.numpyro import _is_array, _NumPyroDistribution
 from astroinfer_core.distributions import _StructuredDistribution
+from astroinfer_core.iid import _IID
 from numpyro import handlers
 from numpyro.distributions import constraints
 from numpyro.primitives import _PYRO_STACK, apply_stack
@@ -319,6 +320,8 @@ def _general_sites(root, law, prefix, names, sizes, root_type):
     out_type = type(template) if isinstance(template, Parameters) else None
     supports = _supports(law, paths, out_type, root)
     draws = _Draw(law, names, sizes)
+    # An iid law at the root: its member dimensions lead each field's own in the posterior.
+    members = tuple(law._inner()) if not prefix and isinstance(law, _IID) else ()
     values = []
     for i, (path, leaf) in enumerate(zip(paths, leaves)):
         full = _join(prefix, path)
@@ -328,7 +331,8 @@ def _general_sites(root, law, prefix, names, sizes, root_type):
                 "continuous leaves (pass obs= for discrete data)"
             )
         fn = _Leaf(supports[path], sizes, leaf.shape, draws.leaf(i))
-        v = numpyro.sample(_join(root, full), fn, infer=_meta(root, "leaf", root_type, full, names))
+        v = numpyro.sample(_join(root, full), fn,
+                           infer=_meta(root, "leaf", root_type, full, tuple(names) + members))
         values.append(_named(v, names))
     value = jax.tree_util.tree_unflatten(treedef, values)
     _factor_site(_join(root, prefix, "logpdf"), law.logpdf(value), _plates(),

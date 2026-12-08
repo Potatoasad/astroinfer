@@ -779,3 +779,47 @@ def test_numpyro_site_rejects_an_observation_axis_that_is_not_a_plate():
     get_trace(model, jnp.zeros(5))                       # positional: the plate's dimension
     with pytest.raises(AxisError, match="implicit Cartesian product"):
         get_trace(model, _named(("system",), 5))
+
+
+# ============================================================
+# iid collections as latent sites
+# ============================================================
+
+@parameter_dataclass
+class Member:
+    m: float = parameter(support=constraints.positive)
+    v: jax.Array = parameter(index="xyz")
+
+
+@parameter_dataclass
+class Couple:
+    members: Member = parameter(index="member")
+    d: float
+
+
+def test_iid_collection_as_a_latent_root_and_as_a_nested_field():
+    member = Member.distribution(m=dist.LogNormal(1.0, 0.2), v=dist.Normal(jnp.zeros(3), 1.0))
+
+    def model():
+        with numpyro.plate("event", 4):
+            sample("pair", member.iid(2))
+            sample("couple", Couple.distribution(members=member.iid(2), d=dist.Normal(0.0, 1.0)))
+
+    tr = get_trace(model)
+    assert tr["pair.m"]["value"].shape == (4, 2) and tr["pair.v"]["value"].shape == (4, 2, 3)
+    assert tr["couple.members.m"]["fn"].support.base_constraint is constraints.positive
+    # The factor is the iid log density: the members' log densities summed.
+    lp = tr["pair.logpdf"]["fn"].log_prob(tr["pair.logpdf"]["value"])
+    expected = (dist.LogNormal(1.0, 0.2).log_prob(tr["pair.m"]["value"]).sum(-1)
+                + dist.Normal(0.0, 1.0).log_prob(tr["pair.v"]["value"]).sum((-1, -2)))
+    np.testing.assert_allclose(lp, expected, rtol=1e-6)
+
+    post = infer(model, seed=0, num_warmup=50, num_samples=20, **QUIET)
+    assert post.theta.pair.m.shape == (1, 20, 4, 2) and post.theta.pair.v.shape == (1, 20, 4, 2, 3)
+    assert type(post.theta.pair).field_specs()["m"].index == ("event", "member")
+    assert post.theta.couple.members.v.shape == (1, 20, 4, 2, 3)
+    # The named view rebuilds the collection, so it can be passed back to the law.
+    named = post.named_theta.couple
+    assert named.batch_axes == ("chain", "draw", "event") and named.members.m.shape == (1, 20, 4, 2)
+    law = Couple.distribution(members=member.iid(2), d=dist.Normal(0.0, 1.0))
+    assert law.logpdf(named).axes == ("chain", "draw", "event")

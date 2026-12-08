@@ -407,6 +407,47 @@ non_spinning = Binary.distribution(masses=mass_prior, spins=Spins(chi1=0.0, chi2
 non_spinning.sample(key=0, N=2)
 ```
 
+### Independent copies
+
+`law.iid(n)` is a distribution whose one draw is `n` independent draws of `law`. It differs from
+`law.sample(key=..., N=n)`, which returns `n` draws of `law` along a new batch axis: the `n`
+copies of `iid` are one object, which a nested field with an `index` can hold. A binary of two
+black holes drawn from the same law is:
+
+```{code-cell} python
+@parameter_dataclass(name="Black hole", latex=r"\theta")
+class BlackHole:
+    mass: float = parameter(name="Mass", latex="m")
+    spin: jax.Array = parameter(name="Spin", latex=r"\vec\chi", index="xyz")
+
+@parameter_dataclass(name="Black hole pair", latex=r"\theta")
+class BlackHolePair:
+    blackholes: BlackHole = parameter(name="Black holes", index="member")
+    distance: float = parameter(name="Distance", latex="D")
+
+blackhole = BlackHole.distribution(mass=dist.LogNormal(3.0, 0.3),
+                                   spin=dist.Normal(jnp.zeros(3), 0.2))
+pair_prior = BlackHolePair.distribution(blackholes=blackhole.iid(2),
+                                        distance=dist.Uniform(10.0, 1000.0))
+pair_prior
+```
+
+The density of a pair is $p(\theta_1)\,p(\theta_2)$, with both black holes drawn from the same
+law and independent keys. In a batch of 1000 pairs, the two black holes are a dimension of each
+pair, after the batch axis and before the three spin components, and there is one log density
+per pair:
+
+```{code-cell} python
+pairs = pair_prior.sample(key=0, N=1000)
+pairs.batch_shape, pairs.blackholes.mass.shape, pairs.blackholes.spin.shape, pair_prior.logpdf(pairs).shape
+```
+
+The number of copies can be a shape, such as `iid((3, 4))`, and `axis=` names the dimensions;
+in a nested field the names must be those of its `index`, and the number of dimensions must
+match. A conditional distribution stays conditional, and every copy is drawn given the same
+input. With a transport from uniforms, each copy takes its own block of the uniform coordinates,
+so `blackhole.iid(2)` has `unit_dim` twice that of `blackhole`.
+
 ## Conditional products
 
 `ai.product(outer, kernel, combine=T)` is the law $p(x, y) = p(x)\,K(y\mid x)$: it draws $x$ from

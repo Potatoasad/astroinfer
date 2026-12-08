@@ -13,6 +13,7 @@ from .distributions import (
     conditional,
 )
 from .algebra import MixtureDistribution, mixture, product
+from .iid import IIDConditionalDistribution, IIDDistribution, iid
 from .measures import DiscreteMeasure, Measure
 from .discretization import (
     DiscretizationRule,
@@ -55,6 +56,7 @@ __all__ = [
     "Distribution", "ConditionalDistribution", "DistributionLike", "conditional",
     "as_distribution",
     "MixtureDistribution", "mixture", "product",
+    "IIDDistribution", "IIDConditionalDistribution", "iid",
     "Measure", "DiscreteMeasure",
     "DiscretizationRule", "MonteCarlo", "Sobol", "Quadrature", "Importance", "Stratified",
     "discretize",

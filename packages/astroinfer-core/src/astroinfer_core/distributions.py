@@ -96,6 +96,15 @@ class _LawBase(RichDisplay):
     def _display_title(self):
         return getattr(type(self), "_display_name", type(self).__name__)
 
+    def iid(self, n, *, axis=None):
+        """A law whose ONE realization is ``n`` independent draws of this law
+        (``n`` an int or a shape); see ``astroinfer_core.iid``. Unlike
+        ``sample(N=n)``, which draws ``n`` realizations, the draws are one
+        object, which a nested field with ``index=`` can hold."""
+        from .iid import iid
+
+        return iid(self, n, axis=axis)
+
     # --- notebook display
 
     _describe_display = True
@@ -450,7 +459,11 @@ class _StructuredDistribution(Distribution):
                     fixed[f.name] = v
                     continue
                 v = as_distribution(v)
-                if spec.rank:
+                from .iid import IIDDistribution
+
+                if isinstance(v, IIDDistribution):
+                    _check_iid_field(v, spec, where)
+                elif spec.rank:
                     v = _IndependentNested(v, spec.rank, spec.index)
                 laws[f.name] = v
                 continue
@@ -620,6 +633,26 @@ class _StructuredDistribution(Distribution):
                     lines.append(sym + " = " + fmt(v) + r"\quad\text{(fixed)}")
         flush()
         return "".join(html)
+
+
+def _check_iid_field(law, spec, where):
+    """An iid collection fills a nested field's index: one member dimension
+    per index name, and named member dimensions must use the index's names."""
+    if not spec.rank:
+        raise AxisError(
+            f"{where} has no index, so it holds one object; an iid collection of shape "
+            f"{law.shape} needs a field declared with index= (one name per dimension)"
+        )
+    if len(law.shape) != spec.rank:
+        raise AxisError(
+            f"{where} has the index {spec.index} ({spec.rank} dimension(s)); the iid "
+            f"collection has shape {law.shape}"
+        )
+    if law.axis is not None and tuple(law.axis) != tuple(spec.index):
+        raise AxisError(
+            f"{where} has the index {spec.index}; the iid collection names its dimensions "
+            f"{law.axis}. Use the index's names, or leave the iid axes unnamed"
+        )
 
 
 class _IndependentNested(Distribution):
