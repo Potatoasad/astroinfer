@@ -1049,8 +1049,9 @@ structured hyperprior and, inside a plate over the catalog, one `System` per pla
 population; the observed `ai.sample` adds $\log\mathcal{L}(d_i\mid\theta_i)$;
 and `ai.factor` adds the selection term $-E\log\alpha(\Lambda)$, with $\log\alpha$ computed by
 `ai.log_integrate`. The plate is named `planet`, like the axis of the data, so each measurement
-lines up with its own system. A named axis of the data without a plate of the same name would get
-a plate of its own, and every system would be compared with every measurement:
+lines up with its own system. An observed `ai.sample` requires the data to have the same named
+axes as the site and raises an error otherwise, rather than comparing every system with every
+measurement:
 
 :::{div}
 :class: landing-code

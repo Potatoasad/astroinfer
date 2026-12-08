@@ -39,13 +39,13 @@ class Star:
     flux: float
 
 
-@dataclass(eq=False)
+@dataclass(frozen=True)
 class LogNormalFlux(ai.Distribution):
     """ONE star's flux, log-normally distributed."""
 
-    mu: jax.Array = None
-    sigma: jax.Array = None
-    data_type = Star
+    mu: jax.Array
+    sigma: jax.Array
+    output_type = Star
     unit_dim = 1
 
     def sample_single(self, key):
@@ -61,8 +61,9 @@ class LogNormalFlux(ai.Distribution):
 population = LogNormalFlux(mu=jnp.asarray(0.0), sigma=jnp.asarray(0.5))
 ```
 
-`LogNormalFlux` implements all three capabilities: sampling, a density, and a transport from the
-unit interval, the inverse CDF.
+`LogNormalFlux` implements all three single-object methods: a draw, a log density, and a
+*transport* `from_unit_single`, which maps `unit_dim` uniform numbers to one value (here the
+inverse CDF).
 
 ## Discrete measures
 
@@ -73,51 +74,59 @@ normalized and not necessarily made by sampling:
 
 ```{code-cell} python
 points = Star(flux=jnp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]), batch_axes=("event", "node"))
-mu = ai.DiscreteMeasure(points, log_weights=jnp.log(jnp.array([0.2, 0.3, 0.5])),
-                        integration_axes=("node",))
+mu = ai.DiscreteMeasure(points, jnp.log(jnp.array([0.2, 0.3, 0.5])), ("node",))
 mu
 ```
 
-The display shows the points, the log weights, the log of the total weight (`log_mass`), the
-external batch axis `event` and the integration axis `node`. The log weights were given as a raw
-array along `node`; a `NamedArray` may carry more axes. The log mass is 0 for both events, because
-the weights sum to one. `DiscreteMeasure.from_samples(points, integration_axes=...)` gives every point
-the weight $1/N$, which is right for unweighted draws.
+The display shows the points, the log weights, the external batch axis `event` and the
+integration axis `node`. The log weights were given as a plain array with the shape of the
+integration axes; a `NamedArray`, or a tuple of them, may carry other axes. `mu.log_mass`, the log
+of the total weight, is 0 because the weights sum to one, but the measure says
+`normalized=False`: normalization is a declaration made by whoever builds the measure (pass
+`normalized=True`), never inferred from the numbers. `DiscreteMeasure.from_samples(points,
+integration_axes)` gives every point the weight $1/N$, which is right for unweighted draws.
 
 `integrate(f)` computes $\sum_i w_i f(x_i)$ and `log_integrate(g)` computes
-$\log \sum_i w_i\, e^{g(x_i)}$, stably. Both reduce the integration axes and keep the others:
+$\log \sum_i w_i\, e^{g(x_i)}$, stably. Both take a function of ONE point, reduce the integration
+axes and keep the others:
 
 ```{code-cell} python
 mu.integrate(lambda s: s.flux)
 ```
 
-The mean fluxes of the two events are 2.3 and 5.3, one value per entry of the `event` axis. `log_integrate` is the log of an integral of
-an exponential, not the integral of a log; for the latter use `integrate` with a log integrand.
+The mean fluxes of the two events are 2.3 and 5.3, one value per entry of the `event` axis.
+`log_integrate` is the log of an integral of an exponential, not the integral of a log; for the
+latter use `integrate` with a log integrand. When the log integrand is already evaluated at every
+point, `log_integrate(log_values=...)` takes the values instead of a function.
 
 `reweight` multiplies the weights by $e^{g(x)}$, from a function of one point or from values
-already computed. It changes no point and does not normalize. Values with a new named axis give
-one measure per entry of that axis:
+already computed (`log_values=`). It changes no point and the result is unnormalized. Values with
+a new named axis give one measure per entry of that axis:
 
 ```{code-cell} python
-tilt = ai.NamedArray(jnp.array([0.0, -0.5]), axes=("hyper",))
+tilt = ai.with_axes(jnp.array([0.0, -0.5]), ("hyper",))
 tilted = mu.reweight(log_values=ai.map(lambda s, a: a * s.flux, mu.points, tilt))
 tilted
 ```
 
-The reweighted measure has the axes `event` and `hyper`. The first entry of `hyper` multiplies
-by $e^0$ and leaves the log mass at 0; the second tilts towards small fluxes and lowers it.
+The reweighted measure has the batch axes `event` and `hyper`. The first entry of `hyper`
+multiplies by $e^0$ and leaves the log mass at 0; the second tilts towards small fluxes and lowers
+it to $-1.069$ and $-2.569$ for the two events:
 
-`normalize()` divides by the total mass. A measure whose total mass is zero has no normalized
-form: outside `jax.jit` this raises, and under `jit` the weights of such a measure become NaN.
+```{code-cell} python
+tilted.log_mass
+```
 
-A zero weight contributes exactly zero to every sum, even where the integrand is NaN or infinite.
-This is what padded points rely on. A NaN at a point with positive weight is not hidden; it makes
-the integral NaN. With every weight zero, `integrate` gives 0 and `log_integrate` gives $-\infty$.
+`normalize()` divides by the total mass of each batch element. A measure whose total mass is zero
+has no normalized form: outside `jax.jit` this raises, and under `jit` the weights of such a
+measure become NaN.
 
-`sample(key, N, axis)` resamples the points in proportion to their weights, and `diagnostics()`
-gives the total mass, the number of points with nonzero weight, the effective sample size
-$(\sum w)^2 / \sum w^2$, the largest normalized weight and the number of invalid weights. The
-effective sample size describes the weights; it is not an error estimate of an integral.
+A zero weight contributes zero to every sum, even where the integrand is NaN or infinite. Padded
+points rely on this. A NaN at a point with positive weight is not hidden; it makes the integral
+NaN. With every weight zero, `integrate` gives 0 and `log_integrate` gives $-\infty$.
+
+`sample(key=..., N=...)` resamples the points in proportion to their weights, which works for an
+unnormalized measure too.
 
 ## Discretization rules
 
@@ -131,63 +140,76 @@ qmc = ai.discretize(population, rule=ai.Sobol(N=2048), key=0)
 qmc
 ```
 
-The construction at the bottom of the display records the rule. The two estimates of the mean
-flux are 1.1469 (Monte Carlo) and 1.1315 (Sobol):
+The two estimates of the mean flux are 1.1469 (Monte Carlo) and 1.1315 (Sobol):
 
 ```{code-cell} python
 mc.integrate(lambda s: s.flux), qmc.integrate(lambda s: s.flux)
 ```
- The rule owns its axis name,
-`node` by default, so `discretize` takes none. A random rule needs a key; a deterministic one,
-such as `ai.Quadrature`, ignores it.
+
+The rule owns its axis name, `node` by default, so `discretize` takes none. A random rule needs a
+key, and leaving it out raises; a deterministic rule such as `ai.Quadrature` takes none.
 
 The built-in rules are:
 
-- `ai.MonteCarlo(N, axis)`: N independent draws, weights $1/N$. Needs sampling.
-- `ai.Sobol(N, axis, randomize="shift")`: N Sobol points pushed through the transport, weights
-  $1/N$. N must be a power of two. The points come from the host and depend only on N and the
-  distribution's `unit_dim`; the key draws one random shift of all of them. `randomize="none"`
-  uses fixed points.
-- `ai.Quadrature(nodes, family, axis)`: a tensor-product Gauss-Legendre or midpoint rule on the
-  unit cube, pushed through the transport. `axis` is one name for the flattened grid, or one name
-  per dimension.
+- `ai.MonteCarlo(N, axis="node")`: N independent draws, weights $1/N$. Needs `sample_single`.
+- `ai.Sobol(N, axis="node", randomize=True)`: N Sobol points in the unit cube pushed through the
+  transport, weights $1/N$. The points depend only on N and the distribution's `unit_dim`; with
+  `randomize`, the key draws one random shift of all of them. Powers of two keep the balance
+  properties of the sequence.
+- `ai.Quadrature(nodes, family="gauss_legendre", axes="node")`: a tensor-product rule with `nodes`
+  points per dimension. `gauss_legendre` and `midpoint` work on the unit cube through the
+  transport; `matched` uses Gauss-Hermite nodes for normal laws and Gauss-Legendre nodes for
+  uniform laws, in their own coordinates. `axes` is one name for the flattened grid, or one name per
+  dimension.
 - `ai.Importance(proposal, rule)`: discretizes the proposal with `rule` and multiplies the weights
   by $p(x)/q(x)$. The weights are not normalized; call `normalize()` for the self-normalized
   estimator.
-- `ai.Stratified(rule)`: for a mixture, discretizes each component with `rule` and weights it by
-  its mixture probability. The mixture's component axis becomes an integration axis.
+- `ai.Stratified(rule)`: for a mixture, discretizes every component with the whole of `rule` and
+  weights it by its mixture probability.
 
-A rule states the capabilities it needs. Sobol and quadrature need a transport, and a
-distribution without one raises `ai.CapabilityError` naming the part to blame. No rule falls back
-to another.
+`MonteCarlo` and `Sobol` also stratify a mixture by themselves, with a total budget: of $N$ points
+over $K$ components, each component gets $\lfloor N/K\rfloor$, plus one for the first $N \bmod K$
+components, and the padding has zero weight. `ai.Stratified(ai.MonteCarlo(128))` instead gives
+every component 128 points. `stratify=False` asks for the unstratified sampler.
+
+A rule needs some methods of the distribution: Sobol and transport quadrature need
+`from_unit_single`, Monte Carlo needs `sample_single`. A distribution without the method raises
+`NotImplementedError`. No rule falls back to another.
+
+The Gauss-Legendre rule with 32 nodes, for example, gives a mean flux of 1.1327:
+
+```{code-cell} python
+ai.discretize(population, rule=ai.Quadrature(32)).integrate(lambda s: s.flux)
+```
 
 ### Writing a rule
 
-A rule is a class with one method, `discretize_single`, written for ONE distribution and ONE key.
-`ai.MonteCarlo` is implemented as follows:
+A rule is a class with one method, `discretize_single`, written for ONE distribution and ONE key,
+and a property `stochastic` that says whether it needs a key. A Monte Carlo rule looks like this:
 
 ```{code-cell} python
-@dataclass(eq=False)
+@dataclass(frozen=True)
 class MyMonteCarlo(ai.DiscretizationRule):
     """N independent draws with equal weights."""
 
     N: int = 1000
     axis: str = "node"
 
-    requires = ("sample",)
+    @property
+    def stochastic(self):
+        return True
 
-    def discretize_single(self, p, key):
-        """Given ONE sampleable distribution and ONE key, return ONE equal-weight measure."""
-        points = p.sample(N=self.N, axis=self.axis, key=key)
-        return ai.DiscreteMeasure.from_samples(points, integration_axes=(self.axis,))
+    def discretize_single(self, distribution, *, key=None):
+        """Given ONE distribution and ONE key, return ONE equal-weight measure."""
+        points = distribution.sample(key=key, N=self.N, axis=self.axis)
+        return ai.DiscreteMeasure.from_samples(points, (self.axis,))
 
 
 ai.discretize(population, rule=MyMonteCarlo(N=4096), key=1).integrate(lambda s: s.flux)
 ```
 
-`ai.discretize` maps the rule over the batch axes of the distribution, gives each element its own
-key and checks `requires` before running it. The display of a rule lists its configuration and
-the docstring of `discretize_single`, with no display code:
+`ai.discretize` maps the rule over the batch axes of the distribution and of the rule, and gives
+each element its own key. The display of a rule lists its configuration:
 
 ```{code-cell} python
 MyMonteCarlo(N=4096)
@@ -205,7 +227,7 @@ A distribution with named batch axes is discretized element by element, with ind
 randomness, and the axes stay external. Here are three populations with different widths:
 
 ```{code-cell} python
-widths = ai.NamedArray(jnp.array([0.25, 0.5, 1.0]), axes=("hyper",))
+widths = ai.with_axes(jnp.array([0.25, 0.5, 1.0]), ("hyper",))
 populations = ai.map(lambda s: LogNormalFlux(mu=jnp.asarray(0.0), sigma=s), widths)
 measures = ai.discretize(populations, rule=ai.Sobol(N=1024), key=2)
 measures
@@ -226,35 +248,31 @@ measures.integrate(lambda s: s.flux)
 ```
 
 The estimates are 1.0314, 1.1322 and 1.6617, against exact values $e^{\sigma^2/2}$ of 1.0317,
-1.1331 and 1.6487. The widest population has the heaviest tail and the largest error. A rule's own fields may also
-carry named axes. An `ai.Importance` rule whose proposal has an `event` axis, for example, uses
-each event's proposal for that event.
+1.1331 and 1.6487. The widest population has the heaviest tail and the largest error. A rule's own
+fields may also carry named axes. An `ai.Importance` rule whose proposal has an `event` axis, for
+example, uses each event's proposal for that event.
 
 ## Shared base points
 
 Each batch element gets its own key, so the Sobol points above differ between the three widths.
-To reuse the same base points everywhere, which gives common random numbers, make them once and
-push them through each distribution with `from_unit`:
+`share_over` reuses the same base random numbers along the named axes, which gives common random
+numbers: every population pushes the same 1024 points of the unit interval through its own
+transport.
 
 ```{code-cell} python
-bank = ai.Sobol(N=1024, axis="node").base_points(dimension=1, key=0)
-bank
+shared = ai.discretize(populations, rule=ai.Sobol(N=1024), key=2, share_over="hyper")
+shared.integrate(lambda s: s.flux)
 ```
 
-```{code-cell} python
-fluxes = populations.from_unit(bank)
-fluxes
-```
-
-The bank's `node` axis and the populations' `hyper` axis have different names, so they cross:
-every population sees the same 1024 points.
+The physical points still differ, because each population transports the base points with its
+own width, and they stay differentiable in the width. Only the base points are shared.
 
 ## Integrals inside inference
 
 With a fixed key, a Sobol estimate is a deterministic and differentiable function of the
-population's parameters. That is what a gradient-based sampler such as NUTS needs: the same
-target at every evaluation. Here is the log evidence of three flux measurements, under a
-population with an unknown log-mean:
+population's parameters. A gradient-based sampler such as NUTS needs this: the same target at
+every evaluation. Here is the log evidence of three flux measurements, under a population with an
+unknown log-mean:
 
 ```{code-cell} python
 fluxes_seen = jnp.array([0.8, 1.3, 1.1])
@@ -276,19 +294,21 @@ The log evidence at $\mu = 0$ is $-1.059$ and its derivative 0.180. Calling `log
 with another value of $\mu$ reuses the compiled function and the same base points.
 
 `ai.integrate` and `ai.log_integrate` take a discrete measure directly, or a distribution with a
-`rule=`. A continuous distribution without a rule raises, because no rule is chosen silently. A
-discrete measure with a rule also raises, because it would be discretized again.
+`rule=`. A distribution without a rule raises, because no rule is chosen silently. A discrete
+measure with a rule also raises, because it would be discretized again.
 
 Fixed randomness is not enough for every integrand. A sharp detection threshold, a categorical
 choice of mixture component or a transport with jumps makes the estimate discontinuous in the
-parameters, and its gradient then misses those jumps. For mixtures, `ai.Stratified` keeps the
+parameters, and its gradient then misses those jumps. For mixtures, stratification keeps the
 component of every point fixed, so the estimate is smooth in the mixture weights.
 
 ## Numerical products
 
-A product measure whose outer measure is discrete can be discretized one kernel at a time.
-`ai.product(outer, kernel, combine=..., rule=..., key=...)` applies `rule` to the kernel at every
-outer point and multiplies the weights. The result has both sets of integration axes:
+A product $\mu(dx)\,K(dy \mid x)$ whose outer measure $\mu$ is discrete can be discretized one
+kernel at a time. `ai.product(outer, kernel, combine=..., rule=..., key=...)` applies `rule` to the
+kernel's distribution at every outer point and multiplies the weights. The kernel is a
+conditional distribution, or a function of ONE outer point that returns a distribution. The result
+has both sets of integration axes:
 
 ```{code-cell} python
 @parameter_dataclass
@@ -298,8 +318,8 @@ class Observed:
 
 
 class NoiseGivenStar(ai.ConditionalDistribution):
-    parameter_type = Star
-    data_type = Star
+    input_type = Star
+    output_type = Star
     unit_dim = 1
 
     def sample_single(self, star, key):
@@ -331,33 +351,34 @@ and its mean squared noise:
 joint.integrate(lambda o: o.noise.flux ** 2)
 ```
 
-The mean squared noise is 0.0161, close to $0.01\,E[f^2] = 0.01\,e^{2\sigma^2} = 0.0165$. Without
-`rule=`, `ai.product(stars, NoiseGivenStar(), combine=Observed)` stays a lazy product, and
-`ai.integrate(..., over=joint, rule=...)` discretizes it the same way. The outer measure must
-already be discrete: a continuous outer measure is never discretized silently.
+The mean squared noise is 0.0161, close to $0.01\,E[f^2] = 0.01\,e^{2\sigma^2} = 0.0165$. With a
+distribution as the outer factor and no `rule=`, `ai.product(population, NoiseGivenStar(),
+combine=Observed)` is the joint distribution itself, with a transport of dimension 2 when both
+factors have one, and `ai.integrate(..., over=..., rule=ai.Sobol(...))` discretizes it as a whole.
+A discrete outer measure without `rule=` raises, because the kernel would otherwise have to be
+discretized silently.
 
 ## Marginalization
 
 A discretization rule never sees the integrand. A *marginalization rule* does, which lets it
 compute some integrals exactly. `ai.marginalize(log_f, over=..., rule=...)` returns a `Marginal`
-with `log_value`, the log of $Z = \int e^{g(x)}\,\mu(dx)$, and `posterior`, the normalized
-measure $e^{g(x)}\mu(dx)/Z$ when the rule gives it. For a discrete measure no rule is needed: the
-posterior is the reweighted, normalized measure.
+with `log_value`, the log of $Z = \int e^{g(x)}\,\mu(dx)$, `posterior`, the normalized law
+$e^{g(x)}\mu(dx)/Z$, and `valid`, which is False where the integral is zero or undefined and the
+posterior is not usable. For a discrete measure no rule is needed: the posterior is the
+reweighted, normalized measure.
 
 Here is a linear Gaussian model: two amplitudes with independent normal priors, and one
-measurement of $a + 2b$ with noise 0.3:
+measurement of $a + 2b$ with noise 0.3. `ai.Gaussian(mean, scale_tril)` is a Gaussian over every
+coordinate of one value, here a typed `Amplitudes`, with a lower-triangular scale factor:
 
 ```{code-cell} python
-import numpyro.distributions as dist
-
-
 @parameter_dataclass
 class Amplitudes:
     a: float
     b: float
 
 
-prior = Amplitudes.distribution(a=dist.Normal(1.0, 2.0), b=dist.Normal(-1.0, 0.5))
+prior = ai.Gaussian(mean=Amplitudes(a=1.0, b=-1.0), scale_tril=jnp.diag(jnp.array([2.0, 0.5])))
 
 
 def log_likelihood(t):
@@ -370,57 +391,69 @@ m
 ```
 
 The log evidence is $-2.0165$, the log density of 0.7 under $N(-1, 5.09)$, and the posterior
-means of $a$ and $b$ are 2.336 and $-0.833$. `GaussianQuadratic` is exact when the log integrand is
-quadratic in the Gaussian variables. Choosing it asserts that; astroinfer does not try to prove
-it. `GaussianQuadratic(check_points=8)` compares the integrand with its quadratic model at 8
-random points, which catches mistakes but proves nothing. A quadratic that cannot be integrated,
-one that grows faster than the prior falls, gives NaN, and `ai.marginalize` raises for it outside
-`jit`. Nothing is regularized.
+means of $a$ and $b$ are 2.336 and $-0.833$:
+
+```{code-cell} python
+m.log_value, m.posterior.mean.a, m.posterior.mean.b
+```
+
+`GaussianQuadratic` is exact when the log integrand is quadratic in the coordinates of the
+Gaussian. Choosing it asserts that; astroinfer does not try to prove it.
+`GaussianQuadratic(check_points=8)` compares the integrand with its quadratic model at 8 fixed
+points, which catches mistakes but proves nothing. A quadratic that cannot be integrated, one
+that grows faster than the prior falls, gives `valid=False`. Nothing is regularized.
+`GaussianQuadratic` integrates against an `ai.Gaussian` or a NumPyro `Normal` or
+`MultivariateNormal`; for a typed value, build the prior with `ai.Gaussian`.
 
 ### Writing a marginalization rule
 
-A rule implements `marginalize_single(log_f, measure, key)` for ONE integrand and ONE measure.
-The built-in `GaussianQuadratic` is the following class. `ai.gaussian_affine(measure)` writes the
-Gaussian as $x = m + F z$ with $z \sim N(0, I)$, so the integrand becomes
-$g(z) = c + b^\top z + \tfrac12 z^\top H z$, and with $A = I - H$,
+A rule implements `marginalize_single(log_fn, measure, *, key=None)` for ONE integrand and ONE
+measure, and may implement `log_integral_single` with the same arguments when the integral alone
+is cheaper. Here is the algebra of `GaussianQuadratic`. A Gaussian with mean $m$ and scale factor
+$L$ is $x = m + L z$ with $z \sim N(0, I)$, so the integrand becomes
+$g(z) = c + b^\top z + \tfrac12 z^\top H z$, and with $P = I - H$,
 
-$$\log Z = c + \tfrac12 b^\top A^{-1} b - \tfrac12 \log\det A, \qquad z \mid g \sim N(A^{-1} b, A^{-1}).$$
+$$\log Z = c + \tfrac12 b^\top P^{-1} b - \tfrac12 \log\det P, \qquad z \mid g \sim N(P^{-1} b, P^{-1}).$$
+
+`ai.VectorLayout` packs a typed value into its vector of coordinates and back:
 
 ```{code-cell} python
 from jax.scipy.linalg import cho_solve, solve_triangular
 
 
 class MyGaussianQuadratic(ai.MarginalizationRule):
-    """Exact integral of exp(g) against a Gaussian, for quadratic g."""
+    """Exact integral of exp(log_fn) against ONE Gaussian, for quadratic log_fn."""
 
-    def marginalize_single(self, log_f, measure, key=None):
-        """Given ONE quadratic log integrand and ONE Gaussian measure, return ONE
-        log integral and its Gaussian posterior."""
-        affine = ai.gaussian_affine(measure)
-        n = affine.dimension
+    @property
+    def stochastic(self):
+        return False
+
+    def marginalize_single(self, log_fn, measure, *, key=None):
+        """Given ONE quadratic log integrand and ONE Gaussian, return ONE marginal."""
+        layout = ai.VectorLayout.from_template(measure.mean)
+        m, L = layout.pack(measure.mean), measure.scale_tril
 
         def g(z):
-            return log_f(affine.transform(z))
+            return log_fn(layout.unpack(m + L @ z))
 
-        zero = jnp.zeros(n)
+        zero = jnp.zeros(layout.size)
         c, b = jax.value_and_grad(g)(zero)
         H = jax.hessian(g)(zero)
-        chol = jnp.linalg.cholesky(jnp.eye(n) - H)
-        mean_z = cho_solve((chol, True), b)
-        log_z = c + 0.5 * b @ mean_z - jnp.sum(jnp.log(jnp.diag(chol)))
-        factor_z = solve_triangular(chol.T, jnp.eye(n), lower=False)
-        return ai.Marginal(log_value=log_z, posterior=affine.gaussian(mean_z, factor_z))
+        chol = jnp.linalg.cholesky(jnp.eye(layout.size) - H)
+        w = solve_triangular(chol, b, lower=True)
+        z_mean = solve_triangular(chol.T, w, lower=False)
+        log_z = c + 0.5 * w @ w - jnp.sum(jnp.log(jnp.diag(chol)))
+        covariance = L @ cho_solve((chol, True), L.T)
+        posterior = ai.Gaussian(layout.unpack(m + L @ z_mean), jnp.linalg.cholesky(covariance))
+        return ai.Marginal(log_z, posterior, jnp.isfinite(log_z))
 
 
 ai.marginalize(log_likelihood, over=prior, rule=MyGaussianQuadratic()).log_value
 ```
 
 The result is the same $-2.0165$. The rule uses Cholesky factors and solves, never an explicit
-inverse. `gaussian_affine` works for NumPyro `Normal` and `MultivariateNormal` distributions,
-structured distributions whose random fields are such distributions (including joint blocks and
-fields that are functions of bound conditions), and `ai.Gaussian`; a class of your own can define
-a `gaussian_affine()` method. A field that depends on another field is not Gaussian in this sense,
-and `gaussian_affine` raises for it.
+inverse. Without a `log_integral_single` of its own, `ai.log_integrate(log_f, over=...,
+rule=MyGaussianQuadratic())` calls `marginalize_single` and keeps the log value.
 
 `ai.marginalize` maps the rule over the batch axes of the measure and of the rule. An integrand
 written as a Python function is shared by every element, so data with an `event` axis must not be
@@ -442,8 +475,9 @@ per_event = ai.map(
 per_event
 ```
 
-The marginal shows the log evidence of each event and the posterior, a Gaussian over the
-amplitudes with the `event` axis. Its draws, one colour per event, against the prior:
+The marginal holds the log evidence of each event, $-2.016$, $-2.617$ and $-2.126$, and the
+posterior, a Gaussian over the amplitudes with the `event` axis. Its draws, one colour per event,
+against the prior:
 
 ```{code-cell} python
 post_draws = per_event.posterior.sample(key=0, N=2000, axis="draw")
@@ -454,72 +488,94 @@ ai.corner_plot([prior.sample(key=1, N=2000)] + [post_draws.isel(event=e) for e i
 Each measurement constrains $a + 2b$, so each posterior is a narrow band along a line of slope
 $-1/2$ in the $(a, b)$ panel.
 
-An integrand that closes over the batched data returns a value with an `event` axis for ONE
-point, which `GaussianQuadratic` reports as an error.
+## Linear Gaussian factors
 
-`ai.log_integrate(log_f, over=..., rule=...)` with a marginalization rule returns the log
-integral alone. With a lazy product whose outer measure is discrete, the rule integrates the
-kernel at every outer point and the outer weights combine the results, which gives exact Gaussian
-integrals inside a sum over discrete points.
+When the measurement is linear in the coefficients, $y = A\beta + \epsilon$ with Gaussian noise of
+covariance $C$, the log likelihood is a *Gaussian factor*,
+$\log f(\beta) = c - \tfrac12\lVert \tilde y - \tilde A\beta\rVert^2$, with $\tilde y$ and
+$\tilde A$ whitened by the noise. `ai.GaussianFactor.from_observation(data, design, covariance)`
+builds it from a covariance operator (`ai.DiagonalCovariance`, `ai.CholeskyCovariance` or
+`ai.LowRankCovariance`), and `marginalize(prior=...)` integrates it exactly against a Gaussian
+prior over a coefficient vector, by QR rather than by a Hessian:
+
+```{code-cell} python
+factor = ai.GaussianFactor.from_observation(
+    jnp.array([0.7]), jnp.array([[1.0, 2.0]]), ai.DiagonalCovariance(jnp.array([0.09])))
+vector_prior = ai.Gaussian(mean=jnp.array([1.0, -1.0]), scale_tril=jnp.diag(jnp.array([2.0, 0.5])))
+exact = factor.marginalize(prior=vector_prior)
+exact.log_value, exact.posterior.mean
+```
+
+This is the same model as above, with the same log evidence $-2.0165$ and posterior means 2.336
+and $-0.833$. Factors of conditionally independent measurements of the same coefficients combine
+with `ai.GaussianFactor.combine`, `compress()` replaces a factor by its QR-reduced form with the
+same quadratic, and `embed` places a factor of a few coefficients into a longer coefficient
+vector. `marginalize(prior=None)` integrates with a flat prior; that integral exists only when the
+design has full column rank, and here, with one measurement of two coefficients, it gives
+`valid=False`.
 
 ## Overlaps
 
 The overlap $\int p(x)\,q(x)\,dx$ of two densities is `ai.log_overlap(p, q, rule=...)`, which is
 `ai.log_integrate(ai.log_density(p), over=q, rule=...)`. `ai.log_density(p)` is a callable that
-keeps `p`, so a rule can read its parameters instead of treating it as an opaque function.
-`astroinfer.numerics.TruncatedGaussianOverlap` computes the overlap of two truncated Gaussians
-with independent coordinates in closed form:
+keeps `p`, so a rule can read its parameters instead of treating it as an opaque function. For two
+Gaussians, `GaussianQuadratic` computes it exactly. The truncated Gaussians of the
+`astroinfer-tgmm` package, which have independent coordinates truncated to a box, come with
+`TruncatedGaussianOverlap`, which computes the overlap of two of them in closed form:
 
 ```{code-cell} python
-from astroinfer.numerics import TruncatedGaussian, TruncatedGaussianOverlap
+from astroinfer_tgmm import TruncatedGaussian, TruncatedGaussianOverlap
 
-
-def truncated(mean, scale, lower, upper):
-    return TruncatedGaussian(mean=jnp.array([mean]), scale=jnp.array([scale]),
-                             lower=jnp.array([lower]), upper=jnp.array([upper]))
-
-
-p = truncated(0.0, 1.0, -1.0, 2.0)
-q = truncated(0.5, 0.5, 0.0, 3.0)
+p = TruncatedGaussian(mean=0.0, scale=1.0, lower=-1.0, upper=2.0)
+q = TruncatedGaussian(mean=0.5, scale=0.5, lower=0.0, upper=3.0)
 ai.marginalize(ai.log_density(p), over=q, rule=TruncatedGaussianOverlap())
 ```
 
 The log overlap is $-0.963$. Boxes that do not intersect give $-\infty$, and the posterior of such
 a pair has NaN parameters; `Marginal.valid` is then False.
 
-`ai.MixtureOverlap(component_rule=...)` lifts a rule for one pair of components to mixtures,
+`ai.MixtureOverlap(component_rule)` lifts a rule for one pair of components to mixtures,
 $\int (\sum_k a_k p_k)(\sum_l b_l q_l)\,dx = \sum_{kl} a_k b_l \int p_k q_l\,dx$. The component rule
-is written for ONE pair; the lifting maps it over every pair:
+is written for ONE pair; the lifting applies it to every pair:
 
 ```{code-cell} python
 density = ai.mixture(
-    ai.map(lambda m: truncated(m, 0.5, -2.0, 3.0), ai.NamedArray(jnp.array([-1.0, 1.0]), axes=("component",))),
+    TruncatedGaussian(mean=ai.with_axes(jnp.array([-1.0, 1.0]), ("component",)),
+                      scale=0.5, lower=-2.0, upper=3.0),
     weights=jnp.array([0.3, 0.7]),
 )
 measure = ai.mixture(
-    ai.map(lambda m: truncated(m, 0.8, -2.0, 3.0), ai.NamedArray(jnp.array([0.0, 2.0, 0.5]), axes=("component",))),
+    TruncatedGaussian(mean=ai.with_axes(jnp.array([0.0, 2.0, 0.5]), ("component",)),
+                      scale=0.8, lower=-2.0, upper=3.0),
     weights=jnp.array([0.2, 0.5, 0.3]),
 )
 both = ai.marginalize(ai.log_density(density), over=measure,
-                      rule=ai.MixtureOverlap(component_rule=TruncatedGaussianOverlap()))
+                      rule=ai.MixtureOverlap(TruncatedGaussianOverlap()))
 both
 ```
 
-The log overlap is $-1.461$. When both sides are batches of components, the posterior is a mixture
-over the density's two components of mixtures over the measure's three.
+The log overlap is $-1.461$, and the posterior is a mixture of the six normalized pairwise
+products, weighted by the prior weights times the pairwise overlaps. Stratified Gauss-Legendre
+quadrature with 400 nodes per component gives the same number:
+
+```{code-cell} python
+ai.discretize(measure, rule=ai.Stratified(ai.Quadrature(400))).log_integrate(ai.log_density(density))
+```
 
 ## Named contractions
 
-Sums over a shared axis of two named arrays are `ai.contract(A, B, over=...)`, and the same in log
-space is `ai.log_contract(log_A, log_B, over=...)`. Axes align by name and every axis other than
-`over` is kept:
+Sums over shared axes of named arrays are `ai.contract(A, B, ..., over=...)`, and the same in log
+space is `ai.log_contract(log_A, log_B, ..., over=...)`. Axes align by name and every axis other
+than `over` is kept:
 
 ```{code-cell} python
-Z = ai.NamedArray(jnp.ones((2, 5, 3)), axes=("event", "mass_node", "component"))
-F = ai.NamedArray(jnp.ones((2, 3, 4)), axes=("event", "component", "population"))
+Z = ai.with_axes(jnp.ones((2, 5, 3)), ("event", "mass_node", "component"))
+F = ai.with_axes(jnp.ones((2, 3, 4)), ("event", "component", "population"))
 ai.contract(Z, F, over="component")
 ```
 
-The result has the axes `event`, `mass_node` and `population`. Both functions use `einsum`, so
-the five-axis product of the two arrays is never formed, and `log_contract` shifts each array by
-its maximum along `over` before exponentiating, so large log values are safe.
+The result has the axes `event`, `mass_node` and `population`. Both functions eliminate the axes
+in `over` one at a time, multiplying only the factors that carry each axis, so the full product of
+all factors over every axis is not formed when it does not have to be. `log_contract` is stable
+when the factors peak at different places along `over`. The arguments must be named arrays with no
+core dimensions; a plain array raises, since its axes have no names to align.

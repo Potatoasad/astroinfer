@@ -282,8 +282,8 @@ def _():
 
 @app.class_definition
 class LuminosityPopulation(ai.ConditionalDistribution):
-    data_type = Luminosity
-    parameter_type = Hyper
+    output_type = Luminosity
+    input_type = Hyper
     display_name = "Luminosity population"
 
     def law(self, hyper):
@@ -401,7 +401,7 @@ def _(log_alpha, sharp):
                 distance = ai.sample("distance", distances)
                 luminosity = ai.sample("luminosity", luminosity_population, hyper,
                                        marginalize=marginalize)
-                ai.sample("d", sharp, Star(log_L=luminosity.log_L, distance=distance), obs=data)
+                ai.sample("d", sharp, Star(log_L=luminosity.field("log_L"), distance=distance), obs=data)
             Lambda = {"mu_L": hyper.mu_L, "sigma_L": hyper.sigma_L}
             ai.factor("selection", -data.batch_shape[0] * log_alpha(Lambda))
         return model
@@ -445,7 +445,7 @@ def _(Lambda_true, data, detected_truths, distances, log_alpha, sharp, survey_mo
     _brute = (float(dist.Uniform(-2.0, 2.0).log_prob(Lambda_true["mu_L"])
                     + dist.Uniform(0.1, 2.0).log_prob(Lambda_true["sigma_L"]))
               + float(jnp.sum(distances.log_prob(detected_truths.distance)))
-              + float(jnp.sum(jax.vmap(_one)(data, detected_truths.distance)))
+              + float(ai.map(_one, data, detected_truths.field("distance")).sum())
               - N_EVENTS * float(log_alpha(Lambda_true)))
     _model_value, _brute
     return
@@ -550,15 +550,17 @@ def _():
     Given its distance, each star's luminosity has a posterior width of 0.02 dex, far inside
     $[-3, 5]$, so extending the remaining integral to the whole line changes it by less than
     rounding error. That integral has a Gaussian prior and a log likelihood quadratic in $\log_{10}L$,
-    which `ai.marginalize` with `rule=ai.GaussianQuadratic()` computes in closed form. The marginal holds
+    which `ai.marginalize` with `rule=ai.GaussianQuadratic()` computes in closed form. The rule
+    integrates against an `ai.Gaussian(mean, scale_tril)` law, so the prior is written as one, with
+    the mean a `Luminosity` and a $1\times1$ Cholesky factor holding $\sigma_L$. The marginal holds
     the log evidence of each star and the Gaussian posterior of its luminosity; `ai.factor` adds
     the sum of the log evidences, and `ai.reconstruct` registers the posterior, from which
     `ai.infer` draws the luminosities after sampling.
 
     `ai.map` maps a function written for ONE star over the stars. It maps over parameter objects
-    and named arrays, and passes a plain array whole to every call. The distances from the
-    NumPyro site are a plain array, so we name their axis after the plate, `stars`, and give the
-    data the same name; `ai.map` then pairs each star's data with its distance:
+    and named arrays, and passes a plain array whole to every call. A NumPyro site inside a plate
+    returns a named array whose axis is the plate, `stars`, so we give the data the same name;
+    `ai.map` then pairs each star's data with its distance:
     """)
     return
 
@@ -570,7 +572,7 @@ def _(distances, log_alpha, sharp):
                       sigma_L=ai.sample("sigma_L", dist.Uniform(0.1, 2.0)))
         with numpyro.plate("stars", data.batch_shape[0]):
             distance = ai.sample("distance", distances)
-        prior = Luminosity.distribution(log_L=dist.Normal(hyper.mu_L, hyper.sigma_L))
+        prior = ai.Gaussian(Luminosity(log_L=hyper.mu_L), jnp.reshape(hyper.sigma_L, (1, 1)))
 
         def one_star(d, r):
             """The luminosity of ONE star, integrated out given its data and distance."""
@@ -578,8 +580,7 @@ def _(distances, log_alpha, sharp):
                 lambda lum: sharp.logpdf_single(d, Star(log_L=lum.log_L, distance=r)),
                 over=prior, rule=ai.GaussianQuadratic())
 
-        per_star = ai.map(one_star, ai.with_axes(data, ("stars",)),
-                          ai.NamedArray(distance, axes=("stars",)))
+        per_star = ai.map(one_star, ai.with_axes(data, ("stars",)), distance)
         log_trunc = jnp.log(ndtr((LOG_L_MAX - hyper.mu_L) / hyper.sigma_L)
                             - ndtr((LOG_L_MIN - hyper.mu_L) / hyper.sigma_L))
         ai.factor("evidence", per_star.log_value.sum() - data.batch_shape[0] * log_trunc)
@@ -1065,11 +1066,14 @@ class CancelledLikelihood(SelectedLikelihood):
         self.distance_model = distance_model
 
     def log_weights(self, Lambda):
-        theta = self.proposal_draws(Lambda)                 # (E, N) draws from q
-        d = self.data.reshape_batch((self.E, 1))            # (E, 1), broadcasts against theta
-        return (self.log_likelihood_at(theta)
-                + self.distance_model.log_prob(theta.to_dict(), Lambda)
-                - self.proposal.log_q_distance(theta.distance, d))
+        theta = self.proposal_draws(Lambda)                 # draws from q, axes (observation, draw)
+
+        def reduced(t, d):
+            """log p(r) - log q(r | d) for ONE draw for ONE star."""
+            return (self.distance_model.log_prob({"distance": t.distance}, Lambda)
+                    - self.proposal.log_q_distance(t.distance, d))
+
+        return self.log_likelihood_at(theta) + ai.map(reduced, theta, self.data)
 
 
 @app.cell

@@ -76,18 +76,11 @@ src.x = 1.0
 
 ## Class-level information
 
-`parameters` lists the field names, in definition order. It works on the class and on
-instances:
+`field_specs()` maps each field name, in definition order, to its `ParameterSpec`, which holds
+the arguments given to `parameter`. It works on the class and on instances:
 
 ```{code-cell} python
-Source.parameters, src.parameters
-```
-
-`field_specs()` returns the `ParameterSpec` of each field, which holds the arguments given to
-`parameter`:
-
-```{code-cell} python
-Source.field_specs()["flux"]
+list(Source.field_specs()), Source.field_specs()["flux"]
 ```
 
 `name` and `latex` return the values given to the decorator:
@@ -99,38 +92,52 @@ src.name, src.latex
 ## Batch axes
 
 Any field can hold an array. Leading axes of the fields are *batch axes*, and the object then
-holds a batch of objects. `batch_shape` is the shape of that batch:
+holds a batch of objects. `batch_shape` is the shape of that batch and `batch_axes` the names
+of its axes:
 
 ```{code-cell} python
 sources = Source(x=jnp.array([-0.5, 0.0, 0.5]), flux=2.0)
-sources.batch_shape, src.batch_shape
+sources.batch_shape, sources.batch_axes, src.batch_shape
 ```
 
-`is_batched()` is `True` when the batch shape is not empty:
+A batch axis made without a name gets a positional name: `__batch0` for the last batch dimension,
+`__batch1` for the one before it, and so on. Displays show them as `#0`, `#1`. Unnamed batch
+axes therefore align from the right, as NumPy arrays do. `batch_axes=` names the axes when the
+object is made:
 
 ```{code-cell} python
-sources.is_batched(), src.is_batched()
+named = Source(x=jnp.array([-0.5, 0.0, 0.5]), flux=2.0, batch_axes=("source",))
+named
 ```
 
-The batch shape is the broadcast of the fields' batch shapes, following NumPy's rules. Each field
-is stored as it was given, so here `flux` is still a single number:
+With `batch_axes=`, every field that has batch dimensions needs one per named axis (size 1 where
+it does not vary). A field can also carry its own names, given with `ai.with_axes`. One object
+cannot mix named fields with fields whose batch dimensions have no names, since there is no way
+to tell how they align:
 
 ```{code-cell} python
-sources.flux
+:tags: [raises-exception]
+
+Source(x=ai.with_axes(jnp.array([-0.5, 0.0, 0.5]), ("source",)), flux=jnp.ones(3))
 ```
 
-`broadcast()` returns a copy in which every field has the full batch shape. Given a shape, it
-broadcasts to that shape instead:
+Each field is stored as it was given, so here `flux` is still a single number. The batch layout
+of the object is the union of the axes of its fields:
 
 ```{code-cell} python
-sources.broadcast().flux, src.broadcast((2, 2)).batch_shape
+named.flux, named.batch_layout
 ```
 
-`reshape_batch(shape)` changes the batch shape. The number of elements has to stay the same:
+`field(name)` returns one field as a `NamedArray` with the axes that field has, and `broadcast()`
+returns a copy in which every field has the full batch shape:
 
 ```{code-cell} python
-sources.reshape_batch((3, 1)).batch_shape
+named.field("x"), named.broadcast().flux
 ```
+
+Compact storage keeps a field that does not vary from being copied along every batch axis, which
+matters when a population parameter is shared by millions of draws. Use `broadcast()` when a
+function needs dense arrays.
 
 ## Core axes
 
@@ -152,10 +159,18 @@ three = Spectrum(flux=jnp.ones((3, 4)))
 one.batch_shape, three.batch_shape
 ```
 
-`broadcast()`, `reshape_batch()` and indexing act on the batch axes only:
+`broadcast()` and indexing act on the batch axes only:
 
 ```{code-cell} python
-three.reshape_batch((3, 1)).flux.shape, three[0].flux.shape
+three[0].flux.shape
+```
+
+A field must have at least as many dimensions as its index has names:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+Spectrum(flux=1.0)
 ```
 
 `index_latex` gives the symbol of each core axis in displays. When it is given, it must have one
@@ -187,8 +202,15 @@ sources[1:].batch_shape, sources[sources.x >= 0].batch_shape, sources[jnp.array(
 sources["x"]
 ```
 
-Array indices must be one-dimensional, and a tuple of indices can have at most one entry per
-batch axis. An object without batch axes cannot be indexed by position:
+A boolean mask needs concrete values, because the size of the result depends on them, so it
+cannot be used inside `jax.jit`. `isel` selects by axis name; an integer removes the axis, and a
+slice or an integer array keeps it:
+
+```{code-cell} python
+named.isel(source=slice(0, 2)).batch_shape
+```
+
+An object without batch axes cannot be indexed by position:
 
 ```{code-cell} python
 :tags: [raises-exception]
@@ -198,14 +220,14 @@ src[0]
 
 ## Converting to and from dicts and tables
 
-`to_dict()` returns the fields as a dict:
+`to_dict()` returns the fields as a dict, as stored:
 
 ```{code-cell} python
 sources.to_dict()
 ```
 
 `from_dict` builds an object from a dict or a pandas DataFrame. Columns that are not fields are
-ignored, and DataFrame columns become NumPy arrays:
+ignored:
 
 ```{code-cell} python
 table = pd.DataFrame({"x": [0.1, 0.2], "flux": [1.0, 2.0], "label": ["a", "b"]})
@@ -228,36 +250,22 @@ Source.from_dict({"x": 0.1})
 type(ai.coerce({"x": 0.0, "flux": 1.0}, Source)).__name__, ai.coerce(src, Source) is src
 ```
 
-Objects are frozen, but a field may hold a NumPy array, which can still be changed in place.
-`copy()` returns an object whose arrays are new copies, so changing one does not change the
-other:
+## Changing fields
+
+Objects are frozen. `replace(**fields)` returns a new object with some fields changed and the
+others kept as stored:
 
 ```{code-cell} python
-copied = from_table.copy()
-copied.x[0] = 99.0
-from_table.x, copied.x
+named.replace(flux=2 * named.field("x") + 3.0)
 ```
 
-## Arithmetic
-
-Two objects of the same type can be added and subtracted, field by field. An object can be
-negated, multiplied by a number and divided by a number:
+Parameter types have no arithmetic: adding two physical objects field by field is often
+meaningless. Compute the new fields explicitly and pass them to `replace`, or write a function for
+ONE object and apply it with `ai.map` (see [Named axes](named-axes.md#mapping-your-own-functions)):
 
 ```{code-cell} python
-src + src
+ai.map(lambda s: s.flux * jnp.exp(-s.x**2), named)
 ```
-
-```{code-cell} python
--src / 2
-```
-
-Batch axes broadcast as usual:
-
-```{code-cell} python
-sources + src
-```
-
-Adding objects of different types raises a `TypeError`.
 
 ## Pytrees and JAX transformations
 
@@ -276,19 +284,21 @@ def brightness(s):
     return s.flux * jnp.exp(-s.x**2)
 
 gradient = jax.grad(brightness)(src)
-gradient
+gradient.to_dict()
 ```
 
-`jax.jit` and `jax.vmap` work the same way. `vmap` maps over the leading axis of every field:
+`jax.jit` and `jax.vmap` work the same way. `vmap` maps over the leading axis of every field, so
+broadcast first:
 
 ```{code-cell} python
 jax.jit(brightness)(src), jax.vmap(brightness)(sources.broadcast())
 ```
 
-Because the gradient has the same type, a gradient step is written as arithmetic on objects:
+Because the gradient has the same type, a gradient step is a `tree_map` over the two objects:
 
 ```{code-cell} python
-src + 0.1 * gradient
+step = jax.tree_util.tree_map(lambda a, g: a + 0.1 * g, src, gradient)
+step.to_dict()
 ```
 
 ## Batched methods
@@ -349,40 +359,39 @@ class Disk:
 disk = Disk(x=0.2, radius=3.0)
 ```
 
-`to_unconstrained()` maps each field onto the whole real line using its support, and returns an
-object of the same type. `from_unconstrained(z)` maps back:
+A `LatentSpace` maps each field onto the whole real line using its support, and back. The point
+in the latent space is stored in the same parameter type. `ai.LatentSpace.default(Disk)` is the
+space built from the declared supports; `from_parameter` maps into it and `to_parameter` maps
+back:
 
 ```{code-cell} python
-z = disk.to_unconstrained()
-z
+space = ai.LatentSpace.default(Disk)
+z = space.from_parameter(disk)
+z.to_dict()
 ```
 
 ```{code-cell} python
-Disk.from_unconstrained(z)
+space.to_parameter(z).to_dict()
 ```
 
 A positive field is mapped with a logarithm, and a field without a support is unchanged. Values
 on the boundary of a support map to $\pm\infty$.
 
-The mapping is a `LatentSpace`. `ai.LatentSpace.default(Disk)` is the space built from the
-declared supports. `ai.LatentSpace(Disk, supports)` replaces the supports of the fields named in
-`supports`, given either as constraints or as numpyro distributions, whose `.support` is used:
+`ai.LatentSpace(Disk, supports)` replaces the supports of the fields named in `supports`, given
+either as constraints or as numpyro distributions, whose `.support` is used:
 
 ```{code-cell} python
 box = ai.LatentSpace(Disk, {"x": dist.Uniform(-1.0, 1.0)})
 box.supports
 ```
 
-Pass the space to `to_unconstrained` and `from_unconstrained`, or call its own methods,
-`from_parameter` and `to_parameter`:
-
 ```{code-cell} python
-z_box = disk.to_unconstrained(box)
-z_box
+z_box = box.from_parameter(disk)
+z_box.to_dict()
 ```
 
 ```{code-cell} python
-box.to_parameter(z_box)
+box.to_parameter(z_box).to_dict()
 ```
 
 An optimiser can work on the latent point directly. A probability density moved into the latent
@@ -438,17 +447,17 @@ class BadStar:
 The annotation may also be a string, such as `position: "Position"`, for a type defined later in
 the module.
 
-`parameters` lists the fields of the outer type only. `nested_types()` maps each nested field to
-its type, and `flat_field_specs()` gives the `ParameterSpec` of every array field, with nested
+`field_specs()` lists the fields of the outer type only. `nested_types()` maps each nested field
+to its type, and `flat_field_specs()` gives the `ParameterSpec` of every array field, with nested
 fields named by their *path*, the field names joined by dots:
 
 ```{code-cell} python
-Star.parameters, Star.nested_types(), list(Star.flat_field_specs())
+list(Star.field_specs()), Star.nested_types(), list(Star.flat_field_specs())
 ```
 
 ### Batching and indexing
 
-Batch axes are shared by every array field in the tree, and broadcast as for a flat type. Here the
+Batch axes are shared by every array field in the tree, and combine as for a flat type. Here the
 position is a single point and the flux has three values:
 
 ```{code-cell} python
@@ -457,21 +466,21 @@ stars.batch_shape, stars.position.batch_shape, stars.broadcast().position.x.shap
 ```
 
 The outer object has batch shape `(3,)`, while the nested position, stored as given, has batch
-shape `()` until `broadcast()` gives it the full shape. Named core axes also share one namespace
-across the tree, so two fields that use the same axis name must agree on its length.
+shape `()` until `broadcast()` gives it the full shape.
 
 Integer, slice and array indices select from the batch of every field in the tree. A string may
-be a path, which reaches into nested fields; the name of a nested field returns the nested object:
+be a path, which reaches into nested fields; the name of a nested field returns the nested object.
+`field` accepts paths too:
 
 ```{code-cell} python
-stars[1:].batch_shape, stars["position.x"], type(stars["position"]).__name__
+stars[1:].batch_shape, stars["position.x"], type(stars["position"]).__name__, stars.field("position.x")
 ```
 
-Arithmetic, `copy()` and the JAX transformations act on every array field in the tree. The
-gradient of a function of a `Star` is a `Star` with a `Position` inside:
+`replace` and the JAX transformations act on every array field in the tree. The gradient of a
+function of a `Star` is a `Star` with a `Position` inside:
 
 ```{code-cell} python
-jax.grad(lambda s: s.flux * jnp.exp(-s.position.x**2 - s.position.y**2))(star)
+jax.grad(lambda s: s.flux * jnp.exp(-s.position.x**2 - s.position.y**2))(star).to_flat_dict()
 ```
 
 ### Dicts and tables

@@ -17,9 +17,10 @@ astroinfer.display.set_options(expanded=True)
 ```
 
 A population model is a distribution $\pi(\theta\mid\Lambda)$ over the parameters of many
-sources, controlled by hyperparameters $\Lambda$. astroinfer builds population models from the
-pieces in `astroinfer.generative`, and every model can both draw samples and evaluate its log
-density.
+sources, controlled by hyperparameters $\Lambda$. Most of this page builds population models
+from the pieces in `astroinfer.generative`, which work with dicts of named variables; every model
+can both draw samples and evaluate its log density. [Typed population laws](#typed-population-laws)
+writes the same populations as distributions over a parameter type.
 
 This page uses the imports and the `Source` type from the [quickstart](../quickstart.md):
 
@@ -116,7 +117,8 @@ sorted(draws)
 ```
 
 The variable names match the fields of `Source`, so the dict converts directly to a batch of
-1000 sources:
+1000 sources. The batch axis has no name, so it gets the positional name `__batch0`, shown as
+`#0`:
 
 ```{code-cell} python
 Source.from_dict(draws)
@@ -149,7 +151,7 @@ float(jnp.mean(mixed["flux"] < 1.6))
 
 Almost all of the faint group lies below 1.6, together with a few sources from the bright group.
 
-Give exactly one weight name fewer than there are components. Otherwise the mixture fails when
+Give one weight name fewer than there are components. Otherwise the mixture fails when
 it is built:
 
 ```{code-cell} python
@@ -381,163 +383,88 @@ source_population = ai.PopulationModel.from_generative(population, Source)
 source_population.sample(Lambda, key=0, N=3)
 ```
 
-`PopulationModel.sample` still accepts `shape=`, with a `DeprecationWarning`.
+## Typed population laws
 
-## Converting a structured distribution
-
-A [structured distribution](distributions.md#structured-distributions) describes a population
-field by field, with NumPyro distributions. It draws through NumPyro, and astroinfer does not treat
-those draws as differentiable in $\Lambda$. `prior.as_generative(hyperparameter_type=None,
-external=(), conditioned_on=None)` converts it to the generative backend of this page. The result
-is a `StructuredGenerativePopulation`, a `PopulationModel` whose draws are made from seeds by
-inverse transform sampling, as for a `GenerativeModel`, and are therefore differentiable in
-$\Lambda$. This is the population above written as a structured distribution, with a type for its
-hyperparameters:
+A population can also be written as a [typed distribution](distributions.md) over the parameter
+type, with NumPyro distributions for its fields. A law that depends on hyperparameters is a
+function that returns ONE law for ONE $\Lambda$, wrapped with `ai.conditional`. This is the
+population above, with a type for its hyperparameters:
 
 ```{code-cell} python
 import numpyro.distributions as dist
-from numpyro.distributions import constraints
 
 @parameter_dataclass(name="Flux hyperparameters", latex=r"\Lambda")
 class FluxHyper:
     mu: float = parameter(latex=r"\mu")
     sigma: float = parameter(latex=r"\sigma")
 
-source_prior = Source.distribution(
-    x=dist.Uniform(-1.0, 1.0),
-    flux=lambda L: dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=20.0),
-).given(FluxHyper)
-converted = source_prior.as_generative()
-converted
+def source_law(L):
+    return Source.distribution(
+        x=dist.Uniform(-1.0, 1.0),
+        flux=dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=20.0),
+    )
+
+source_prior = ai.conditional(source_law, input_type=FluxHyper, output_type=Source)
+source_prior.condition(FluxHyper(mu=3.0, sigma=1.0))
 ```
 
-Each random field becomes one generative variable, named by its path, in the distribution's draw
-order, and `model` is the underlying `GenerativeModel`:
+`sample` draws through NumPyro, and its draws are not a smooth function of $\Lambda$. The smooth
+route is the law's *transport* from uniform numbers: `from_unit(u)` maps a point $u$ of the unit
+cube, with `unit_dim` coordinates, to one draw, by inverse transform sampling. A fixed set of
+uniform numbers, with a named axis for the draws, plays the role of the seeds above:
 
 ```{code-cell} python
-converted.order, type(converted.model).__name__
+L = FluxHyper(mu=3.0, sigma=1.0)
+u = ai.with_axes(jax.random.uniform(jax.random.key(5), (5000, 2)), ("draw",))
+typed_draws = source_prior.from_unit(u, L)
+source_prior.condition(L).unit_dim, typed_draws.batch_shape
 ```
 
-The hyperparameter type comes from `.given`; pass `hyperparameter_type=` for a distribution that
-has none.
-
-These parts of a structured distribution convert:
-
-- a field given a NumPyro distribution, a function of the conditions, or `ai.conditional(fn,
-  on=...)`, provided the distribution is scalar and continuous. The paths in `on` become the
-  variables the leaf reads, so `GenerativeModel` checks the order as usual;
-- nested fields, whose fields keep their dotted paths;
-- fixed fields, which are not variables and are inserted into every draw;
-- a mixture of structured distributions that draw the same random fields and fix the same values,
-  as the whole distribution or as a nested field. It becomes a `generative.WeightedMixture`, which
-  draws no component label, like `mixture` above.
-
-Fields with core axes, discrete distributions, and nested fields given any other conditional
-distribution do not convert. `external=` and `conditioned_on=` work as for `GenerativeModel` (see
-[External variables](#external-variables)); a population with external variables has no `logpdf`.
-
-### Seeds and gradients
-
-`make_seeds(key, N)` returns the seeds, one array of uniform numbers per variable.
-`sample(Lambda, seeds=seeds)` draws from them and returns parameter objects, with fixed fields
-broadcast to the sample shape; `sample(Lambda, key=key, N=N)` makes the seeds from `key`. The same
-seeds and the same $\Lambda$ give the same draws. Given the same seeds, the converted population
-draws the same sources as the hand-built `population` from [Several variables](#several-variables):
+The draws are differentiable in $\Lambda$, so common random numbers work as for a
+`GenerativeModel`; the mean flux moves almost one-for-one with $\mu$:
 
 ```{code-cell} python
-seeds = converted.make_seeds(0, 5000)
-converted_draws = converted.sample(Lambda, seeds=seeds)
-hand_built = population.sample(Lambda, seeds=seeds)
-float(jnp.max(jnp.abs(converted_draws.flux - hand_built["flux"])))
+def typed_mean_flux(mu):
+    return source_prior.from_unit(u, FluxHyper(mu=mu, sigma=1.0)).flux.mean()
+
+jax.grad(typed_mean_flux)(3.0)
 ```
 
-The largest difference is of order $10^{-14}$, from two implementations of the truncated normal
-quantile. A dict $\Lambda$ is converted to `FluxHyper`. The draws are differentiable in $\Lambda$,
-so common random numbers work as before; the mean flux moves almost one-for-one with $\mu$:
+`logpdf` agrees with `GenerativeModel.log_prob` of the hand-built `population` from
+[Several variables](#several-variables):
 
 ```{code-cell} python
-def converted_mean_flux(mu):
-    return converted.sample(FluxHyper(mu=mu, sigma=1.0), seeds=seeds).flux.mean()
-
-jax.grad(converted_mean_flux)(3.0)
+float(jnp.max(jnp.abs(source_prior.logpdf(typed_draws, L)
+                      - population.log_prob(typed_draws.to_dict(), Lambda))))
 ```
 
-`logpdf` is `GenerativeModel.log_prob` of the converted model, and agrees with the structured
-distribution's own `logpdf`:
-
-```{code-cell} python
-float(jnp.max(jnp.abs(converted.logpdf(converted_draws, Lambda)
-                      - source_prior.logpdf(converted_draws, Lambda))))
-```
-
-### How each field is drawn
-
-A field is drawn with NumPyro's closed-form inverse CDF when astroinfer can differentiate it. The
-list is Uniform, Normal, LogNormal, Exponential, Cauchy and Logistic, and the truncations of
-Normal, Cauchy and Logistic, such as TruncatedNormal. Every other distribution, including Beta and
-Gamma, is drawn by bisection on its CDF, which is slower (see
-[Differentiating through samples](#differentiating-through-samples)) and needs finite bounds. The
-bounds come from the distribution's support when it is a fixed interval, as for Beta. For a field
-given a function or `ai.conditional`, they are intersected with the field's declared
-`parameter(support=...)`; a field given a NumPyro distribution directly uses only the
-distribution's own support.
-
-`as_generative` checks every field before it converts any, and raises one error that lists each
-path that cannot be converted and the reason:
+A field has a transport when its NumPyro distribution has a closed-form inverse CDF (Uniform,
+Normal, LogNormal and TruncatedNormal among them), when it is a multivariate normal, or, by
+bisection on the CDF, when it is scalar with finite support bounds, as Beta is. A field without
+any of these, such as a Gamma, leaves the whole law without a transport, and `from_unit` raises:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-@parameter_dataclass
-class Galaxy:
-    flux: float = parameter()
-    n_stars: int = parameter()
-    spectrum: float = parameter(index=("channel",))
-
-Galaxy.distribution(
-    flux=lambda L: dist.Gamma(L.mu, L.sigma),
-    n_stars=dist.Poisson(100.0),
-    spectrum=dist.Normal(jnp.zeros(3), 1.0).to_event(1),
-).given(FluxHyper).as_generative()
+gamma_law = Source.distribution(x=dist.Uniform(-1.0, 1.0), flux=dist.Gamma(3.0, 1.0))
+gamma_law.from_unit(u)
 ```
 
-The Gamma distribution has no listed inverse CDF and an unbounded support. Declaring a bounded
-support for the field, which is given a function here, gives bisection its bounds:
-
-```{code-cell} python
-@parameter_dataclass
-class BoundedFlux:
-    flux: float = parameter(support=constraints.interval(0.0, 50.0))
-
-gamma_population = BoundedFlux.distribution(
-    flux=lambda L: dist.Gamma(L.mu, L.sigma)
-).given(FluxHyper).as_generative()
-float(gamma_population.sample(Lambda, key=0, N=5000).flux.mean())
-```
-
-The mean of 3.0 is that of a Gamma distribution with shape 3 and rate 1. The declared support
-should hold nearly all of the distribution's mass, because bisection inside a narrower interval
-truncates the draws without renormalizing them.
-
-A Beta field is drawn by bisection on $[0, 1]$. As for the `Beta` leaf above, JAX cannot
-differentiate the incomplete beta function with respect to the shape parameters, so a Beta field
-whose shape parameters depend on $\Lambda$ has no gradient in $\Lambda$:
+As for the `Beta` leaf above, JAX cannot differentiate the incomplete beta function with respect
+to its shape parameters, so a Beta field whose shape parameters depend on $\Lambda$ has no
+gradient in $\Lambda$:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-beta_population = Source.distribution(
-    x=dist.Uniform(-1.0, 1.0), flux=lambda L: dist.Beta(L.mu, L.sigma)
-).given(FluxHyper).as_generative()
-jax.grad(lambda mu: beta_population.sample(FluxHyper(mu=mu, sigma=2.0), seeds=seeds).flux.mean())(3.0)
+jax.grad(lambda a: Source.distribution(x=dist.Uniform(-1.0, 1.0), flux=dist.Beta(a, 2.0))
+         .from_unit(u).flux.mean())(3.0)
 ```
 
 ### Mixtures
 
-The two-group population of [Mixtures](#mixtures), written with structured components, converts
-to a `WeightedMixture`. Each component needs `.given` when its fields read the conditions, and the
-components need a common `support=` because the support of a function field is not known before
-it is called:
+`ai.mixture` combines typed laws of the same type. Here the weights are a function of the
+hyperparameters, which makes the mixture a conditional law of `GroupHyper`:
 
 ```{code-cell} python
 @parameter_dataclass(name="Two-group hyperparameters", latex=r"\Lambda")
@@ -548,36 +475,35 @@ class GroupHyper:
 
 faint = Source.distribution(x=dist.Uniform(-1.0, 1.0),
                             flux=dist.TruncatedNormal(1.0, 0.2, low=0.0, high=20.0))
-bright = Source.distribution(
-    x=dist.Uniform(-1.0, 1.0),
-    flux=lambda L: dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=20.0),
-).given(GroupHyper)
-two_group_prior = ai.mixture(
-    [faint, bright],
-    weights=lambda L: jnp.stack([L.f_faint, 1.0 - L.f_faint]),
-    parameter_type=GroupHyper,
-    support={"flux": constraints.interval(0.0, 20.0)},
-)
-two_group_population = two_group_prior.as_generative()
-type(two_group_population.model.root).__name__
+
+def two_group_law(L):
+    bright = Source.distribution(
+        x=dist.Uniform(-1.0, 1.0),
+        flux=dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=20.0),
+    )
+    return ai.mixture([faint, bright], weights=jnp.stack([L.f_faint, 1.0 - L.f_faint]))
+
+two_group_prior = ai.conditional(two_group_law, input_type=GroupHyper, output_type=Source)
+two_group_prior.condition(GroupHyper(mu=3.0, sigma=1.0, f_faint=0.3))
 ```
 
-No component label is drawn, so the draws are smooth in the weights. As for `two_groups` above,
-the derivative of the mean flux with respect to $f_\mathrm{faint}$ is close to $-2$:
+A mixture has no transport, because drawing a component label is not smooth in the weights.
+An average over the population is still differentiable when it is computed as an integral:
+`ai.integrate` with a `Sobol` rule splits its points between the components and weights each
+component's points by its probability, so the weights enter the result smoothly. As for
+`two_groups` above, the derivative of the mean flux with respect to $f_\mathrm{faint}$ is close
+to $-2$:
 
 ```{code-cell} python
-group_seeds = two_group_population.make_seeds(1, 20_000)
-
 def group_mean_flux(f_faint):
-    L = GroupHyper(mu=3.0, sigma=1.0, f_faint=f_faint)
-    return two_group_population.sample(L, seeds=group_seeds).flux.mean()
+    law = two_group_prior.condition(GroupHyper(mu=3.0, sigma=1.0, f_faint=f_faint))
+    return ai.integrate(lambda s: s.flux, over=law, rule=ai.Sobol(4096), key=1)
 
-jax.grad(group_mean_flux)(0.3)
+group_mean_flux(0.3), jax.grad(group_mean_flux)(0.3)
 ```
 
-A mixture is drawn by bisection on its CDF, so every field of the components needs finite bounds.
-Inside a structured distribution, the weights of a mixture field may also read a field drawn
-before it; [Sharp bits](../sharp-bits.md) explains how the converted population fills it in.
+The mean is $0.3 \cdot 1 + 0.7 \cdot 3 = 2.4$. [Integration](integration.md) describes the rules
+and how they treat mixtures.
 
 For more, see [Population inference](population-inference.md), which uses these models, and
 tutorial [05](https://github.com/Potatoasad/astroinfer/blob/main/tutorials/05_coin_mint.py).

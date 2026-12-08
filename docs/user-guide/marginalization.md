@@ -78,14 +78,14 @@ class Measurement:
     error: float = parameter(name="Quoted error", latex=r"\epsilon", support=constraints.positive)
 ```
 
-The likelihood is a conditional distribution of the measurement given the true value. Besides
-`logpdf_single`, it declares that it is conjugate to a Normal prior on `x`, and describes itself
-as a function of `x`:
+The likelihood is a conditional distribution of the measurement given the true value, its one
+input. Besides `logpdf_single`, it declares that it is conjugate to a Normal prior on `x`, and
+describes itself as a function of `x`:
 
 ```{code-cell} python
 class MeasuredWithError(ai.ConditionalDistribution):
-    data_type = Measurement
-    parameter_type = TrueValue
+    output_type = Measurement
+    input_type = TrueValue
     conjugate_likelihood = {"x": ai.marginal.NormalNormal}
 
     def logpdf_single(self, d, value):
@@ -98,8 +98,8 @@ class MeasuredWithError(ai.ConditionalDistribution):
 measured = MeasuredWithError()
 ```
 
-`conjugate_likelihood` maps the place of the value among the conditions, here the field `x` of
-the condition, to a *conjugate family*, a class that knows how to integrate a prior and a
+`conjugate_likelihood` maps the place of the value in the input, here the field `x`, to a
+*conjugate family*, a class that knows how to integrate a prior and a
 likelihood of matching forms. `NormalNormal` is the family of a Normal prior on a scalar and
 Normal measurements of it. `conjugate_likelihood_single` returns the likelihood in the form the
 family documents, here `(observed, error)`. The class has no `sample_single`: an observed site
@@ -134,8 +134,8 @@ compare({"sampled": full, "marginalized": marginal}, ["mu", "sigma"])
 ```
 
 The two runs agree. The posterior mean of $\mu$ is 3.68 sampled and 3.69 marginalized, with a
-standard deviation of 0.40 in both, and that of $\sigma$ is 1.61 with a standard deviation of 0.38
-in both; the true values are 3 and 1.5. The marginalized run has an effective sample size of 4168
+standard deviation of 0.40 in both, and that of $\sigma$ is 1.61 with a standard deviation of 0.37
+to 0.38; the true values are 3 and 1.5. The marginalized run has an effective sample size of 4191
 for $\sigma$ in 4000 draws, against 1086 for the sampled run, which has to move $\sigma$ and the
 30 true values together.
 
@@ -149,8 +149,8 @@ trace = handlers.trace(handlers.seed(points_model(True), rng_seed=0)).get_trace(
 [name for name, site in trace.items() if site["type"] == "sample" and not site["is_observed"]]
 ```
 
-`ai.sample` returns a *stand-in* for the value instead: an array of the value's shape, filled
-with NaN. The observed site that receives it among its conditions does not evaluate its
+`ai.sample` returns a *stand-in* for the value instead: a value of the right type, with the
+batch axes of the plates, filled with NaN. The observed site that receives it in its input does not evaluate its
 `logpdf`. It looks up the family, asks the prior and the likelihood for their descriptions, and
 adds the integral of their product over the value to the model as a factor. For this family the
 integral is the familiar result that each measurement is $\mathcal N(\mu, \sqrt{\sigma^2 +
@@ -189,7 +189,7 @@ pd.DataFrame({
 ```
 
 The second point was measured at 4.49 with an error of 1.89. Both runs pull it towards the
-population, to 4.02 and 4.03; its true value is 2.28.
+population, to 4.023 and 4.035; its true value is 2.28.
 
 ## Describing the likelihood
 
@@ -197,14 +197,13 @@ A likelihood that can integrate a value out has two members:
 
 | member | what it is |
 |---|---|
-| `conjugate_likelihood` | a dict from the *path* of the value among the conditions to a conjugate family |
-| `conjugate_likelihood_single(self, path, d, *conditions)` | the likelihood as a function of the value at `path`, for one element of the batch, in the form the family documents |
+| `conjugate_likelihood` | a dict from the *path* of the value in the input to a conjugate family |
+| `conjugate_likelihood_single(self, path, d, inputs)` | the likelihood as a function of the value at `path`, for one element of the batch, in the form the family documents |
 
-The path locates the value. For a single condition, as above, it is a field of the condition
-(`"x"`), or `""` for the whole condition. For a mapping schema its first part is a condition name,
-as in `"velocity"` or `"velocity.v"`; for a tuple schema it is an index. The method receives the
-data and the conditions as `logpdf_single` does, with the stand-in in place of the value, so it
-must not read the value: it would read NaN.
+The path locates the value. It is a field of the input (`"x"` above), a dotted path for a field
+of a nested input (`"velocity"` or `"velocity.v"` when the input has a field `velocity`), or `""`
+for the whole input. The method receives the data and the input as `logpdf_single` does, with the
+stand-in in place of the value, so it must not read the value: it would read NaN.
 
 The built-in families and the forms they take:
 
@@ -244,12 +243,12 @@ class GaiaParallax:
 ```
 
 A prior class declares its family with `conjugate_prior` and describes itself with
-`conjugate_prior_single`, which receives the conditions as `sample_single` does:
+`conjugate_prior_single`, which receives the input as `sample_single` does:
 
 ```{code-cell} python
 class ClusterDepth(ai.ConditionalDistribution):
-    data_type = Star
-    parameter_type = Cluster
+    output_type = Star
+    input_type = Cluster
     conjugate_prior = ai.marginal.NormalNormal
 
     def sample_single(self, cluster, key):
@@ -262,8 +261,8 @@ class ClusterDepth(ai.ConditionalDistribution):
         return dist.Normal(cluster.parallax, cluster.depth)
 
 class GaiaMeasurement(ai.ConditionalDistribution):
-    data_type = GaiaParallax
-    parameter_type = Star
+    output_type = GaiaParallax
+    input_type = Star
     conjugate_likelihood = {"parallax": ai.marginal.NormalNormal}
     zero_point = -0.017   # mas
 
@@ -305,14 +304,15 @@ cluster_marginal = ai.infer(cluster_model(depth_model, True), gaia_data, **stric
 compare({"sampled": cluster_full, "marginalized": cluster_marginal}, ["cluster_parallax", "depth"])
 ```
 
-The sampled run has 44 divergent transitions and an effective sample size of 52 for the depth in
+The sampled run has 7 divergent transitions and an effective sample size of 67 for the depth in
 4000 draws, although it runs with a target acceptance of 0.95 and trees up to depth 10. This is
 the funnel of hierarchical models: when the depth is small, all 60 true parallaxes are held close
 to the cluster's, and no single step size suits both that region and the rest. The marginalized
-run samples two parameters, has no divergences, and has an effective sample size of 1518 for the
-depth. Both find a cluster parallax of 2.012 to 2.013 mas with a standard deviation of 0.013 mas,
-and a depth of 0.026 to 0.027 mas with a standard deviation of 0.017 to 0.018 mas; the true values
-are 2.0 and 0.03 mas.
+run samples two parameters, has no divergences, and has an effective sample size of 1449 for the
+depth. Both find a cluster parallax of 2.013 mas with a standard deviation of 0.014 mas. The
+posterior mean of the depth is 0.030 mas in the sampled run and 0.026 mas in the marginalized
+one, with standard deviations of 0.016 and 0.017 mas; with an effective sample size of 67 the
+first of these is the less reliable. The true values are 2.0 and 0.03 mas.
 
 The stars come back as `Star` objects, one per star and posterior draw:
 
@@ -328,14 +328,13 @@ the two objects and their arguments, so the classes need no conjugacy members at
 methods,
 
 ```
-log_marginal(self, prior, likelihood, data, prior_conditions, likelihood_conditions)
-draw(self, key, prior, likelihood, data, prior_conditions, likelihood_conditions)
+log_marginal(self, prior, likelihood, data, prior_inputs, likelihood_inputs)
+draw(self, key, prior, likelihood, data, prior_inputs, likelihood_inputs)
 ```
 
 where `prior` and `likelihood` are the distribution objects and the other arguments are for one
-element of the batch. Conditions are passed as the schema gives them: the object for a single
-condition, a tuple for a tuple schema, a dict for a mapping schema. `draw` returns one value, in
-its type. Here is the cluster again, with a prior class that declares no family:
+element of the batch: the data, the prior's input (None for a prior without one) and the
+likelihood's input, which holds the stand-in. `draw` returns one value, in its type. Here is the cluster again, with a prior class that declares no family:
 
 ```{code-cell} python
 class PlainClusterDepth(ClusterDepth):
@@ -351,13 +350,13 @@ class ClusterDepthGaia:
         Q = cluster.parallax**2 / cluster.depth**2 + observed**2 / d.error**2
         return P, h, Q
 
-    def log_marginal(self, prior, likelihood, data, prior_conditions, likelihood_conditions):
-        P, h, Q = self._sums(prior_conditions, likelihood, data)
-        return (-0.5 * (Q - h**2 / P) - 0.5 * jnp.log(P) - jnp.log(prior_conditions.depth)
+    def log_marginal(self, prior, likelihood, data, prior_inputs, likelihood_inputs):
+        P, h, Q = self._sums(prior_inputs, likelihood, data)
+        return (-0.5 * (Q - h**2 / P) - 0.5 * jnp.log(P) - jnp.log(prior_inputs.depth)
                 - jnp.log(data.error) - 0.5 * jnp.log(2 * jnp.pi))
 
-    def draw(self, key, prior, likelihood, data, prior_conditions, likelihood_conditions):
-        P, h, _ = self._sums(prior_conditions, likelihood, data)
+    def draw(self, key, prior, likelihood, data, prior_inputs, likelihood_inputs):
+        P, h, _ = self._sums(prior_inputs, likelihood, data)
         return Star(parallax=h / P + jax.random.normal(key) / jnp.sqrt(P))
 
 cluster_pair = ai.infer(cluster_model(PlainClusterDepth(), True), gaia_data, **strict)
@@ -388,8 +387,8 @@ class Counts:
     k: float = parameter(name="Counts in each pointing", latex="k", index=("pointing",))
 
 class Pointings(ai.ConditionalDistribution):
-    data_type = Counts
-    parameter_type = Source
+    output_type = Counts
+    input_type = Source
     conjugate_likelihood = {"rate": ai.marginal.GammaPoisson}
     exposure = jnp.array([20.0, 35.0, 50.0])   # ks
 
@@ -418,7 +417,7 @@ xray.summary(["shape", "scale"])
 ```
 
 The true shape and scale of the population are 3 and 0.05 counts/ks. The posterior means are
-2.85 and 0.061, with standard deviations of 0.76 and 0.018. The sampler explores two dimensions
+2.85 and 0.061, with standard deviations of 0.78 and 0.018. The sampler explores two dimensions
 instead of 42, and `xray.theta.rate` holds the 40 rates, drawn afterwards.
 
 ## Vectors: the velocities of cluster stars
@@ -427,7 +426,9 @@ instead of 42, and `xray.theta.rate` holds the 40 rates, drawn afterwards.
 a mean linear in it. Gaia measures the two proper motions of 40 cluster stars, and a radial
 velocity for about 60% of them. Each star's measurements are a projection of its 3D velocity
 $\vec v_i$, set by the star's position and parallax, with a correlated noise covariance. The
-velocities follow a Gaussian population with mean $\vec\mu$ and a full covariance, which we infer:
+velocities follow a Gaussian population with mean $\vec\mu$ and a full covariance, which we infer.
+The likelihood has one input that holds both the velocity and what is known about the star, so
+the path of the velocity is the input's field `velocity`:
 
 ```{code-cell} python
 K_PM = 4.740470446   # km/s per (mas/yr) at a parallax of 1 mas
@@ -445,14 +446,19 @@ class StarInfo:
                            index=("obs", "obs"))
     has_rv: float = parameter(name="1 if the star has a radial velocity", latex="m")
 
+@parameter_dataclass(name="Kinematic inputs")
+class KinematicInputs:
+    velocity: Velocity
+    star: StarInfo
+
 @parameter_dataclass(name="Kinematic data", latex="d")
 class Motion:
     y: float = parameter(name="(pmra [mas/yr], pmdec [mas/yr], rv [km/s])", latex="d",
                          index=("obs",))
 
 class GaiaKinematics(ai.ConditionalDistribution):
-    data_type = Motion
-    parameter_type = {"velocity": Velocity, "star": StarInfo}
+    output_type = Motion
+    input_type = KinematicInputs
     conjugate_likelihood = {"velocity": ai.marginal.LinearGaussian}
 
     def design_matrix_single(self, star):
@@ -464,21 +470,24 @@ class GaiaKinematics(ai.ConditionalDistribution):
         to_units = jnp.array([star.parallax / K_PM, star.parallax / K_PM, 1.0])
         return jnp.stack([east, north, radial]) * to_units[:, None]
 
-    def sample_single(self, velocity, star, key):
-        mean = self.design_matrix_single(star) @ velocity.v
+    def sample_single(self, inputs, key):
+        star = inputs.star
+        mean = self.design_matrix_single(star) @ inputs.velocity.v
         return Motion(y=jax.random.multivariate_normal(key, mean, star.cov))
 
-    def logpdf_single(self, d, velocity, star):
+    def logpdf_single(self, d, inputs):
+        star, velocity = inputs.star, inputs.velocity
         m = jnp.array([1.0, 1.0, star.has_rv])
         cov = star.cov * jnp.outer(m, m) + jnp.diag(1.0 - m)
         r = (d.y - self.design_matrix_single(star) @ velocity.v) * m
         return (-0.5 * r @ jnp.linalg.solve(cov, r) - 0.5 * jnp.linalg.slogdet(cov)[1]
                 - 0.5 * jnp.sum(m) * jnp.log(2 * jnp.pi))
 
-    def conjugate_likelihood_single(self, path, d, velocity, star):
+    def conjugate_likelihood_single(self, path, d, inputs):
+        star = inputs.star
         return {
             "observed": d.y,
-            "design": Velocity(v=self.design_matrix_single(star)),   # one Velocity per row
+            "design": self.design_matrix_single(star),               # (obs, xyz)
             "noise_cov": star.cov,
             "mask": jnp.array([1.0, 1.0, star.has_rv]),              # a missing rv drops out
         }
@@ -486,10 +495,10 @@ class GaiaKinematics(ai.ConditionalDistribution):
 kinematics = GaiaKinematics()
 ```
 
-The design is given as `Velocity` objects, one per measured component, whose field `v` holds that
-component's projection. The family packs them into a matrix itself, so the order of the columns
-never has to be written out; this matters for a value with several fields. The mask leaves out
-the radial velocity of the stars that have none, whatever is stored there. The data:
+The design is a matrix with one row per measured component and one column per coordinate of the
+value, in the order in which `ai.VectorLayout` packs the value; for `Velocity` that is the three
+entries of `v`. The mask leaves out the radial velocity of the stars that have none, whatever is
+stored there. The data:
 
 ```{code-cell} python
 keys = jax.random.split(jax.random.key(4), 7)
@@ -502,8 +511,10 @@ star_info = StarInfo(
     parallax=2.0 + 0.05 * jax.random.normal(keys[4], (40,)),
     cov=jnp.einsum("nij,nkj->nik", B, B) + jnp.diag(jnp.array([0.01, 0.01, 1.0])),
     has_rv=(jax.random.uniform(keys[5], (40,)) < 0.6).astype(float),
+    batch_axes=("stars",),
 )
-motions = kinematics.sample(velocity=Velocity(v=v_true), star=star_info, key=keys[6])
+truth = KinematicInputs(velocity=Velocity(v=v_true, batch_axes=("stars",)), star=star_info)
+motions = kinematics.sample(truth, key=keys[6])
 
 def kinematics_model(stars, data):
     mu = ai.sample("mu", dist.Normal(0.0, 50.0).expand([3]).to_event(1))
@@ -512,7 +523,7 @@ def kinematics_model(stars, data):
     with numpyro.plate("stars", stars.batch_shape[0]):
         v = ai.sample("velocity", dist.MultivariateNormal(mu, scale_tril=sigma[:, None] * corr),
                       marginalize=True)
-        ai.sample("d", kinematics, velocity=Velocity(v=v), star=stars, obs=data)
+        ai.sample("d", kinematics, KinematicInputs(velocity=Velocity(v=v), star=stars), obs=data)
 
 velocities = ai.infer(kinematics_model, star_info, motions, **SETTINGS)
 velocities.summary(["mu", "sigma"], expand=True)
@@ -525,9 +536,9 @@ those of the population they were drawn from:
 np.round(np.asarray(v_true.mean(0)), 2), np.round(np.asarray(v_true.std(0)), 2)
 ```
 
-The posterior means of $\vec\mu$ are $(-5.08, 11.32, 2.96)$ km/s with standard deviations of
-0.15, 0.30 and 0.26 km/s, against $(-5.02, 11.63, 3.25)$ for the simulated stars, and the
-dispersions are $(0.86, 1.37, 1.43)$ km/s against $(0.77, 1.70, 1.44)$; each is within about one
+The posterior means of $\vec\mu$ are $(-5.09, 11.32, 2.96)$ km/s with standard deviations of
+0.15, 0.29 and 0.26 km/s, against $(-5.02, 11.63, 3.25)$ for the simulated stars, and the
+dispersions are $(0.86, 1.36, 1.43)$ km/s against $(0.77, 1.70, 1.44)$; each is within about one
 standard deviation. The sampler explores the nine parameters of the population, rather than those
 nine and the 120 components of the stars' velocities.
 
@@ -624,8 +635,8 @@ class BinarySurvey:
     examined: float = parameter(name="Stars examined", latex="n")
 
 class BinarySearch(ai.ConditionalDistribution):
-    data_type = BinarySurvey
-    parameter_type = BinaryFraction
+    output_type = BinarySurvey
+    input_type = BinaryFraction
     conjugate_likelihood = {"f": BetaBinomial}
 
     def logpdf_single(self, d, fraction):
@@ -655,23 +666,24 @@ binaries.summary(["mean", "concentration"])
 
 The clusters were simulated from a Beta(6, 9) population, with a mean fraction of 0.40 and a
 concentration $a + b$ of 15. The posterior mean of the mean fraction is 0.372 with a standard
-deviation of 0.025, and that of the concentration is 21.9 with a standard deviation of 8.6.
+deviation of 0.024, and that of the concentration is 21.8 with a standard deviation of 8.2.
 
 ## Rules and limits
 
 These rules apply in this version:
 
-1. A marginalized value is used by exactly one observed site, and an observed site integrates out
+1. A marginalized value is used by one observed site only, and an observed site integrates out
    one value. A second site that uses the value raises an error naming both sites.
-2. The prior is a NumPyro distribution, or a conditional distribution other than a structured
-   distribution. A structured distribution as the prior raises an error; write the prior as a
-   NumPyro distribution or a small class with `conjugate_prior_single`.
+2. The prior is a NumPyro distribution, or a distribution class that declares `conjugate_prior`
+   or has a pair rule with the likelihood.
+   A `Type.distribution(...)` law as the prior raises an error; write the prior as a NumPyro
+   distribution or a small class with `conjugate_prior_single`.
 3. The stand-in is NaN, so anything other than the conjugate likelihood that reads the value reads
    NaN. An `ai.sample` site with a NumPyro distribution that reads it raises an error, and NumPyro
    itself refuses a NaN parameter when it validates its arguments.
-4. The value's batch shape comes from the prior's batch shape and the plates around
-   `ai.sample`. The observed site's batch shape must start with it; any further axes are
-   measurements of the same value.
+4. The value's batch axes come from the prior's batch axes and the plates around `ai.sample`.
+   The observed site's batch axes must include them; any further axes are measurements of the
+   same value.
 5. `ai.infer` draws the values after sampling. With your own `MCMC`, the sampler gives the other
    parameters only; to draw the values, run `numpyro.infer.Predictive` on the posterior samples
    inside `with ai.marginal.drawing():`, with the values' names in `return_sites`.

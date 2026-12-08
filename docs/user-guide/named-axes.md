@@ -79,6 +79,18 @@ a batch of components a `component` axis, `catalog.measure` an `event` axis and 
 NumPy. When an operation adds an axis to an object that already has one with the same name, the
 new axis gets a free name instead (`draw_1`, `node_1`), so the two form every combination.
 
+An object built from plain arrays also has named batch axes. Its batch dimensions get
+positional names, `__batch0` for the last one, `__batch1` for the one before it, and so on,
+which displays show as `#0`, `#1`:
+
+```{code-cell} python
+Coin(p=jnp.linspace(0.2, 0.8, 5)).batch_axes
+```
+
+Positional names make unnamed batches align from the right, as NumPy arrays do. They say nothing
+about what the axis means, so two unrelated unnamed batches of the same size pair by accident.
+Name independent batches before combining them.
+
 ## Naming axes yourself
 
 Pass `batch_axes` when you build an object that holds many values, or `axis=` when an operation
@@ -90,21 +102,38 @@ coins
 ```
 
 The display lists the batch axis `experiment` with its five entries and the index symbol $e$
-it uses in equations. `ai.with_axes(obj, names)` names the axes of an existing object, and
-`ai.Axis("experiment", latex="e")` sets the index symbol as well. Naming declares what the
-existing axes mean; it does not change the numbers. An object built from plain arrays without
-names reports `batch_axes` as None and broadcasts by position, as NumPy does; combined with named
-objects, an unnamed input takes the name of the axis when the named inputs have one axis and
-its size matches. In every other case the pairing is ambiguous and astroinfer raises an error
-asking you to name the axes, rather than dropping the names.
+it uses in equations. `ai.with_axes(obj, names)` names the axes of an existing object, one name
+per batch axis, and `obj.rename_axes(old="new")` renames them. Naming declares what the existing
+axes mean; it does not change the numbers.
+
+One object cannot mix fields with named axes and fields whose batch dimensions have no names,
+because there is no way to tell how they align. astroinfer raises an error asking you to name
+them:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+@parameter_dataclass
+class Experiment:
+    p: float
+    n_flips: float
+
+
+Experiment(p=ai.with_axes(jnp.linspace(0.2, 0.8, 5), ("experiment",)),
+           n_flips=jnp.full(5, 20.0))
+```
+
+Passing `batch_axes=("experiment",)` instead names both fields at once.
 
 ## How named axes combine
 
 Whenever astroinfer combines several batched inputs it uses three rules. The same axis pairs
 element by element. Axes with different names form every combination. An input without an axis
-is shared along it. Axes with the same name must have the same size, and the result's axes
+is shared along it. Axes with the same name must have the same size (or size 1), and the result's axes
 appear in the order they first occur among the inputs. To cross two batches whose axes share a
-name, such as two samples with a `draw` axis each, rename one of them.
+name, such as two samples with a `draw` axis each, rename one of them. Observed sites in a NumPyro model
+are the exception: there, axes with different names raise an error instead of forming every
+combination (see [Observed sites](numpyro-models.md#observed-sites)).
 
 Each named coin makes one sequence of flips:
 
@@ -132,12 +161,20 @@ own = Coin(p=jnp.linspace(0.1, 0.9, 5), batch_axes=("hypothesis",))
 CoinFlips().logpdf(flips, own.rename_axes(hypothesis="experiment"))
 ```
 
-`logpdf_single` did not change between the two calls. A sample axis made by `N` is named
-`draw` automatically; `axis=` chooses the name:
+`logpdf_single` did not change between the two calls. Hypotheses built from a plain array get
+the positional axis `#0`, which is a different name from `experiment`, so they also form every
+combination, with shape (5, 5):
+
+```{code-cell} python
+CoinFlips().logpdf(flips, Coin(p=jnp.linspace(0.1, 0.9, 5))).shape
+```
+
+A sample axis made by `N` is named `draw` automatically; `axis=` chooses the name:
 
 ```{code-cell} python
 CoinFlips().sample(coins, key=1, N=3, axis="repeat")
 ```
+
 
 ## Named arrays
 
@@ -166,8 +203,9 @@ The same reduction is `log_post.logmeanexp(axis=1)`, and `log_post[0]`,
 The names survive operations that astroinfer controls: arithmetic, reductions, indexing and
 `ai.map`. A `jnp` function returns a plain JAX array, because JAX has no way to carry them
 through. `jnp.exp(x)` is a plain array and `ai.map(jnp.exp, x)` keeps the names. With a plain
-array as the other operand, `x + array` broadcasts by position, as `jnp.add(x, array)` does,
-and keeps the names when the shape does not change. Axes after the named ones are unnamed
+array as the other operand, `x + array` broadcasts by position against the full shape, as
+`jnp.add(x, array)` does, and keeps the names; a plain array with more dimensions than `x`
+raises, since its extra axes would have no names. Axes after the named ones are unnamed
 trailing axes, carried along as part of each element.
 
 ## Mapping your own functions
@@ -185,8 +223,15 @@ ai.map(odds, coins, 2.0)
 ```
 
 Parameter dataclasses and named arrays anywhere in the arguments are mapped; the function
-receives one element of each. Numbers, raw arrays and unbatched objects reach every call
-unchanged. astroinfer does not look inside closures, so pass a batched object as an argument
+receives one element of each. Numbers, plain arrays and unbatched objects reach every call
+unchanged. A plain array is shared even when its length matches a batch axis, so here every
+coin sees all three scales and the result has the core shape (3,):
+
+```{code-cell} python
+ai.map(odds, coins, jnp.array([1.0, 2.0, 3.0])).shape
+```
+
+To pair the scales with something, give them a name with `ai.with_axes`. astroinfer does not look inside closures, so pass a batched object as an argument
 when the function should map over it. A function may return a scalar, an array, a parameter
 dataclass or a `NamedArray`; any axes a returned object names itself come after the mapped
 axes. `ai.map` works inside `jax.jit` and `jax.grad`, and axis names are static, so changing
@@ -194,9 +239,10 @@ the values does not recompile.
 
 ## Distributions
 
-Every conditional distribution aligns its inputs by these rules, so a proposal written for ONE
-observation and ONE hyperparameter configuration covers every combination when the two carry
-different axis names:
+Every conditional distribution takes ONE structured input and aligns its batch axes by these
+rules. A proposal that needs a sequence of flips and a hyperparameter takes a parameter type
+holding both. Written for ONE observation and ONE hyperparameter value, it covers every
+combination when the two carry different axis names:
 
 ```{code-cell} python
 @parameter_dataclass
@@ -204,18 +250,24 @@ class Hyper:
     mu: float
 
 
-class Proposal(ai.ConditionalDistribution):
-    parameter_type = {"d": Flips, "L": Hyper}
-    data_type = Coin
+@parameter_dataclass
+class ProposalInput:
+    flips: Flips
+    hyper: Hyper
 
-    def sample_single(self, d, L, *, key):
+
+class Proposal(ai.ConditionalDistribution):
+    input_type = ProposalInput
+    output_type = Coin
+
+    def sample_single(self, inputs, key):
         """Given ONE sequence of flips, ONE hyperparameter and ONE key, propose ONE coin."""
-        centre = 0.5 * (d.heads.mean() + L.mu)
+        centre = 0.5 * (inputs.flips.heads.mean() + inputs.hyper.mu)
         return Coin(p=jnp.clip(centre + 0.05 * jax.random.normal(key), 0.01, 0.99))
 
 
 L = Hyper(mu=jnp.array([0.3, 0.5, 0.7]), batch_axes=("hyper",))
-proposed = Proposal().sample(d=flips, L=L, key=0, N=200, axis="draw")
+proposed = Proposal().sample(ProposalInput(flips=flips, hyper=L), key=0, N=200, axis="draw")
 proposed
 ```
 
@@ -230,18 +282,20 @@ ai.corner_plot([proposed.isel(hyper=k) for k in range(3)],
 
 Larger values of $\mu$ move the proposed coins to larger $p$.
 
-A function mapped with `ai.map` may also return a distribution. The result is a batch of
-distributions with the mapped axes, and its `sample` and `logpdf` map over them too:
+A distribution can be batched too. `Type.distribution(..., batch_axes=...)` names the batch
+dimensions of the NumPyro laws of its fields, and a function mapped with `ai.map` may return a
+distribution, which gives a batch of distributions with the mapped axes. Its `sample` and
+`logpdf` map over them too:
 
 ```{code-cell} python
 from dataclasses import dataclass
 
 
 @dataclass(eq=False)
-class BetaCoin(ai.ConditionalDistribution):
-    a: jax.Array = None
-    b: jax.Array = None
-    data_type = Coin
+class BetaCoin(ai.Distribution):
+    a: jax.Array
+    b: jax.Array
+    output_type = Coin
 
     def sample_single(self, key):
         return Coin(p=jax.random.beta(key, self.a, self.b))
@@ -290,20 +344,27 @@ draws.stack_axes(("chain", "draw"), axis="sample")
 An integer in `isel` removes the axis; a slice or an index array keeps it.
 `ai.stack(objects, axis=...)` makes a new leading axis and `ai.concatenate(objects,
 axis=...)` joins along an existing one. `obj.field("heads")` returns one field as a
-`NamedArray` whose axes are the batch axes followed by the field's core axes. A field that
-repeats a core axis name, such as a covariance indexed `("time", "time")`, cannot be
-returned this way; give its axes distinct names, such as `("time_out", "time_in")`.
+`NamedArray` with the batch axes that field has; its core axes follow as unnamed trailing
+dimensions:
+
+```{code-cell} python
+flips.field("heads")
+```
+
+Core axis names such as `flip` describe the dimensions of ONE value. They are labels for
+displays and never align with batch axes.
 
 ## Pitfalls
 
 Matching names declare that two batches line up. They do not check that two independently
 loaded catalogs list the same events in the same order, and two independent samples with a
 `draw` axis of the same size pair by position. Rename one of them when you mean every
-combination.
+combination. The same holds for positional names: two unrelated batches built from plain arrays
+of the same length both get `__batch0` and pair element by element.
 
 Axis names are static, so `jax.jit` compiles a function once for each set of names and sizes.
 Fresh samples with the same names and sizes reuse the compiled program.
 
 Passing a named object straight to `jax.vmap` leaves its names describing an axis that is no
-longer there; asking for `batch_axes` inside then raises an error. Use `ai.map`, or remove
-the names first with `ai.with_axes(obj, None)`.
+longer there, and astroinfer raises an error. Use `ai.map`, or pass the plain arrays of the
+fields (`coins.p`) to `jax.vmap`.

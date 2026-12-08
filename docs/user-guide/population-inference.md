@@ -101,7 +101,7 @@ $$
 |---|---|
 | `measurement` | the `MeasurementProcess`; its `logpdf` gives $\mathcal{L}(d_i\mid\theta_{ij})$ |
 | `data` | all measurements, one object of the measurement's `data_type` with batch shape `(E,)` |
-| `pop_model` | a `GenerativeModel` that draws every field of the measurement's `parameter_type`, or a `PopulationModel` or other conditional distribution over that type (see [Structured populations](#structured-populations)) |
+| `pop_model` | a `GenerativeModel` that draws every field of the measurement's `parameter_type`, a `PopulationModel`, or another distribution over that type, conditional on $\Lambda$ or not (see [Typed populations](#typed-populations)) |
 | `N` | the number of Monte Carlo draws per source (default 2000) |
 | `seed` | the seed of the fixed uniform numbers behind the draws (default 42) |
 | `conditioned_on` | values of external variables of `pop_model`, if it has any |
@@ -499,11 +499,12 @@ probability that a source belongs to each component of a mixture. Joint inferenc
 for every draw and source and stores the result in `extras`, next to the measurement's derived
 parameters.
 
-## Structured populations
+## Typed populations
 
-`pop_model` may also be a [structured distribution](distributions.md#structured-distributions)
-over the measurement's parameter type. This is the population above, field by field, with a type
-for its hyperparameters:
+`pop_model` may also be a [typed distribution](distributions.md) over the measurement's parameter
+type, conditional on the hyperparameters. This is the population above, written with
+`ai.conditional` and a type for its hyperparameters (see
+[Typed population laws](population-models.md#typed-population-laws)):
 
 ```{code-cell} python
 @parameter_dataclass(name="Flux hyperparameters", latex=r"\Lambda")
@@ -511,28 +512,20 @@ class FluxHyper:
     mu: float = parameter(latex=r"\mu")
     sigma: float = parameter(latex=r"\sigma")
 
-source_prior = Source.distribution(
-    x=dist.Uniform(-1.0, 1.0),
-    flux=lambda L: dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=20.0),
-).given(FluxHyper)
+def source_law(L):
+    return Source.distribution(
+        x=dist.Uniform(-1.0, 1.0),
+        flux=dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=20.0),
+    )
+
+source_prior = ai.conditional(source_law, input_type=FluxHyper, output_type=Source)
 ```
 
-Converted with `as_generative` (see
-[Converting a structured distribution](population-models.md#converting-a-structured-distribution)),
-it draws from seeds like a `GenerativeModel` and needs no proposal. Its draws for a given `seed`
-are those of the hand-built `population`, so the two likelihoods agree:
-
-```{code-cell} python
-converted = ai.PopulationLikelihood(camera, data[:200], source_prior.as_generative(), N=500, seed=0)
-float(converted.logpdf(Lambda_true)), float(likelihood.logpdf(Lambda_true))
-```
-
-Both are $-441.72$.
-
-Passed as it is, the structured distribution is wrapped in a `DistributionPopulation`, a
-`PopulationModel` that calls the distribution's own `sample` and `logpdf`. Its draws are not
-treated as differentiable in $\Lambda$, so `PopulationLikelihood` refuses to run without a
-proposal:
+The likelihood wraps it in a `DistributionPopulation`, a `PopulationModel` that calls the law's
+own methods, and converts a dict $\Lambda$ to `FluxHyper`. The draws are differentiable in
+$\Lambda$ only when the law declares a transport from uniform numbers (`unit_dim`). A conditional
+law built from a function cannot declare one before it is called, so `PopulationLikelihood`
+refuses to run without a proposal:
 
 ```{code-cell} python
 :tags: [raises-exception]
@@ -548,9 +541,44 @@ wrapped = ai.PopulationLikelihood(camera, data[:200], source_prior, N=100, seed=
 float(wrapped.logpdf(Lambda_true)), float(with_proposal.logpdf(Lambda_true))
 ```
 
-The result, $-440.31$, is the same as with the hand-built population and the same proposal.
+The result, $-424.06$, is higher than the $-440.31$ of the hand-built population with the same
+proposal. NumPyro distributions do not check their support when they evaluate a density, so
+`dist.Uniform(-1.0, 1.0)` gives proposal draws with $|x| > 1$ a density of $1/2$, where the
+`Uniform` leaf of the hand-built population gives them zero. When a proposal can draw outside the
+population's support, mask the density with `jnp.where` in a `PopulationModel`, as
+`SourcePopulation` below does, or keep the proposal inside the support.
 
-The same holds for any other conditional distribution over the parameter type with one condition
-or none: it is wrapped, and needs a proposal unless it implements the `Reparameterizable` protocol
-of `astroinfer.distributions.transport`, as converted populations do. `joint_population_inference`
-uses only the population's `logpdf`, so it accepts a structured distribution in either form.
+Without a proposal, write a `PopulationModel` whose `sample_single` is a smooth function of the
+key and $\Lambda$. Passing uniform numbers through the law's transport, `from_unit_single`, does
+this. Its `logpdf_single` returns $-\infty$ outside the support:
+
+```{code-cell} python
+class SourcePopulation(ai.PopulationModel):
+    parameter_type = Source
+    hyperparameter_type = FluxHyper
+
+    def sample_single(self, L, key):
+        u = jax.random.uniform(key, (2,))
+        return source_law(L).from_unit_single(u)
+
+    def logpdf_single(self, theta, L):
+        inside = (jnp.abs(theta.x) <= 1.0) & (theta.flux >= 0.0) & (theta.flux <= 20.0)
+        return jnp.where(inside, source_law(L).logpdf_single(theta), -jnp.inf)
+
+typed = ai.PopulationLikelihood(camera, data[:200], SourcePopulation(), N=500, seed=0)
+float(typed.logpdf(Lambda_true)), float(likelihood.logpdf(Lambda_true))
+```
+
+The two estimates use different uniform numbers, so they differ by the Monte Carlo error of 500
+draws per source: here $-443.18$ against $-441.72$. With the proposal, `SourcePopulation` gives
+the same result as the hand-built population:
+
+```{code-cell} python
+masked = ai.PopulationLikelihood(camera, data[:200], SourcePopulation(), N=100, seed=0,
+                                 proposal=CameraProposal(camera))
+float(masked.logpdf(Lambda_true)), float(with_proposal.logpdf(Lambda_true))
+```
+
+`joint_population_inference` uses only the population's `logpdf`, so it accepts `source_prior`
+without a transport. Each $\theta_i$ is then sampled on the supports declared in the parameter
+type or by `local_priors`, which here keep it inside the population's support.

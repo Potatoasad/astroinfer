@@ -25,6 +25,15 @@ jobs:
       - run: uv sync --locked
       - run: scripts/run_tutorials.sh
 
+  docs-examples:
+    name: docs examples (every page, landing page tab and tutorial in its own kernel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run --with nbclient --with ipykernel --with nbformat python scripts/check_docs.py
+
   julia:
     name: TGMM tests (Julia)
     # Slow (installs Julia): run on demand from the Actions tab.

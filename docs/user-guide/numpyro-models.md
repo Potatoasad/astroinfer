@@ -16,7 +16,7 @@ import astroinfer.display
 astroinfer.display.set_options(expanded=True)
 ```
 
-The distributions of [Distributions over parameter types](distributions.md) can be used inside a
+The laws of [Distributions over parameter types](distributions.md) can be used inside a
 NumPyro model. `ai.sample` creates the sample sites for one typed object and returns the object,
 `ai.factor` adds a term to the log density, and `ai.infer` samples the posterior of the model with
 NUTS and returns a `PosteriorData`. You write the model function yourself, so it can have any
@@ -71,18 +71,19 @@ class Hyper:
 
 ## Sample sites
 
-`ai.sample(name, distribution, *conditions, obs=None, **conditions)` takes the place of
-`numpyro.sample`. The sites it creates depend on the distribution:
+`ai.sample(name, law, inputs=None, *, obs=None, marginalize=False)` takes the place of
+`numpyro.sample`. A conditional law is first bound to `inputs`, its ONE structured input. The
+sites it creates depend on the law:
 
-| distribution | sites | returns |
+| law | sites | returns |
 |---|---|---|
 | a NumPyro distribution | one site, `name` | the value of the site |
-| a structured distribution | one site per random field, named `name.<path>` | an object of the output type |
-| any other conditional distribution | one site, `name`, holding a whole object | an object of the output type |
+| `Type.distribution(...)` | one site per random field, named `name.<path>`, and a deterministic site per fixed field | an object of the output type |
+| any other law | one site per leaf, named `name.<path>`, and a factor `name.logpdf` with the law's log density | an object of the output type |
 
-A NumPyro distribution passes straight through to `numpyro.sample` and takes no conditions.
+A NumPyro distribution passes straight through to `numpyro.sample` and takes no inputs.
 
-### Structured distributions
+### Typed field laws
 
 A prior over `Binary` with the secondary spin fixed at zero:
 
@@ -103,10 +104,10 @@ trace = handlers.trace(handlers.seed(prior_model, rng_seed=0)).get_trace()
 {name: site["type"] for name, site in trace.items()}
 ```
 
-The three random fields are sample sites, named by their paths under `bbh` and created in the
-distribution's draw order, `binary_prior.order`. A conditional field reads the values drawn at
-earlier sites. The fixed field $\chi_2$ is not sampled; it is recorded as a deterministic site so
-that the object can be rebuilt from the draws. The model returns a `Binary`:
+The three random fields are sample sites, named by their paths under `bbh`, each with the
+field's NumPyro distribution. The fixed field $\chi_2$ is not sampled; it is recorded as a
+deterministic site so that the object can be rebuilt from the draws. The model returns a
+`Binary`:
 
 ```{code-cell} python
 with handlers.seed(rng_seed=1):
@@ -114,14 +115,15 @@ with handlers.seed(rng_seed=1):
 bbh
 ```
 
-### Joint sites
+### Laws written as classes
 
-A conditional distribution that is not structured is sampled as one unit. Here the secondary spin
-depends on the primary spin through a density written as a class:
+Any other law, such as a `Distribution` subclass, a mixture or a conditional product, has one
+density for the whole object. Here the secondary spin depends on the primary spin through a
+density written as a class:
 
 ```{code-cell} python
-class CorrelatedSpins(ai.ConditionalDistribution):
-    data_type = Spins
+class CorrelatedSpins(ai.Distribution):
+    output_type = Spins
 
     def secondary(self, chi1):
         return dist.Beta(1.0 + 10.0 * chi1, 5.0)
@@ -138,39 +140,43 @@ def spin_model():
     return ai.sample("spins", CorrelatedSpins())
 ```
 
-`ai.sample` gives it a *joint site*, one sample site whose value is the whole object packed into a
-vector with one entry per scalar field:
+`ai.sample` gives every leaf of the object its own sample site, with density one on the leaf's
+support, and adds the law's `logpdf` of the whole object as the factor `spins.logpdf`:
 
 ```{code-cell} python
-site = handlers.trace(handlers.seed(spin_model, rng_seed=0)).get_trace()["spins"]
-site["value"].shape, site["fn"].support
+trace = handlers.trace(handlers.seed(spin_model, rng_seed=0)).get_trace()
+{name: (site["fn"].support if not site["is_observed"] else "factor") for name, site in trace.items()}
 ```
 
-The vector has length 2, for $\chi_1$ and $\chi_2$. The log density of the site is the
-distribution's `logpdf`, so a density that does not split into one factor per field stays whole.
+The log density of the model is therefore the law's `logpdf`, so a density that does not split
+into one factor per field stays whole. A forward run (`Predictive`, or the seeded run above)
+takes the leaf values from one draw of the law's `sample_single`.
 
-NUTS works in unconstrained coordinates, so a latent joint site needs the support of every field.
-The supports come from the output type's `parameter(support=...)`, here the unit interval for
-both spins. A field without a declared support is taken to be real, so declare one for every
-bounded field; otherwise the sampler proposes values where the density is zero. A distribution
-whose output is not a parameter type, such as `typing.Any`, needs a `support` attribute instead: a
-NumPyro constraint for every scalar, or a dict from path to constraint. The fields must be
-continuous; a distribution over integers can only be observed.
+NUTS works in unconstrained coordinates, so a latent leaf needs a support. The supports come
+from the output type's `parameter(support=...)`, here the unit interval for both spins. A field
+without a declared support is taken to be real, so declare one for every bounded field;
+otherwise the sampler proposes values where the density is zero. A law whose output is not a
+parameter type needs a `support` attribute instead: a NumPyro constraint for every leaf, or a
+dict from path to constraint. The leaves must be continuous; a law over integers can only be
+observed.
 
-## Conditions
+## Inputs
 
-Conditions follow the distribution's schema, as they do for `sample` and `logpdf`: positionally
-for a single type or a tuple, and as keywords for a mapping. Here the primary mass of the
-population depends on the hyperparameters:
+A conditional law takes ONE structured input, the third argument of `ai.sample`. Here the
+primary mass of the population depends on the hyperparameters. `ai.conditional` turns a
+function that returns the law of ONE binary for ONE value of `Hyper` into a conditional law:
 
 ```{code-cell} python
-population = Binary.distribution(
-    masses=Masses.distribution(
-        m1=lambda L: dist.TruncatedNormal(L.mu_m, L.sigma_m, low=5.0, high=100.0),
-        q=dist.Uniform(0.1, 1.0),
-    ),
-    spins=Spins.distribution(chi1=dist.Beta(2.0, 5.0), chi2=dist.Beta(2.0, 5.0)),
-).given(Hyper)
+def binaries_given(L):
+    return Binary.distribution(
+        masses=Masses.distribution(
+            m1=dist.TruncatedNormal(L.mu_m, L.sigma_m, low=5.0, high=100.0),
+            q=dist.Uniform(0.1, 1.0),
+        ),
+        spins=Spins.distribution(chi1=dist.Beta(2.0, 5.0), chi2=dist.Beta(2.0, 5.0)),
+    )
+
+population = ai.conditional(binaries_given, input_type=Hyper, output_type=Binary)
 
 def population_model():
     mu_m = ai.sample("mu_m", dist.Uniform(10.0, 80.0))
@@ -178,9 +184,10 @@ def population_model():
     return ai.sample("bbh", population, Hyper(mu_m=mu_m, sigma_m=sigma_m))
 ```
 
-The hyperparameters are drawn at plain NumPyro sites and wrapped in `Hyper`, the condition type of
-`population`. The random key comes from NumPyro, so a positional argument after the conditions
-raises an error:
+The hyperparameters are drawn at plain NumPyro sites and wrapped in `Hyper`, the input type of
+`population`. Bound to its input, the law is a `Binary.distribution(...)`, so it gives one site
+per field. The random key comes from NumPyro, so a positional argument after the input raises an
+error:
 
 ```{code-cell} python
 :tags: [raises-exception]
@@ -189,8 +196,8 @@ with handlers.seed(rng_seed=0):
     ai.sample("bbh", population, Hyper(mu_m=30.0, sigma_m=5.0), jax.random.key(0))
 ```
 
-A mapping schema takes its conditions as keywords, as in the [spin mixture](#a-mass-dependent-spin-mixture)
-below.
+A law that depends on several values takes them as one object, such as a parameter type with
+one field per value, as in the [spin mixture](#a-mass-dependent-spin-mixture) below.
 
 ## Observed sites
 
@@ -221,16 +228,18 @@ class Detector(MeasurementProcess):
 detector = Detector()
 ```
 
-We simulate 30 binaries from the population and measure each one:
+We simulate 30 binaries from the population and measure each one. The draws get the axis name
+`events`, the name of the plate in the model below:
 
 ```{code-cell} python
 truth = Hyper(mu_m=35.0, sigma_m=5.0)
-data = detector.sample(population.sample(truth, key=0, N=30), key=1)
-data.batch_shape
+data = detector.sample(population.sample(truth, key=0, N=30, axis="events"), key=1)
+data.batch_axes, data.batch_shape
 ```
 
 The hierarchical model draws the hyperparameters once and every binary inside `numpyro.plate`. The
-measurement then compares each binary with its own data:
+binaries get the axis `events` from the plate, and the data have the same axis name, so the
+measurement compares each binary with its own data:
 
 ```{code-cell} python
 def hierarchical_model(data):
@@ -246,10 +255,29 @@ trace = handlers.trace(handlers.seed(hierarchical_model, rng_seed=0)).get_trace(
  for name, site in trace.items() if site["type"] != "plate"}
 ```
 
-Every field of `bbh` has one value per event, shape `(30,)`. The scalar hyperparameters reach
-every event whole, by the [batching rules](distributions.md#batching). The measurement is a joint
-site, `d`, observed at the packed data, with one row of two values per event. For a structured
-distribution, each field's site is observed at the matching field of `obs`.
+Every field of `bbh` has one value per event, shape `(30,)`. The scalar hyperparameters have no
+batch axes, so every event shares them. An observed site is one factor, `d`, holding the law's
+log density at `obs`, with one value per event.
+
+Everywhere else in astroinfer, two different named axes broadcast to an outer product. An
+observed site is stricter, because an outer product there would put the wrong pairs of objects
+and data into the likelihood. The data must have the same named axes as the site, which are the
+axes of the law, of its inputs and of the plates around it (axes of size one are ignored).
+Data whose axis is still `draw`, from a `sample` call without `axis=`, raise an error:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+unaligned = detector.sample(population.sample(truth, key=0, N=30), key=1)
+handlers.trace(handlers.seed(hierarchical_model, rng_seed=0)).get_trace(unaligned)
+```
+
+Axes are never matched by their sizes, since equal sizes do not mean the same objects. Data
+without an axis that the site has raise an error too, since one observation would enter the
+likelihood once for every element. A second axis of the data, such as several exposures of each
+star, needs a plate of its own when the exposures are independent, or belongs inside one
+observation as an intrinsic dimension when they are measured jointly. One law with no batch axes
+can still be observed at a batch of independent data.
 
 ## Extra terms in the log density
 
@@ -306,7 +334,7 @@ measured = Flux(f=jnp.array([1.1, 0.9, 1.3, 1.0, 1.2]), batch_axes=("event",))
 def flux_model(measured):
     mu = numpyro.sample("mu", dist.Normal(0.0, 5.0))
     with numpyro.plate("event", 5):
-        true = ai.sample("true", Flux.distribution(f=lambda m: dist.Normal(m, 0.2)).given(float), mu)
+        true = ai.sample("true", Flux.distribution(f=dist.Normal(mu, 0.2)))
         ai.sample("measured", Noisy(), true, obs=measured)
     return true
 
@@ -316,9 +344,9 @@ handlers.seed(flux_model, rng_seed=0)(measured)
 
 The value returned from the model has the batch axis `event`, named after the plate.
 
-Each axis of the sampled value is named after the plate at its position, counted from the right
-as NumPyro does. A value with an axis that no plate covers stays unnamed. Inside a model, named
-inputs to one site must have the same trailing axes in the same order, as plates give them.
+An unnamed batch axis of a law is named after the plate at its position, counted from the right
+as NumPyro does (`__batch0` is the rightmost dimension). An axis that already has a name becomes
+a plate of that name, opened for you if the model has not opened it.
 
 `ai.factor` takes a `NamedArray`. A value with no named axes left is added as it is. Axes are
 never summed silently: reduce them first, as in `ai.factor("events", log_Z.sum(axis="event"))`,
@@ -342,7 +370,7 @@ predicted = Noisy().sample(fit.named_theta.true, key=1)
 ai.corner_plot([predicted.isel(event=e) for e in range(3)] + [measured.isel(event=e) for e in range(3)],
                labels=[f"predicted, event {e}" for e in range(3)] + [f"measured, event {e}" for e in range(3)])
 ```
- In `posterior.theta` the plate's axis is a core axis of a type built for the
+In `posterior.theta` the plate's axis is a core axis of a type built for the
 posterior; `named_theta` returns each root with its own type, here `Flux`, and the plate as a
 named batch axis, so it can be passed back to the measurement process.
 
@@ -404,29 +432,34 @@ structured root, such as `bbh.masses.m1`, are not roots themselves.
 
 The spins of a binary may depend on its masses. In this population, a binary has small spins or
 large spins, and the fraction with large spins rises with the primary mass, with a steepness
-$\alpha$. The weights of the mixture are a function of the masses and of $\alpha$, as in
-[Weights that depend on the conditions](distributions.md#weights-that-depend-on-the-conditions):
+$\alpha$. The weights of the mixture are a function of ONE input that holds the masses and
+$\alpha$, as in [Weights that depend on an input](distributions.md#mixtures):
 
 ```{code-cell} python
 small = Spins.distribution(chi1=dist.Beta(2.0, 8.0), chi2=dist.Beta(2.0, 8.0))
 large = Spins.distribution(chi1=dist.Beta(8.0, 2.0), chi2=dist.Beta(8.0, 2.0))
 
-def large_spin_fraction(masses, alpha):
-    w = jax.nn.sigmoid(alpha * (masses.m1 - 40.0))
+@parameter_dataclass
+class SpinInputs:
+    masses: Masses
+    alpha: float
+
+def large_spin_fraction(c):
+    w = jax.nn.sigmoid(c.alpha * (c.masses.m1 - 40.0))
     return jnp.stack([1.0 - w, w])
 
-spins_by_mass = ai.mixture([small, large], weights=large_spin_fraction)
+spins_by_mass = ai.mixture([small, large], weights=large_spin_fraction, input_type=SpinInputs)
 ```
 
 The data are 40 binaries simulated with $\alpha = 0.3$ and measured by the detector above:
 
 ```{code-cell} python
-masses_true = mass_prior.sample(key=2, N=40)
-spins_true = spins_by_mass.sample(key=3, masses=masses_true, alpha=0.3)
+masses_true = mass_prior.sample(key=2, N=40, axis="events")
+spins_true = spins_by_mass.sample(SpinInputs(masses=masses_true, alpha=0.3), key=3)
 spin_data = detector.sample(Binary(masses=masses_true, spins=spins_true), key=4)
 ```
 
-The model passes the masses and $\alpha$ to the mixture as keywords, the names of its conditions:
+The model passes the masses and $\alpha$ to the mixture as one `SpinInputs`:
 
 ```{code-cell} python
 def mixture_model(data=None, num_events=None):
@@ -434,7 +467,7 @@ def mixture_model(data=None, num_events=None):
     alpha = ai.sample("alpha", dist.HalfNormal(1.0))
     with numpyro.plate("events", E):
         masses = ai.sample("masses", mass_prior)
-        spins = ai.sample("spins", spins_by_mass, masses=masses, alpha=alpha)
+        spins = ai.sample("spins", spins_by_mass, SpinInputs(masses=masses, alpha=alpha))
         ai.sample("d", detector, Binary(masses=masses, spins=spins), obs=data)
 
 trace = handlers.trace(handlers.seed(mixture_model, rng_seed=0)).get_trace(spin_data)
@@ -442,9 +475,9 @@ trace = handlers.trace(handlers.seed(mixture_model, rng_seed=0)).get_trace(spin_
 ```
 
 The label that says which component a binary came from is not a variable of the model. The mixture
-is one joint site per event, `spins`, whose log density sums over the label with `logsumexp`. NUTS
-therefore samples only continuous variables, and the gradient with respect to $\alpha$ passes
-through the weights. The model takes the number of events from the data, for a reason given in
+gives the leaf sites `spins.chi1` and `spins.chi2` and the factor `spins.logpdf`, whose log
+density sums over the label with `logsumexp`. NUTS therefore samples only continuous variables,
+and the gradient with respect to $\alpha$ passes through the weights. The model takes the number of events from the data, for a reason given in
 [Predictive draws](#predictive-draws).
 
 ```{code-cell} python
@@ -463,10 +496,10 @@ int(spin_posterior.sample_stats["diverging"].sum())
 
 ## Predictive draws
 
-`numpyro.infer.Predictive` runs a model forward. For a joint site, it draws from the distribution's
-own `sample`, so the draws of the mixture pick one component for the whole object. It returns the
-draws keyed by site name, with joint sites packed; `unpack` turns them back into typed objects,
-one per root:
+`numpyro.infer.Predictive` runs a model forward. For a law written as a class or a mixture, the
+leaf sites take their values from one draw of the law's `sample_single`, so the draws of the
+mixture pick one component for the whole object. It returns the draws keyed by site name, one
+array per leaf; `unpack` turns them back into typed objects, one per root:
 
 ```{code-cell} python
 from astroinfer.modeling import unpack
@@ -489,7 +522,7 @@ Posterior predictive draws condition `Predictive` on the posterior samples:
 ```{code-cell} python
 posterior_samples = spin_posterior.metadata["run"].get_samples()
 replicated = Predictive(mixture_model, posterior_samples=posterior_samples,
-                        return_sites=["d"])(jax.random.PRNGKey(1), num_events=40)
+                        return_sites=["d.m1_hat", "d.chi1_hat"])(jax.random.PRNGKey(1), num_events=40)
 d_rep = unpack(mixture_model, replicated, num_events=40)["d"]
 float(jnp.mean(d_rep.chi1_hat > 0.5)), float(jnp.mean(spin_data.chi1_hat > 0.5))
 ```
@@ -522,9 +555,7 @@ dependencies between fields appear:
 ai.model_graph(hierarchical_model, data, expand=True)
 ```
 
-The graph is the same kind of object that `graph()` returns for a distribution (see
-[Distributions over parameter types](distributions.md#graphs)), with the same `nodes`, `edges`,
-`to_svg()` and `to_dot()`.
+The graph is an `ai.Graph`, with `nodes`, `edges`, `to_svg()` and `to_dot()`.
 
 ## Integrating values out
 
@@ -601,9 +632,9 @@ with the draws of every site:
 from astroinfer.inference.runner import run_mcmc
 
 run = run_mcmc(spin_model, seed=0, num_warmup=300, num_samples=300, summary=False)
-run, run.sites["spins"].shape
+run, run.sites["spins.chi1"].shape
 ```
 
-`sites` keeps the chain and draw axes, here `(1, 300, 2)`, with the joint site still packed;
+`sites` keeps the chain and draw axes, here `(1, 300)` for the scalar leaf `spins.chi1`;
 `get_samples()` merges the chains, and `unpack` gives the typed objects. `sample_stats` holds the
 NUTS statistics and `sampler` the NumPyro `MCMC` object.
