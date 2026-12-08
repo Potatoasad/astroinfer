@@ -7,7 +7,7 @@ import astroinfer as ai
 from astroinfer import parameter, parameter_dataclass
 
 from astroinfer_gw.physics import RedshiftToLuminosityDistance
-from astroinfer_gw.populations import PowerLaw, PowerLawRedshift, ProjectionFactor
+from astroinfer_gw.populations import PairedPopulation, PowerLaw, PowerLawRedshift, ProjectionFactor
 
 jax.config.update("jax_enable_x64", True)
 
@@ -142,8 +142,19 @@ def test_projection_factor_is_beta_2_4():
     np.testing.assert_allclose(s.mean(), float(d.mean), atol=3e-3)
 
 
+def test_projection_factor_icdf():
+    d = ProjectionFactor()
+    q = jnp.array([0.0, 1e-9, 0.05, 0.3, 0.6, 0.95])
+    x = d.icdf(q)
+    np.testing.assert_allclose(np.asarray(d.cdf(x)), np.asarray(q), rtol=1e-10, atol=1e-15)
+    np.testing.assert_allclose(np.asarray(d.icdf(d.cdf(jnp.array([1e-4, 0.3, 0.9])))), [1e-4, 0.3, 0.9],
+                               rtol=1e-10)
+    g = jax.grad(lambda v: d.icdf(v))(0.3)
+    np.testing.assert_allclose(float(g), float(1 / jnp.exp(d.log_prob(d.icdf(0.3)))), rtol=1e-12)
+
+
 # ------------------------------------------------------------
-# As leaves of a structured distribution, and through as_generative
+# Core laws: a hyperparameter factory with a paired mass ratio
 # ------------------------------------------------------------
 
 @parameter_dataclass
@@ -163,55 +174,87 @@ class Hyper:
 
 M_MIN, M_MAX = 5.0, 80.0
 LAMBDA = Hyper(alpha=-2.35, beta=1.1, lamb=2.7)
+FIELDS = ["mass_1", "mass_ratio", "redshift", "projection_factor"]
 
 
-@pytest.fixture(scope="module")
-def population():
-    return Source.distribution(
-        mass_1=lambda L: PowerLaw(L.alpha, M_MIN, M_MAX),
-        mass_ratio=ai.conditional(
-            lambda x, L: PowerLaw(L.beta, M_MIN / x["mass_1"], 1.0, support=(0.0, 1.0)),
-            on="mass_1"),
-        redshift=lambda L: PowerLawRedshift(L.lamb, z_max=1.5),
+def population(L):
+    return PairedPopulation(
+        Source, lambda m1: PowerLaw(L.beta, M_MIN / m1, 1.0), primary="mass_1",
+        mass_1=PowerLaw(L.alpha, M_MIN, M_MAX),
+        redshift=PowerLawRedshift(L.lamb, z_max=1.5),
         projection_factor=ProjectionFactor(),
-    ).given(Hyper)
+    )
 
 
-def test_structured_population(population):
-    theta = population.sample(LAMBDA, key=0, N=20_000)
+def reference_logpdf(theta, L):
+    return (PowerLaw(L.alpha, M_MIN, M_MAX).log_prob(theta.mass_1)
+            + PowerLaw(L.beta, M_MIN / theta.mass_1, 1.0).log_prob(theta.mass_ratio)
+            + PowerLawRedshift(L.lamb).log_prob(theta.redshift)
+            + dist.Beta(2.0, 4.0).log_prob(theta.projection_factor))
+
+
+def test_paired_population_density_and_draws():
+    law = population(LAMBDA)
+    theta = law.sample(key=0, N=20_000)
     assert theta.batch_shape == (20_000,)
     assert float(jnp.min(theta.mass_ratio * theta.mass_1)) >= M_MIN * (1 - 1e-9)
-    lp = population.logpdf(theta[:100], LAMBDA)
-    expected = (PowerLaw(-2.35, M_MIN, M_MAX).log_prob(theta.mass_1[:100])
-                + PowerLaw(1.1, M_MIN / theta.mass_1[:100], 1.0).log_prob(theta.mass_ratio[:100])
-                + PowerLawRedshift(2.7).log_prob(theta.redshift[:100])
-                + dist.Beta(2.0, 4.0).log_prob(theta.projection_factor[:100]))
-    np.testing.assert_allclose(np.asarray(lp), np.asarray(expected), rtol=1e-8)
+    lp = law.logpdf(theta)
+    np.testing.assert_allclose(np.asarray(lp.values), np.asarray(reference_logpdf(theta, LAMBDA)), rtol=1e-8)
+    # draws follow the density: mass ratio mean against its conditional mean
+    q = np.asarray(theta.mass_ratio)
+    low = M_MIN / np.asarray(theta.mass_1)
+    a = 2.1
+    expected = a / (a + 1) * (1 - low ** (a + 1)) / (1 - low ** a)
+    np.testing.assert_allclose(q.mean(), expected.mean(), rtol=0.01)
 
 
-def test_as_generative(population):
-    bank = population.as_generative()
-    assert bank.order == ["mass_1", "mass_ratio", "redshift", "projection_factor"]
-    seeds = bank.make_seeds(jax.random.key(3), N=40_000)
-    draws = bank.sample(LAMBDA, seeds=seeds)
-    native = population.sample(LAMBDA, key=4, N=40_000)
-    for name in ["mass_1", "mass_ratio", "redshift", "projection_factor"]:
-        a, b = np.asarray(draws[name]), np.asarray(native[name])
-        np.testing.assert_allclose(a.mean(), b.mean(), rtol=0.02, err_msg=name)
-    np.testing.assert_allclose(np.asarray(bank.logpdf(draws[:200], LAMBDA)),
-                               np.asarray(population.logpdf(draws[:200], LAMBDA)), atol=1e-8)
+def test_paired_population_needs_every_field():
+    with pytest.raises(TypeError, match="give a law"):
+        PairedPopulation(Source, lambda m1: PowerLaw(1.0, M_MIN / m1, 1.0), primary="mass_1",
+                         mass_1=PowerLaw(-2.0, M_MIN, M_MAX))
+    with pytest.raises(TypeError, match="paired field"):
+        PairedPopulation(Source, lambda m1: PowerLaw(1.0, M_MIN / m1, 1.0), primary="mass_1",
+                         mass_1=PowerLaw(-2.0, M_MIN, M_MAX), mass_ratio=dist.Uniform(0.0, 1.0),
+                         redshift=PowerLawRedshift(1.0), projection_factor=ProjectionFactor())
 
-    def mean_draws(L):
-        d = bank.sample(L, seeds=seeds)
-        return jnp.stack([d.mass_1.mean(), d.mass_ratio.mean(), d.redshift.mean()])
 
-    jac = jax.jacobian(mean_draws)(LAMBDA)
+def test_batched_hyperparameters_through_conditional():
+    kernel = ai.conditional(population, input_type=Hyper, output_type=Source)
+    Ls = Hyper(alpha=ai.NamedArray(jnp.array([-2.35, -1.5]), ("hyper",)), beta=1.1, lamb=2.7)
+    law = kernel.condition(Ls)
+    assert law.batch_axes == ("hyper",)
+    theta = law.sample(key=1, N=500)
+    assert theta.batch_axes == ("hyper", "draw")
+    lp = law.logpdf(theta).transpose("hyper", "draw").values
+    for i, alpha in enumerate([-2.35, -1.5]):
+        one = theta.isel(hyper=i)
+        np.testing.assert_allclose(np.asarray(lp[i]),
+                                   np.asarray(reference_logpdf(one, Hyper(alpha=alpha, beta=1.1, lamb=2.7))),
+                                   rtol=1e-8)
+
+
+def test_transport_draws_are_differentiable_in_hyperparameters():
+    """The replacement of as_generative: a Sobol measure of the population at
+    fixed base randomness, differentiable in Lambda through the transport."""
+    law = population(LAMBDA)
+    assert law.unit_dim == 4
+    measure = ai.discretize(law, rule=ai.Sobol(2**14), key=3)
+    native = law.sample(key=4, N=40_000)
+    for name in FIELDS:
+        a = float(measure.integrate(lambda s, n=name: getattr(s, n)))
+        np.testing.assert_allclose(a, float(jnp.mean(getattr(native, name))), rtol=0.02, err_msg=name)
+    np.testing.assert_allclose(np.asarray(law.logpdf(measure.points).values),
+                               np.asarray(reference_logpdf(measure.points, LAMBDA)), rtol=1e-8)
+
+    def means(L):
+        mu = ai.discretize(population(L), rule=ai.Sobol(2**12), key=3)
+        return jnp.stack([mu.integrate(lambda s, n=n: getattr(s, n)) for n in FIELDS[:3]])
+
+    jac = jax.jacobian(means)(LAMBDA)
     for name, row in [("alpha", 0), ("beta", 1), ("lamb", 2)]:
         g = float(getattr(jac, name)[row])
         assert np.isfinite(g) and g > 0, name
-    # the gradient in lamb agrees with a finite difference on the same seeds
     h = 1e-4
-    up = Hyper(alpha=-2.35, beta=1.1, lamb=2.7 + h)
-    dn = Hyper(alpha=-2.35, beta=1.1, lamb=2.7 - h)
-    fd = (mean_draws(up)[2] - mean_draws(dn)[2]) / (2 * h)
+    fd = (means(Hyper(alpha=-2.35, beta=1.1, lamb=2.7 + h))[2]
+          - means(Hyper(alpha=-2.35, beta=1.1, lamb=2.7 - h))[2]) / (2 * h)
     np.testing.assert_allclose(float(jac.lamb[2]), float(fd), rtol=1e-3)

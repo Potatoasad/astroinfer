@@ -16,17 +16,20 @@ import astroinfer.display
 astroinfer.display.set_options(expanded=True)
 ```
 
-A *conditional distribution* is a probability distribution $p(x\mid c)$ whose output $x$ and
-conditions $c$ are parameter objects. Every such distribution in astroinfer is a subclass of
-`ConditionalDistribution`. Measurement processes $\mathcal{L}(d\mid\theta)$, proposals
-$q_\Lambda(\theta\mid d)$ and population models $\pi(\theta\mid\Lambda)$ are subclasses, and so
-are the structured distributions, products and mixtures described on this page. All of them draw
-batches of objects with `sample` and evaluate log densities with `logpdf`.
+A *distribution* is a normalized probability law $p(x)$ over values of one type, and a
+*conditional distribution* is a law $p(x\mid c)$ given one structured input $c$. In astroinfer
+they are subclasses of `ai.Distribution` and `ai.ConditionalDistribution`. Measurement processes
+$\mathcal{L}(d\mid\theta)$, proposals $q_\Lambda(\theta\mid d)$ and population models
+$\pi(\theta\mid\Lambda)$ are conditional distributions, and so are the structured distributions,
+products and mixtures described on this page. All of them draw batches of objects with `sample`
+and evaluate log densities with `logpdf`.
 
 The examples describe binaries with two masses and two spins, and a set of hyperparameters for
 their population:
 
 ```{code-cell} python
+from dataclasses import dataclass
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -63,195 +66,191 @@ class Hyper:
 
 `Binary` has two nested fields; see [Nested parameter types](parameters.md#nested-parameter-types).
 
-## Writing a conditional distribution
+## Writing a distribution
 
-Subclass `ConditionalDistribution` and fill in these members:
+Subclass `ai.Distribution` and write the mathematics for ONE value:
 
 | member | what it is |
 |---|---|
-| `data_type` | the type of the output $x$ |
-| `parameter_type` | the type of the conditions $c$; `None` (the default) for a distribution without conditions |
-| `sample_single(self, *conditions, key)` | one draw of $x$ for a single set of conditions, using the JAX random key `key` |
-| `logpdf_single(self, *data, *conditions)` | the scalar $\log p(x\mid c)$ for a single $x$ and a single set of conditions |
+| `output_type` | the type of the value $x$ |
+| `sample_single(self, key)` | one draw of $x$, using the JAX random key `key` |
+| `logpdf_single(self, value)` | the scalar $\log p(x)$ of one value |
+| `from_unit_single(self, u)` and `unit_dim` | optional: one value from a vector of `unit_dim` uniform numbers (a *transport*) |
 
-`data_type` and `parameter_type` each take one of four forms, called *schemas*, which decide how
-the values are passed:
-
-| schema | example | arguments |
-|---|---|---|
-| none | `parameter_type = None` | no arguments |
-| single | `parameter_type = Hyper` | one positional argument |
-| tuple | `parameter_type = (Masses, Hyper)` | several positional arguments, in that order |
-| mapping | `parameter_type = {"masses": Masses, "hyper": Hyper}` | keyword arguments with those names |
-
-A parameter type is always one argument; it is never split into its fields. A type that is not a
-parameter type, such as `float` or `typing.Any`, marks an *untyped* argument, which is passed on
-unchanged. The single methods receive their arguments in the same form: `sample_single` gets the
-conditions and then `key=`, and `logpdf_single` gets the data and then the conditions, with
-mapping schemas as keywords.
-
-Here the spins of a binary follow a normal distribution truncated to $[0, 1]$, whose mean is
-$\mu_\chi$ times the mass ratio. The conditions are the masses and the hyperparameters, passed by
-name:
+Each method is a separate capability, and you write the ones your law has. A simulator with no
+density is a valid distribution. Here the two spins have a joint normal distribution with
+correlation 0.8, which cannot be written field by field:
 
 ```{code-cell} python
+@dataclass(eq=False)
+class CorrelatedSpins(ai.Distribution):
+    mean: jax.Array
+    cov: jax.Array
+    output_type = Spins
+
+    def law(self):
+        return dist.MultivariateNormal(self.mean, self.cov)
+
+    def sample_single(self, key):
+        x = self.law().sample(key)
+        return Spins(chi1=x[0], chi2=x[1])
+
+    def logpdf_single(self, spins):
+        return self.law().log_prob(jnp.stack([spins.chi1, spins.chi2]))
+
+correlated_spins = CorrelatedSpins(jnp.array([0.5, 0.5]), jnp.array([[0.01, 0.008], [0.008, 0.01]]))
+correlated_spins
+```
+
+`sample` maps `sample_single` over the batch, with one key per draw. `N=` sets the number of
+draws, which go along a new axis named `draw`:
+
+```{code-cell} python
+draws = correlated_spins.sample(key=13, N=4000)
+draws, float(jnp.corrcoef(draws.chi1, draws.chi2)[0, 1])
+```
+
+The sample correlation of the 4000 draws is 0.80. The `key=` argument is required, as for
+[measurement processes](measurement-processes.md#simulating-data); a distribution stores no random
+state.
+
+## Writing a conditional distribution
+
+A conditional distribution takes ONE structured input. Subclass `ai.ConditionalDistribution`, set
+`input_type` and `output_type`, and write `sample_single(self, inputs, key)` and
+`logpdf_single(self, value, inputs)`. When a law depends on several things, collect them in one
+parameter type. Here the spins of a binary follow a normal distribution truncated to $[0, 1]$,
+whose mean is $\mu_\chi$ times the mass ratio, so the input holds the masses and the
+hyperparameters:
+
+```{code-cell} python
+@parameter_dataclass(name="Spin inputs", latex="c")
+class SpinInputs:
+    masses: Masses
+    hyper: Hyper
+
 class SpinModel(ai.ConditionalDistribution):
-    data_type = Spins
-    parameter_type = {"masses": Masses, "hyper": Hyper}
+    input_type = SpinInputs
+    output_type = Spins
 
-    def law(self, masses, hyper):
-        return dist.TruncatedNormal(hyper.mu_chi * masses.q, hyper.sigma_chi, low=0.0, high=1.0)
+    def law(self, c):
+        return dist.TruncatedNormal(c.hyper.mu_chi * c.masses.q, c.hyper.sigma_chi, low=0.0, high=1.0)
 
-    def sample_single(self, masses, hyper, key):
+    def sample_single(self, c, key):
         key1, key2 = jax.random.split(key)
-        law = self.law(masses, hyper)
+        law = self.law(c)
         return Spins(chi1=law.sample(key1), chi2=law.sample(key2))
 
-    def logpdf_single(self, spins, masses, hyper):
-        law = self.law(masses, hyper)
+    def logpdf_single(self, spins, c):
+        law = self.law(c)
         return law.log_prob(spins.chi1) + law.log_prob(spins.chi2)
 
 spin_model = SpinModel()
 spin_model
 ```
 
-The display shows the density with the symbols of its types, and one row per method. Conditions
-in a mapping schema are passed as keywords. `N=` sets the number of draws for each set of
-conditions:
+The display shows the density with the symbols of its types, and one row per method. `sample`
+takes the input first:
 
 ```{code-cell} python
-masses = Masses(m1=jnp.array([10.0, 30.0, 60.0]), q=jnp.array([0.2, 0.5, 0.9]))
+masses = Masses(m1=jnp.array([10.0, 30.0, 60.0]), q=jnp.array([0.2, 0.5, 0.9]),
+                batch_axes=("binary",))
 hyper = Hyper(mu_m=30.0, sigma_m=5.0, mu_chi=0.6, sigma_chi=0.1)
+inputs = SpinInputs(masses=masses, hyper=hyper)
 
-spins = spin_model.sample(key=0, N=4, masses=masses, hyper=hyper)
+spins = spin_model.sample(inputs, key=0, N=4)
 spins
 ```
 
-The three binaries give the first batch axis and the four draws the second. With more draws,
-a corner plot shows how the spins follow the mass ratio, one colour per binary:
+The three binaries give the `binary` axis and the four draws the `draw` axis. With more draws, a
+corner plot shows how the spins follow the mass ratio, one colour per binary:
 
 ```{code-cell} python
-many = spin_model.sample(key=0, N=2000, masses=masses, hyper=hyper)
-ai.corner_plot([many[0], many[1], many[2]], labels=["q = 0.2", "q = 0.5", "q = 0.9"])
+many = spin_model.sample(inputs, key=0, N=2000)
+ai.corner_plot([many.isel(binary=k) for k in range(3)], labels=["q = 0.2", "q = 0.5", "q = 0.9"])
 ```
 
-`logpdf` takes the data first and then the conditions, and gives one value per draw:
+`logpdf` takes the value first and then the input, and gives one value per draw:
 
 ```{code-cell} python
-spin_model.logpdf(spins, masses=masses, hyper=hyper)
+spin_model.logpdf(spins, inputs)
 ```
-
-The conditions of a mapping schema may also be given as one dict with those names. A positional
-argument after the conditions is the key:
-
-```{code-cell} python
-spin_model.sample({"masses": masses, "hyper": hyper}, 0)
-```
-
-`log_prob` is another name for `logpdf`, as in NumPyro. Keyword arguments that are not condition
-names are passed unchanged to `sample_single` and `logpdf_single`, so the single methods can take
-settings as extra keywords. The `key=` argument is required, as for
-[measurement processes](measurement-processes.md#simulating-data); a distribution stores no random
-state.
 
 ## Batching
 
-When the inputs have named batch axes, they align by name: same names pair, different names
-give every combination, and a missing axis is shared. [Named axes](named-axes.md) describes this,
-and it is the recommended way to batch. The rules in this section apply to batches without names.
+`sample` and `logpdf` call the single methods once per element of the batch. The batch axes of
+the value and the input align by name: the same name pairs element by element, different names
+give every combination, and an axis that only one argument has is shared by the other. [Named
+axes](named-axes.md) describes these rules. `N` appends its draw axis after the axes of the input,
+so `logpdf(sample(c, N=n), c)` always lines up.
 
-`sample` and `logpdf` apply the single methods to every element of a batch, following these
-rules:
-
-1. Only arguments that are parameter objects are batched. A dict or DataFrame given for an
-   argument declared with a parameter type is converted to that type first, and is then batched
-   too. Every other argument, such as a number, a plain array or a dict for an untyped argument,
-   reaches every single call whole.
-2. The batch shapes of the conditions broadcast against each other, as in NumPy.
-3. `N` is `None`, an integer or a tuple of integers. `sample` appends these sample axes after the
-   batch axes of the conditions.
-4. When the data have more batch axes than the conditions, the condition axes line up with the
-   leading data axes.
-
-Rules 3 and 4 make `logpdf(sample(c, N=n), c)` line up for every distribution, as in the example
-above. Here two values of the hyperparameters meet a single set of masses, and `N` is a tuple:
+Five spin values on their own axis `grid` meet the three binaries on the axis `binary`, so
+`logpdf` evaluates every combination, a $5\times 3$ array:
 
 ```{code-cell} python
-two_hypers = Hyper(mu_m=30.0, sigma_m=5.0, mu_chi=jnp.array([0.2, 0.8]), sigma_chi=0.1)
-spin_model.sample(key=1, N=(5, 3), masses=masses[0], hyper=two_hypers)
+grid = Spins(chi1=ai.with_axes(jnp.linspace(0.1, 0.9, 5), ("grid",)), chi2=0.3)
+spin_model.logpdf(grid, inputs)
 ```
 
-The batch shape `(2, 5, 3)` holds the axis of the two hyperparameter values, followed by the
-sample axes.
-
-With `outer=True`, `logpdf` pairs every data element with every condition element, with the
-condition axes first. Five spin values against the three binaries give a $3\times 5$ array:
-
-```{code-cell} python
-grid = Spins(chi1=jnp.linspace(0.1, 0.9, 5), chi2=0.3)
-spin_model.logpdf(grid, masses=masses, hyper=hyper, outer=True)
-```
-
-Without `outer=True`, the same call fails, because the data batch shape `(5,)` does not start
-with the condition batch shape `(3,)`:
+Batches made without names get positional names, `#0` for the last batch dimension, and so align
+from the right as NumPy arrays do. Five unnamed spin values against three unnamed binaries
+therefore collide on `#0`:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-spin_model.logpdf(grid, masses=masses, hyper=hyper)
+unnamed = SpinInputs(masses=Masses(m1=jnp.array([10.0, 30.0, 60.0]), q=jnp.array([0.2, 0.5, 0.9])),
+                     hyper=hyper)
+spin_model.logpdf(Spins(chi1=jnp.linspace(0.1, 0.9, 5), chi2=0.3), unnamed)
 ```
 
-[Sharp bits](../sharp-bits.md) has examples of rules 1 and 4, which are easy to get wrong.
-
-## Binding conditions
-
-`condition(...)` takes conditions in the same form as `sample` and returns a *bound
-distribution*, a `BoundConditionalDistribution` with those conditions fixed. A mapping schema
-may be bound in part. The result is then a distribution conditional on the remaining names:
+Name independent batches before combining them. Here two values of the hyperparameters, on their
+own axis, meet the three binaries:
 
 ```{code-cell} python
-given_masses = spin_model.condition(masses=masses)
-given_masses
+two_hypers = Hyper(mu_m=30.0, sigma_m=5.0, mu_chi=ai.with_axes(jnp.array([0.2, 0.8]), ("hyper",)),
+                   sigma_chi=0.1)
+spin_model.sample(SpinInputs(masses=masses, hyper=two_hypers), key=1, N=5)
 ```
 
-The bound values are shown under *Configuration*. The bound distribution takes the remaining
-conditions, and draws the same values as the parent for the same key:
+The draws have the axes `binary`, `hyper` and `draw`, of sizes 3, 2 and 5.
+[Sharp bits](../sharp-bits.md) has more examples of batches that align by accident.
+
+## Binding the input
+
+`condition(inputs)` binds the input and returns an ordinary distribution, with the batch axes of
+the input:
 
 ```{code-cell} python
-a = given_masses.sample(key=2, hyper=hyper)
-b = spin_model.sample(key=2, masses=masses, hyper=hyper)
-bool(jnp.all(a.chi1 == b.chi1))
+given = spin_model.condition(inputs)
+given
 ```
 
-Binding the rest leaves a distribution without conditions:
+It draws the same values as the conditional distribution for the same key, and gives the same
+log density:
 
 ```{code-cell} python
-fixed = given_masses.condition(hyper=hyper)
-fixed
+a = given.sample(key=2)
+b = spin_model.sample(inputs, key=2)
+bool(jnp.all(a.chi1 == b.chi1)), bool(jnp.allclose(given.logpdf(spins), spin_model.logpdf(spins, inputs)))
 ```
 
-Both conditions are now listed as bound under *Configuration*, and `sample` needs only a key:
-
-```{code-cell} python
-fixed.sample(key=3, N=2)
-```
-
-Binding only records the values, like `functools.partial`. It draws nothing, evaluates nothing
-and uses no randomness, so `spin_model.condition(...).logpdf(x)` and `spin_model.logpdf(x, ...)`
-give the same result.
+Binding only records the input. It draws nothing and uses no randomness. There is no partial
+binding: to fix the masses and leave the hyperparameters free, write a Python function of the
+hyperparameters that builds the input and calls `condition`.
 
 ## Distributions as JAX values
 
-Distributions are immutable JAX pytrees. A field holding an array, a parameter object, a
-`NamedArray`, another distribution or a NumPyro distribution is a leaf that JAX traces; any other
-field, such as a Python number, a string or a function, is fixed configuration. Write fields that
-should change from call to call as `jnp` arrays. Because bound values are leaves, a function of
-the hyperparameters can be compiled once and called with new values without recompiling:
+Distributions are immutable JAX pytrees. A dataclass field holding an array, a parameter object, a
+`NamedArray` or another law is a leaf that JAX traces; a Python callable or another structural
+choice is fixed configuration. Write fields that should change from call to call as `jnp` arrays.
+Because the input is an argument, a function of the hyperparameters can be compiled once and
+called with new values without recompiling:
 
 ```{code-cell} python
 @jax.jit
 def total_log_density(hyper):
-    return spin_model.condition(hyper=hyper).logpdf(spins, masses=masses).sum()
+    return spin_model.logpdf(spins, SpinInputs(masses=masses, hyper=hyper)).sum()
 
 total_log_density(hyper), jax.grad(total_log_density)(hyper).mu_chi
 ```
@@ -260,46 +259,31 @@ Do not assign to the attributes of a distribution after making it; make a new on
 
 ## Distribution-valued functions
 
-Sometimes the natural way to write a conditional distribution is a function that returns ONE
-distribution for ONE set of conditions. `ai.conditional_distribution` turns such a function into a
-conditional distribution, taking its sampling and density from the distribution the function
-returns:
+Often the natural way to write a conditional distribution is a function that returns ONE
+distribution for ONE input. `ai.conditional(factory, input_type=, output_type=)` turns such a
+function into a conditional distribution, taking its sampling and density from the law the
+function returns:
 
 ```{code-cell} python
-def spins_given(masses, hyper):
-    """Given ONE set of masses and ONE hyperparameter configuration, return ONE distribution."""
-    return spin_model.condition(masses=masses, hyper=hyper)
+def spins_given(c):
+    """Given ONE input, return ONE distribution over Spins."""
+    return spin_model.condition(c)
 
-spins_fn = ai.conditional_distribution(
-    spins_given, given={"masses": Masses, "hyper": Hyper}, returns=Spins
-)
-bool(jnp.allclose(
-    spins_fn.logpdf(spins, masses=masses, hyper=hyper),
-    spin_model.logpdf(spins, masses=masses, hyper=hyper),
-))
+spins_fn = ai.conditional(spins_given, input_type=SpinInputs, output_type=Spins)
+bool(jnp.allclose(spins_fn.logpdf(spins, inputs), spin_model.logpdf(spins, inputs)))
 ```
 
-The function may return an astroinfer distribution with no free conditions or a NumPyro
-distribution. It is fixed configuration of the result, so it should not capture batched arrays
-from the surrounding code; pass those as conditions, so that they are batched and aligned like
-any other input.
+The function may return an astroinfer distribution or a NumPyro distribution. It should be pure
+and should not capture batched arrays from the surrounding code; put those in the input, so that
+they are batched and aligned like any other input.
 
 ## Structured distributions
 
-Many distributions over a parameter type can be written one field at a time. Every parameter type
-has a class method `distribution(**fields)` that returns a *structured distribution*, a
-`StructuredDistribution` over that type. Each keyword names a field and gives one of:
-
-- a NumPyro distribution, for a field that holds arrays;
-- a fixed value (see [Fixed fields](#fixed-fields));
-- a function of the conditions that returns a NumPyro distribution (see
-  [Conditions](#conditions));
-- `ai.conditional(fn, on=...)`, for a field whose distribution depends on fields drawn before it
-  (see [Conditional fields](#conditional-fields));
-- for a nested field, a structured distribution over the nested type, a fixed object of that
-  type, or any conditional distribution whose output is that type.
-
-A uniform prior on the primary mass and the mass ratio:
+Many laws over a parameter type can be written one field at a time. Every parameter type has a
+class method `distribution(**fields)` that returns a *structured distribution*, with one
+independent law per field. Each keyword names a field and gives a NumPyro distribution, an
+astroinfer distribution over the field's type, or a fixed value (see
+[Fixed fields](#fixed-fields)). A uniform prior on the primary mass and the mass ratio:
 
 ```{code-cell} python
 mass_prior = Masses.distribution(m1=dist.Uniform(5.0, 100.0), q=dist.Uniform(0.1, 1.0))
@@ -322,8 +306,8 @@ mass_prior.logpdf(m0), dist.Uniform(5.0, 100.0).log_prob(30.0) + dist.Uniform(0.
 
 Both are $-4.449$, the logarithm of $1/(95 \times 0.9)$.
 
-Every field must be given, either here or as a default in the dataclass. A misspelt or missing
-field raises an error that names it, here `Masses.q`:
+Every field must be given, either here or as a default in the dataclass. A missing field raises
+an error that names it, here `Masses.q`:
 
 ```{code-cell} python
 :tags: [raises-exception]
@@ -331,13 +315,39 @@ field raises an error that names it, here `Masses.q`:
 Masses.distribution(m1=dist.Uniform(5.0, 100.0))
 ```
 
-A NumPyro distribution must describe one value of its field. For a field without core axes, its
-`batch_shape` and `event_shape` must both be empty. A field with core axes needs one event
-dimension per core axis, which `.to_event` provides (see [Sharp bits](../sharp-bits.md)).
+The fields are independent, so a law in which fields depend on each other is either a
+[conditional product](#conditional-products) or a `Distribution` subclass such as
+`CorrelatedSpins`.
 
-Each field is drawn with its own key, `jax.random.fold_in(key, i)`, where `i` is the field's
-position in the dataclass. Turning one field into a fixed value therefore leaves the draws of the
-other fields unchanged.
+### Fields with core axes
+
+A NumPyro distribution describes one value of its field. For a field with core axes, the
+trailing batch dimensions of the NumPyro distribution become its event dimensions: the structured
+distribution applies `.to_event` for you, with one event dimension per core axis. Here a star has
+a velocity with one core axis, and a normal distribution with batch shape `(3,)` describes one
+velocity vector:
+
+```{code-cell} python
+@parameter_dataclass(name="Star")
+class Star:
+    mass: float
+    velocity: jax.Array = parameter(index=("direction",))
+
+star_prior = Star.distribution(mass=dist.LogNormal(0.0, 1.0),
+                               velocity=dist.Normal(jnp.zeros(3), 1.0))
+stars = star_prior.sample(key=0, N=2)
+stars, star_prior.logpdf(stars)
+```
+
+The log density has one value per star, the sum over the three components of the velocity. A
+distribution that already has the event shape, such as a `MultivariateNormal`, is left as it is.
+A law with too few dimensions for the field raises an error:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+Star.distribution(mass=dist.LogNormal(0.0, 1.0), velocity=dist.Normal(0.0, 1.0)).sample(key=0)
+```
 
 ### Fixed fields
 
@@ -347,11 +357,12 @@ default in the dataclass is fixed at its default. Here the secondary spin is fix
 
 ```{code-cell} python
 spin_prior = Spins.distribution(chi1=dist.Uniform(0.0, 1.0), chi2=0.0)
-spin_prior.sample(key=1, N=3)["chi2"]
+spin_prior.sample(key=1, N=3).chi2
 ```
 
-`logpdf` of an object whose fixed fields differ from the declared values is $-\infty$, since the
-distribution gives such an object zero probability:
+The fixed field stays a single stored value however many draws there are. `logpdf` of an object
+whose fixed fields differ from the declared values is $-\infty$, since the distribution gives such
+an object zero probability:
 
 ```{code-cell} python
 spin_prior.logpdf(Spins(chi1=jnp.array([0.4, 0.4]), chi2=jnp.array([0.0, 0.1])))
@@ -360,15 +371,10 @@ spin_prior.logpdf(Spins(chi1=jnp.array([0.4, 0.4]), chi2=jnp.array([0.0, 0.1])))
 The first object matches the fixed value and gets the log density of $\chi_1$ alone, 0; the
 second, with $\chi_2 = 0.1$, gets $-\infty$.
 
-The comparison uses a relative tolerance of $10^{-6}$, and is written with `jnp.where`, so it
-works under `jax.jit` and keeps the gradient finite. To skip it, build the distribution with
-`ai.StructuredDistribution(Spins, fields, check_fixed=False)`, where `fields` is the dict of
-keywords you would pass to `distribution`.
-
 ### Nested fields
 
-A nested field takes a structured distribution over its own type. Paths into nested fields are
-written with dots:
+A nested field takes any distribution over its own type: a structured distribution, a
+`Distribution` subclass, or a fixed object of that type:
 
 ```{code-cell} python
 binary_prior = Binary.distribution(
@@ -378,72 +384,82 @@ binary_prior = Binary.distribution(
 binary_prior
 ```
 
-The display shows each nested field as its own section. A corner plot of draws has one panel
-per pair of array fields, nested ones included:
+A corner plot of draws has one panel per pair of array fields, nested ones included:
 
 ```{code-cell} python
 ai.corner_plot(binary_prior.sample(key=2, N=2000))
 ```
 
-`random_paths()` and `fixed_paths()` list the random and fixed fields by path:
+The correlated spins above can take the place of the independent ones, and draws from the two
+show the correlation:
 
 ```{code-cell} python
-binary_prior.random_paths()
+with_correlated_spins = Binary.distribution(masses=mass_prior, spins=correlated_spins)
+ai.corner_plot([with_correlated_spins.sample(key=13, N=4000).spins,
+                binary_prior.sample(key=2, N=4000).spins],
+               labels=["correlated spins", "independent fields"])
 ```
 
 A nested field can also be fixed to one object:
 
 ```{code-cell} python
 non_spinning = Binary.distribution(masses=mass_prior, spins=Spins(chi1=0.0, chi2=0.0))
-non_spinning
+non_spinning.sample(key=0, N=2)
 ```
 
-### Joint fields
+### Independent copies
 
-Fields drawn together from one joint distribution go in a mapping passed before the keywords,
-keyed by a tuple of field names. Here the two spins have a joint normal distribution with
-correlation 0.8:
+`law.iid(n)` is a distribution whose one draw is `n` independent draws of `law`. It differs from
+`law.sample(key=..., N=n)`, which returns `n` draws of `law` along a new batch axis: the `n`
+copies of `iid` are one object, which a nested field with an `index` can hold. A binary of two
+black holes drawn from the same law is:
 
 ```{code-cell} python
-spin_cov = jnp.array([[0.01, 0.008], [0.008, 0.01]])
-correlated_spins = Spins.distribution(
-    {("chi1", "chi2"): dist.MultivariateNormal(jnp.array([0.5, 0.5]), spin_cov)}
-)
-correlated_spins
+@parameter_dataclass(name="Black hole", latex=r"\theta")
+class BlackHole:
+    mass: float = parameter(name="Mass", latex="m")
+    spin: jax.Array = parameter(name="Spin", latex=r"\vec\chi", index="xyz")
+
+@parameter_dataclass(name="Black hole pair", latex=r"\theta")
+class BlackHolePair:
+    blackholes: BlackHole = parameter(name="Black holes", index="member")
+    distance: float = parameter(name="Distance", latex="D")
+
+blackhole = BlackHole.distribution(mass=dist.LogNormal(3.0, 0.3),
+                                   spin=dist.Normal(jnp.zeros(3), 0.2))
+pair_prior = BlackHolePair.distribution(blackholes=blackhole.iid(2),
+                                        distance=dist.Uniform(10.0, 1000.0))
+pair_prior
 ```
 
-The display writes the block as one line, $(\chi_1, \chi_2)$ drawn from the multivariate normal,
-and it is one random unit, listed in `order` as `"(chi1, chi2)"`. Draws from it next to the
-independent spins of `binary_prior` show the correlation:
+The density of a pair is $p(\theta_1)\,p(\theta_2)$, with both black holes drawn from the same
+law and independent keys. In a batch of 1000 pairs, the two black holes are a dimension of each
+pair, after the batch axis and before the three spin components, and there is one log density
+per pair:
 
 ```{code-cell} python
-ai.corner_plot([correlated_spins.sample(key=13, N=4000), binary_prior.sample(key=2, N=4000).spins],
-               labels=["joint block", "independent fields"])
+pairs = pair_prior.sample(key=0, N=1000)
+pairs.batch_shape, pairs.blackholes.mass.shape, pairs.blackholes.spin.shape, pair_prior.logpdf(pairs).shape
 ```
 
-The tuple sets the packing: the first entry of each draw of the multivariate normal is
-`chi1` and the second `chi2`. A NumPyro distribution in a joint block must have an empty batch
-shape and an event shape with one entry per field, and every field in the tuple must be a field
-without core axes. For fields with core axes, give instead a conditional distribution whose output
-type has those fields. A joint block may also be a function of the conditions that returns a
-NumPyro distribution, as for single fields.
+The number of copies can be a shape, such as `iid((3, 4))`, and `axis=` names the dimensions;
+in a nested field the names must be those of its `index`, and the number of dimensions must
+match. A conditional distribution stays conditional, and every copy is drawn given the same
+input. With a transport from uniforms, each copy takes its own block of the uniform coordinates,
+so `blackhole.iid(2)` has `unit_dim` twice that of `blackhole`.
 
-Every field is generated once. A field that appears in two tuples, or in a tuple and as a
-keyword, raises an error when the distribution is built. Conditional fields can read the fields
-of a joint block by their own paths, `"chi1"` or `"spins.chi1"`.
+## Conditional products
 
-## Conditional fields
-
-`ai.conditional(fn, on=paths)` makes a field whose distribution depends on fields drawn before
-it. `fn(x)` receives `x`, the dict of values drawn so far keyed by path, and returns a NumPyro
-distribution. `on` names the paths that `fn` reads, as a string or a list of strings. Here the
-mass ratio is bounded below so that the secondary mass, $q\,m_1$, is at least 5:
+`ai.product(outer, kernel, combine=T)` is the law $p(x, y) = p(x)\,K(y\mid x)$: it draws $x$ from
+`outer`, then $y$ from the law the kernel gives at that $x$, and `combine(x, y)` assembles one
+value. The kernel is a conditional distribution whose input is the output of `outer`, or a
+function of one $x$ that returns one law. Here the mass ratio is bounded below so that the
+secondary mass, $q\,m_1$, is at least 5, and `combine=Masses` builds the masses from $m_1$ and
+$q$:
 
 ```{code-cell} python
-masses_above_5 = Masses.distribution(
-    m1=dist.Uniform(5.0, 100.0),
-    q=ai.conditional(lambda x: dist.Uniform(5.0 / x["m1"], 1.0), on="m1"),
-)
+masses_above_5 = ai.product(dist.Uniform(5.0, 100.0), lambda m1: dist.Uniform(5.0 / m1, 1.0),
+                            combine=Masses)
 m = masses_above_5.sample(key=3, N=10_000)
 float(jnp.min(m.q * m.m1))
 ```
@@ -455,155 +471,104 @@ empty region of small $q$ at small $m_1$:
 ai.corner_plot(m)
 ```
 
-The log density is the chain rule along the draw order, $\log p(m_1) + \log p(q\mid m_1)$.
-
-Paths are relative to the structured distribution that declares the field. A path that is not
-found there is looked up in the enclosing distributions, out to the outermost one. `masses_above_5`
-therefore keeps working when it is nested inside `Binary`, and a field of the spins can read
-`"masses.m1"`, which exists only once the spins sit beside the masses. Here heavier binaries have
-smaller primary spins:
+The log density is $\log p(m_1) + \log p(q\mid m_1)$. At $m_1 = 50$ the mass ratio is uniform on
+$[0.1, 1]$, so the density is the same as that of `mass_prior`:
 
 ```{code-cell} python
-mass_dependent_spins = Binary.distribution(
-    masses=masses_above_5,
-    spins=Spins.distribution(
-        chi1=ai.conditional(lambda x: dist.Beta(2.0, 2.0 + x["masses.m1"] / 10.0), on="masses.m1"),
-        chi2=dist.Beta(2.0, 5.0),
-    ),
+masses_above_5.logpdf(Masses(m1=50.0, q=0.5))
+```
+
+Products nest. Here heavier binaries have smaller primary spins: the kernel is a function of one
+`Masses` object that returns a structured distribution over the spins:
+
+```{code-cell} python
+mass_dependent_spins = ai.product(
+    masses_above_5,
+    lambda masses: Spins.distribution(chi1=dist.Beta(2.0, 2.0 + masses.m1 / 10.0),
+                                      chi2=dist.Beta(2.0, 5.0)),
+    combine=Binary,
 )
-mass_dependent_spins
+theta = mass_dependent_spins.sample(key=14, N=3000)
+ai.corner_plot(theta, fields=["masses.m1", "spins.chi1", "spins.chi2"])
 ```
 
-The display writes a conditional field as $p(\chi_1\mid m_1)$, with the symbols of the fields it
-reads. A path that names a field of the enclosing types but does not exist raises an error when the
-distribution is built:
+The density needs to split a value back into $(x, y)$. That is possible when `combine` is a
+parameter type with two fields, the first holding $x$ and the second $y$, as `Masses` and `Binary`
+are here. For any other `combine` the product can be sampled but has no density, and `logpdf`
+raises `NotImplementedError`. The density formula assumes that `combine` only puts the coordinates
+side by side; a combination that changes coordinates would also need a Jacobian, which the product
+does not add. When both factors have a transport, so does the product, with `unit_dim` the sum of
+theirs:
 
 ```{code-cell} python
-:tags: [raises-exception]
-
-Binary.distribution(
-    masses=mass_prior,
-    spins=Spins.distribution(
-        chi1=ai.conditional(lambda x: dist.Beta(2.0, x["masses.m2"]), on="masses.m2"),
-        chi2=0.0,
-    ),
-)
+masses_above_5.unit_dim, mass_dependent_spins.unit_dim
 ```
 
-A path that cannot be resolved yet, such as `"masses.m1"` in a distribution over `Spins` alone,
-raises when the distribution is first used.
+### Conditional products over a measure
 
-`ai.conditional` has the same meaning as `astroinfer.generative.conditional` (see
-[Population models](population-models.md#conditional-parameters)), but describes a field of a
-parameter type rather than a parameter of a generative leaf. `ai.product` and `ai.mixture` below
-likewise differ from their namesakes in `astroinfer.generative`.
-
-### Draw order
-
-`order` lists the random fields in the order they are drawn. By default it follows the fields
-depth first, with every field moved after the fields it reads:
+When `outer` is a discrete measure, `ai.product(outer, kernel, combine=T, rule=r)` discretizes
+the kernel's law at every point of the measure with the rule `r`, and returns the discrete measure
+of $\mu(dx)\,K(dy\mid x)$. Its integration axes are those of the outer measure followed by those of
+the rule. Here eight matched quadrature nodes per mass coordinate meet 16 Monte Carlo draws of the
+spins at each node:
 
 ```{code-cell} python
-mass_dependent_spins.order
+mass_nodes = ai.discretize(mass_prior, rule=ai.Quadrature(8, family="matched", axes=("m1_node", "q_node")))
+spin_kernel = lambda masses: Spins.distribution(chi1=dist.Beta(2.0, 2.0 + masses.m1 / 10.0),
+                                                chi2=dist.Beta(2.0, 5.0))
+nu = ai.product(mass_nodes, spin_kernel, combine=Binary, rule=ai.MonteCarlo(16), key=0)
+nu, nu.integrate(lambda b: b.spins.chi1)
 ```
 
-`with_order(paths)` returns a copy that draws in the given order, which must list every random
-field once. Each field must come after the fields named in its `on`:
+The measure has $8\times 8\times 16$ points, and the mean primary spin under it is 0.247.
+`share_over=` names outer axes along which the kernel's base random numbers are shared.
+[Integration](integration.md#numerical-products) covers numerical products in more detail.
+
+## Laws that depend on hyperparameters
+
+A population is a law over binaries for each set of hyperparameters. Write a function that builds
+the law for ONE set of hyperparameters, and wrap it with `ai.conditional`. Here the primary mass
+is a truncated normal whose mean and width are hyperparameters, and so are the spins:
 
 ```{code-cell} python
-reordered = mass_dependent_spins.with_order(["masses.m1", "spins.chi1", "spins.chi2", "masses.q"])
-reordered.order
-```
+def binary_population(L):
+    """Given ONE set of hyperparameters, return ONE distribution over binaries."""
+    masses = ai.product(dist.TruncatedNormal(L.mu_m, L.sigma_m, low=5.0, high=100.0),
+                        lambda m1: dist.Uniform(5.0 / m1, 1.0), combine=Masses)
+    chi = dist.TruncatedNormal(L.mu_chi, L.sigma_chi, low=0.0, high=1.0)
+    return Binary.distribution(masses=masses, spins=Spins.distribution(chi1=chi, chi2=chi))
 
-The key of each field depends on its position in the dataclass, not in the order, so a valid
-reordering gives the same draws for the same key:
-
-```{code-cell} python
-first, second = mass_dependent_spins.sample(key=4, N=3), reordered.sample(key=4, N=3)
-bool(jnp.all(first.spins.chi1 == second.spins.chi1))
-```
-
-An order in which a field comes before a field it reads raises an error. So do fields that read
-each other in a cycle:
-
-```{code-cell} python
-:tags: [raises-exception]
-
-mass_dependent_spins.with_order(["spins.chi1", "masses.m1", "masses.q", "spins.chi2"])
-```
-
-## Conditions
-
-A field may also be a function that returns a NumPyro distribution from the conditions. The
-conditions are declared with `.given(type)`, which returns a copy with that condition schema; the
-type takes any of the four forms above. Here a population of binaries has a truncated normal
-primary mass whose mean and width are hyperparameters:
-
-```{code-cell} python
-mass_model = Masses.distribution(
-    m1=lambda L: dist.TruncatedNormal(L.mu_m, L.sigma_m, low=5.0, high=100.0),
-    q=ai.conditional(lambda x, L: dist.Uniform(5.0 / x["m1"], 1.0), on="m1"),
-)
-population = Binary.distribution(
-    masses=mass_model,
-    spins=Spins.distribution(
-        chi1=lambda L: dist.TruncatedNormal(L.mu_chi, L.sigma_chi, low=0.0, high=1.0),
-        chi2=lambda L: dist.TruncatedNormal(L.mu_chi, L.sigma_chi, low=0.0, high=1.0),
-    ),
-).given(Hyper)
+population = ai.conditional(binary_population, input_type=Hyper, output_type=Binary)
 population
 ```
 
-`.given` passes the condition type down to nested structured distributions that have none of
-their own, here `mass_model` and the spins. Once it is set, every function field receives the
-conditions, and so does every conditional field, after `x`; the mass ratio above is written
-`lambda x, L: ...` for that reason.
-The conditions are not given as a keyword of `distribution`, because any keyword there could be
-a field name.
-
-The conditions follow the batching rules. Two values of $\mu_m$ give two batches of draws:
+The hyperparameters follow the batching rules. Two values of $\mu_m$ on a named axis give two
+batches of draws:
 
 ```{code-cell} python
-two_mass_scales = Hyper(mu_m=jnp.array([20.0, 60.0]), sigma_m=5.0, mu_chi=0.3, sigma_chi=0.1)
+two_mass_scales = Hyper(mu_m=ai.with_axes(jnp.array([20.0, 60.0]), ("hyper",)), sigma_m=5.0,
+                        mu_chi=0.3, sigma_chi=0.1)
 theta = population.sample(two_mass_scales, key=5, N=2000)
-ai.corner_plot([theta[0].masses, theta[1].masses], labels=["mu_m = 20", "mu_m = 60"])
+ai.corner_plot([theta.isel(hyper=0).masses, theta.isel(hyper=1).masses],
+               labels=["mu_m = 20", "mu_m = 60"])
 ```
 
-The primary masses of the two batches centre on 20 and 60. A dict is converted to `Hyper`
-and is one set of conditions:
+The primary masses of the two batches centre on 20 and 60. With one set of hyperparameters,
+`logpdf` of draws gives one value per draw:
 
 ```{code-cell} python
-Lambda = {"mu_m": 30.0, "sigma_m": 5.0, "mu_chi": 0.3, "sigma_chi": 0.1}
+Lambda = Hyper(mu_m=30.0, sigma_m=5.0, mu_chi=0.3, sigma_chi=0.1)
 population.logpdf(population.sample(Lambda, key=6, N=3), Lambda)
 ```
 
-With a mapping schema the functions receive the conditions as keywords, so their argument names
-must match:
-
-```{code-cell} python
-mass_population = Masses.distribution(
-    m1=lambda hyper: dist.TruncatedNormal(hyper.mu_m, hyper.sigma_m, low=5.0, high=100.0),
-    q=dist.Uniform(0.1, 1.0),
-).given({"hyper": Hyper})
-mass_population.sample(key=7, N=2, hyper=Lambda)
-```
-
-A structured distribution without `.given` takes the condition type of its first nested field or
-block that has one.
-
-### Conditional distributions as fields
-
-A nested field can hold any conditional distribution whose output is the field's type, such as an
-existing class or one whose density does not split field by field. It is drawn as one unit. Its
-conditions are taken from the conditions of the structured distribution: all of them for an equal
-single or tuple schema, or the names it needs from a mapping schema. It cannot read fields drawn
-before it; use a conditional field for that. Here a spin model written as a class, conditioned on
-the hyperparameters, takes the place of `Spins.distribution(...)`:
+A conditional distribution written as a class can be used inside such a function through
+`condition`. Here the spins come from a class conditioned on the hyperparameters, which takes the
+place of `Spins.distribution(...)`:
 
 ```{code-cell} python
 class SpinPopulation(ai.ConditionalDistribution):
-    data_type = Spins
-    parameter_type = Hyper
+    input_type = Hyper
+    output_type = Spins
 
     def law(self, hyper):
         return dist.TruncatedNormal(hyper.mu_chi, hyper.sigma_chi, low=0.0, high=1.0)
@@ -615,105 +580,42 @@ class SpinPopulation(ai.ConditionalDistribution):
     def logpdf_single(self, spins, hyper):
         return self.law(hyper).log_prob(spins.chi1) + self.law(hyper).log_prob(spins.chi2)
 
-with_block = Binary.distribution(masses=mass_model, spins=SpinPopulation()).given(Hyper)
-with_block.order
-```
+def with_spin_class(L):
+    masses = ai.product(dist.TruncatedNormal(L.mu_m, L.sigma_m, low=5.0, high=100.0),
+                        lambda m1: dist.Uniform(5.0 / m1, 1.0), combine=Masses)
+    return Binary.distribution(masses=masses, spins=SpinPopulation().condition(L))
 
-The block appears in `order` under the path of its field. Its density is the same as that of the
-field-by-field spins above, so the two populations agree:
-
-```{code-cell} python
+population_2 = ai.conditional(with_spin_class, input_type=Hyper, output_type=Binary)
 theta = population.sample(Lambda, key=8, N=4)
-with_block.logpdf(theta, Lambda) - population.logpdf(theta, Lambda)
+population_2.logpdf(theta, Lambda) - population.logpdf(theta, Lambda)
 ```
 
-The differences are zero up to rounding, of order $10^{-16}$.
+The differences are zero, because the two populations have the same density.
 
-## Products
+## Independent products
 
-`ai.product(a, b, ...)` is the independent product $p(x_a, x_b\mid c) = p_a(x_a\mid c)\,p_b(x_b\mid
-c)$. With positional components the output is a tuple; with keyword components it is a dict.
-Its conditions are the union of the components' conditions: mapping schemas merge by name and
-must agree on the type of a shared name, single and tuple schemas must be equal, and a component
-without conditions accepts any. Here the masses and spins of the population above form a product
-conditioned on `Hyper`. `mass_model` has no condition type of its own, so it is given one here:
+`ai.product(a, b, ...)` is the independent product $p(x_a, x_b) = p_a(x_a)\,p_b(x_b)$. With
+positional components the output is a tuple; with keyword components it is a dict:
 
 ```{code-cell} python
-masses_and_spins = ai.product(masses=mass_model.given(Hyper), spins=SpinPopulation())
-masses_and_spins
-```
-
-`sample` returns a dict, and `logpdf` takes one:
-
-```{code-cell} python
-draws = masses_and_spins.sample(Lambda, key=9, N=3)
-masses_and_spins.logpdf(draws, Lambda)
+masses_and_spins = ai.product(masses=mass_prior, spins=correlated_spins)
+draws = masses_and_spins.sample(key=9, N=3)
+draws.keys(), masses_and_spins.logpdf(draws)
 ```
 
 The output of a product is a tuple or a dict, not a `Binary`. When every component is over a
 field of one parameter type, as here, `Binary.distribution(masses=..., spins=...)` gives the same
-density with a `Binary` as its output.
+density with a `Binary` as its output. A conditional chain is not an independent product; write it
+as a [conditional product](#conditional-products).
 
-### Product measures
-
-`ai.product(outer, kernel, combine=T)` is the product $\nu(dx, dy) = \mu(dx)\,K(dy\mid x)$ of a
-measure $\mu$ and a kernel $K$ that may depend on the value drawn from $\mu$. `combine(x, y)`
-assembles one value of each into one object, usually of a parameter type with two fields. Here
-the spins depend on the primary mass:
-
-```{code-cell} python
-class SpinsGivenMass(ai.ConditionalDistribution):
-    data_type = Spins
-    parameter_type = Masses
-
-    def law(self, masses):
-        return dist.Beta(2.0, 2.0 + masses.m1 / 10.0)
-
-    def sample_single(self, masses, key):
-        key1, key2 = jax.random.split(key)
-        return Spins(chi1=self.law(masses).sample(key1), chi2=self.law(masses).sample(key2))
-
-    def logpdf_single(self, spins, masses):
-        return self.law(masses).log_prob(spins.chi1) + self.law(masses).log_prob(spins.chi2)
-
-binaries = ai.product(mass_prior, SpinsGivenMass(), combine=Binary)
-binaries
-```
-
-The result is a `ProductMeasure` whose output is a `Binary`: the display shows its density as
-the product of the two factors and lists each factor as a section. Its draws are binaries, and
-the spins fall with the primary mass:
-
-```{code-cell} python
-theta = binaries.sample(key=14, N=3000)
-ai.corner_plot(theta, fields=["masses.m1", "spins.chi1", "spins.chi2"])
-```
-
-Its log density is $\log\mu(x) + \log K(y\mid x)$, so these differences are zero:
-
-```{code-cell} python
-binaries.logpdf(theta[:3]) - mass_prior.logpdf(theta[:3].masses) - SpinsGivenMass().logpdf(theta[:3].spins, theta[:3].masses)
-```
- The product keeps its two factors;
-nothing is discretized.
-
-The kernel may be a distribution that does not depend on $x$, a conditional distribution that
-takes $x$ as its condition, or a function of one $x$ that returns one distribution. A kernel with
-a mapping of conditions receives $x$ under the name whose type is the outer measure's output type,
-or under the name given by `on=`; its other conditions become conditions of the product. NumPyro
-distributions can be used as either factor.
-
-The density needs `split`, the inverse of `combine`, which gives back $(x, y)$ from a combined
-value. It is derived when `combine` is a parameter type with two fields. For any other `combine`,
-pass `split=`; without it the product can be sampled but has no density. The density formula
-assumes that `combine` only puts the coordinates side by side. A combination that changes
-coordinates would also need a Jacobian, which the product does not add.
+`ai.product`, `ai.mixture` and `ai.conditional` have namesakes in `astroinfer.generative` (see
+[Population models](population-models.md)), which work on named scalar variables rather than on
+parameter types.
 
 ## Mixtures
 
-`ai.mixture(components, weights=w)` is the mixture $p(x\mid c) = \sum_k w_k\,p_k(x\mid c)$ of
-distributions over one output type. Here 70% of binaries have small spins and 30% have large
-ones:
+`ai.mixture(components, weights=w)` is the mixture $p(x) = \sum_k w_k\,p_k(x)$ of distributions
+over one output type. Here 70% of binaries have small spins and 30% have large ones:
 
 ```{code-cell} python
 small = Spins.distribution(chi1=dist.Beta(2.0, 8.0), chi2=dist.Beta(2.0, 8.0))
@@ -722,18 +624,19 @@ spin_mixture = ai.mixture([small, large], weights=jnp.array([0.7, 0.3]))
 spin_mixture
 ```
 
-The weights are checked to be finite, nonnegative and to sum to one within $10^{-6}$. The log
-density marginalizes over the component with `logsumexp`, so it is differentiable with respect to
-the weights. `logits=` instead of `weights=` gives unnormalized log weights, which are passed
-through a softmax:
+The weights must be finite and nonnegative, and are normalized to sum to one. The log density
+marginalizes over the component with `logsumexp`, so it is differentiable with respect to the
+weights. `logits=` instead of `weights=` gives unnormalized log weights:
 
 ```{code-cell} python
 s0 = Spins(chi1=0.2, chi2=0.9)
 same = ai.mixture([small, large], logits=jnp.log(jnp.array([0.7, 0.3])) + 1.0)
-spin_mixture.logpdf(s0), same.logpdf(s0)
+unnormalized = ai.mixture([small, large], weights=jnp.array([7.0, 3.0]))
+spin_mixture.logpdf(s0), same.logpdf(s0), unnormalized.logpdf(s0)
 ```
 
-Both give $-7.162$, since a constant added to every logit does not change the weights.
+All three give $-7.162$, since neither a constant added to every logit nor a common factor of the
+weights changes the normalized weights.
 
 A draw picks one component for the whole object, so both spins of a binary come from the same
 component:
@@ -743,46 +646,39 @@ s = spin_mixture.sample(key=10, N=20_000)
 float(jnp.mean(s.chi1 > 0.5)), float(jnp.corrcoef(s.chi1, s.chi2)[0, 1])
 ```
 
-About 30% of primary spins are above 0.5, and the two spins have a correlation coefficient of
-0.84, although each component draws them independently. The corner plot shows the two
-components as two clumps, with no draws mixing a small and a large spin:
+About 31% of primary spins are above 0.5, and the two spins have a correlation coefficient of
+0.84, although each component draws them independently. The corner plot shows the two components
+as two clumps, with no draws mixing a small and a large spin:
 
 ```{code-cell} python
 ai.corner_plot(s)
 ```
- A product of two mixtures would instead
-pick a component for each factor separately and lose this correlation. Every component of a list
-is sampled for every object, so a draw from a mixture of $K$ listed components costs $K$ draws.
 
-The components must have the same output type and draw objects with the same leaf shapes.
-The support of the mixture at each path is the support of its components, here the unit interval
-of the beta distributions. When the components' supports are different intervals, the mixture
-uses the smallest interval that contains them all; pass `support=` to `ai.mixture` to set
-another, or when the supports are not intervals of the real line.
+A product of two mixtures would instead pick a component for each factor separately and lose
+this correlation. The components must have the same output type and draw objects with the same
+leaf shapes.
 
-### Weights that depend on the conditions
+### Weights that depend on an input
 
-`weights` (or `logits`) may be a function of the conditions. Its argument names become conditions
-of the mixture, in addition to those of the components. Here the fraction of binaries with large
-spins rises with the primary mass, with a steepness `alpha`:
+`weights` (or `logits`) may be a function of ONE input, declared with `input_type=`. The mixture
+is then a conditional distribution of that input. Here the fraction of binaries with large spins
+rises with the primary mass, with a steepness `alpha`; a function of `alpha` builds the mixture:
 
 ```{code-cell} python
-def large_spin_fraction(masses, alpha):
-    w = jax.nn.sigmoid(alpha * (masses.m1 - 40.0))
-    return jnp.stack([1.0 - w, w])
+def spins_by_mass(alpha):
+    def weights(masses):
+        w = jax.nn.sigmoid(alpha * (masses.m1 - 40.0))
+        return jnp.stack([1.0 - w, w])
+    return ai.mixture([small, large], weights=weights, input_type=Masses)
 
-spins_by_mass = ai.mixture([small, large], weights=large_spin_fraction)
-spins_by_mass
+spins_by_mass(0.5)
 ```
 
-The components have no conditions, so the mixture is conditioned on `masses` and `alpha`, the
-arguments of the weight function. These names are untyped, so by the batching rules a `Masses`
-object is batched and the number `alpha` reaches every object whole. Spins drawn for 5000 binaries
-from the mass prior follow their masses:
+Spins drawn for 5000 binaries from the mass prior follow their masses:
 
 ```{code-cell} python
 m = mass_prior.sample(key=11, N=5000)
-s = spins_by_mass.sample(key=12, masses=m, alpha=0.5)
+s = spins_by_mass(0.5).sample(m, key=12)
 float(s.chi1[m.m1 < 30].mean()), float(s.chi1[m.m1 > 50].mean())
 ```
 
@@ -792,20 +688,19 @@ spins into one `Binary` shows the switch:
 ```{code-cell} python
 ai.corner_plot(Binary(masses=m, spins=s), fields=["masses.m1", "spins.chi1"])
 ```
- The joint density of the
-masses and spins is the sum of the two log densities, and its gradient with respect to `alpha` is
-finite:
+
+The joint log density of the masses and spins is the sum of the two log densities, and its
+gradient with respect to `alpha` is finite:
 
 ```{code-cell} python
 def log_joint(alpha):
-    return jnp.sum(mass_prior.logpdf(m) + spins_by_mass.logpdf(s, masses=m, alpha=alpha))
+    return jnp.sum(mass_prior.logpdf(m) + spins_by_mass(alpha).logpdf(s, m))
 
 jax.grad(log_joint)(0.5)
 ```
 
-Pass `parameter_type=` to give the conditions types, for example
-`parameter_type={"masses": Masses, "alpha": float}`, so that a dict of masses is converted to
-`Masses`. It must name every condition of the components.
+The components may themselves be conditional distributions with the same input type; they are
+conditioned on the same input as the weights.
 
 ### Batches of components
 
@@ -814,12 +709,10 @@ Components of one kind can be given as one distribution batched along a named ax
 it has. Here `ai.map` makes three beta spin distributions from three shape parameters:
 
 ```{code-cell} python
-from dataclasses import dataclass
-
 @dataclass(eq=False)
 class BetaSpins(ai.Distribution):
-    a: jax.Array = None
-    data_type = Spins
+    a: jax.Array
+    output_type = Spins
 
     def sample_single(self, key):
         key1, key2 = jax.random.split(key)
@@ -830,33 +723,33 @@ class BetaSpins(ai.Distribution):
         law = dist.Beta(self.a, 10.0 - self.a)
         return law.log_prob(spins.chi1) + law.log_prob(spins.chi2)
 
-shapes = ai.NamedArray(jnp.array([2.0, 5.0, 8.0]), axes=("component",))
+shapes = ai.with_axes(jnp.array([2.0, 5.0, 8.0]), ("component",))
 components = ai.map(lambda a: BetaSpins(a=a), shapes)
 three = ai.mixture(components, weights=jnp.array([0.5, 0.3, 0.2]))
 three
 ```
 
-The display lists the three components along `component` and their weights. Draws from the
-mixture next to draws from each component show the mixture as the weighted sum of the three:
+Draws from the mixture next to draws from each component show the mixture as the weighted sum of
+the three:
 
 ```{code-cell} python
-component_draws = components.sample(key=16, N=3000, axis="draw")
+component_draws = components.sample(key=16, N=3000)
 ai.corner_plot([three.sample(key=15, N=6000)] + [component_draws.isel(component=k) for k in range(3)],
                labels=["mixture", "a = 2", "a = 5", "a = 8"])
 ```
 
-A draw selects one component and samples only that one. `axis=` names a component axis other
-than `component`.
+`axis=` names a component axis other than `component`.
 
 The weights may be a `NamedArray` with the component axis. Any other axes of the weights or the
-components become axes of the mixture. This describes, for example, one fitted mixture per event:
+components become batch axes of the mixture. This describes, for example, one fitted mixture per
+event:
 
 ```{code-cell} python
-per_event = ai.map(lambda a: BetaSpins(a=a), ai.NamedArray(
-    jnp.array([[2.0, 5.0, 8.0], [3.0, 4.0, 6.0]]), axes=("event", "component")))
-w = ai.NamedArray(jnp.array([[0.5, 0.3, 0.2], [0.1, 0.1, 0.8]]), axes=("event", "component"))
+per_event = ai.map(lambda a: BetaSpins(a=a), ai.with_axes(
+    jnp.array([[2.0, 5.0, 8.0], [3.0, 4.0, 6.0]]), ("event", "component")))
+w = ai.with_axes(jnp.array([[0.5, 0.3, 0.2], [0.1, 0.1, 0.8]]), ("event", "component"))
 event_mixtures = ai.mixture(per_event, weights=w)
-event_mixtures
+event_mixtures.batch_axes
 ```
 
 The weights and components carry the `event` axis, so the mixture does too: one mixture per
@@ -867,69 +760,34 @@ s = Spins(chi1=jnp.array([0.2, 0.6]), chi2=jnp.array([0.3, 0.5]), batch_axes=("e
 event_mixtures.logpdf(s)
 ```
 
-The result is a `NamedArray` with one value per event. `ai.stack` of separately built mixtures with the same number of components gives the
-same object. A function given as `weights` returns the weights for one object. Its result may be a
-`NamedArray` with the component axis, which is how a weight such as a responsibility, computed
-from a node, selects among the components.
+The result is a `NamedArray` with one value per event. Weights and components may depend on
+different axes; the components are not copied along the axes of the weights to store them.
 
-## Capabilities
+## Missing operations
 
 A distribution supports up to three computations: drawing a sample (`sample_single`), evaluating
 a log density (`logpdf_single`) and mapping a point of the unit hypercube to a value
-(`from_unit_single`, a *transport*, with `unit_dim` uniform coordinates per value). Write the
-methods your distribution has; a sampler without a density is a valid distribution.
-`capabilities` lists what a distribution supports:
+(`from_unit_single`, a transport with `unit_dim` uniform coordinates per value). `unit_dim` is
+`None` when a law has no transport. A NumPyro distribution has a transport when NumPyro gives its
+inverse CDF, a multivariate normal has one too, and so do scalar laws with finite bounds. A
+structured distribution or a conditional product has one when all its parts do. `CorrelatedSpins`
+has none, because it does not define `from_unit_single`:
 
 ```{code-cell} python
-binaries.capabilities, three.capabilities, ai.as_distribution(dist.Normal(0.0, 1.0)).capabilities
+mass_prior.unit_dim, correlated_spins.unit_dim, spin_mixture.unit_dim
 ```
 
-The capabilities of a composition follow from its parts. A product has those its two factors
-share, and a density only with `split`. A mixture can be sampled and evaluated when its components
-can, but it never has a transport, because the choice of component is a discontinuous function of
-the uniform coordinates. A NumPyro distribution has a transport when NumPyro gives its inverse
-CDF, and a multivariate normal has one too. `from_unit(u)` applies the transport to points with a
-trailing axis of length `unit_dim`.
-
-An operation that needs a capability some part lacks raises `ai.CapabilityError`, with the path
-from the outermost object to the part to blame:
+A mixture never has a transport, because the choice of component is a discontinuous function of
+the uniform coordinates. Rules that need a transport, such as `ai.Sobol`, split a mixture into
+its components instead (see [Integration](integration.md)). An operation that needs a missing
+capability raises `NotImplementedError` with the class and the operation (`ai.CapabilityError` is
+another name for it):
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-ai.product(dist.Uniform(5.0, 100.0), three, combine=lambda m1, spins: spins).from_unit(jnp.full(3, 0.5))
+spin_mixture.from_unit(jnp.full(4, 0.5))
 ```
-
-Subclass `ai.Distribution` instead of `ai.ConditionalDistribution` for a distribution with no
-conditions, as `BetaSpins` does.
-
-## Graphs
-
-`graph()` draws a distribution as a directed acyclic graph. It reads the definition of the
-distribution and runs nothing. For a structured distribution, each field is a node, grouped by
-nested type; a conditional field has an edge from every field in its `on` list, a field written
-as a function of the conditions has an edge from the condition node, and a fixed field is drawn
-dashed with its value:
-
-```{code-cell} python
-mass_dependent_spins.graph()
-```
-
-```{code-cell} python
-population.graph()
-```
-
-A mixture shows its weights, its components and the conditions the weights read:
-
-```{code-cell} python
-spins_by_mass.graph()
-```
-
-Other distributions show their conditions pointing to their output, $\theta\to d$ for a
-measurement process. A graph has `nodes`, `edges` and `groups` attributes, `to_svg()` returns
-the drawing as a string, and `to_dot()` returns graphviz DOT source; `to_graphviz()` needs the
-graphviz package. Labels are drawn as plain text, so LaTeX in a label is shown with Unicode
-symbols and subscripts.
 
 ## Products of densities over the same object
 
@@ -947,7 +805,9 @@ def log_combined(m):
 log_combined(Masses(m1=jnp.array([20.0, 35.0, 120.0]), q=0.7))
 ```
 
-The third value is $-\infty$ because 120 is outside the uniform prior. The sum leaves out the
+The third value, $-150.7$, is finite although 120 is outside the uniform prior: NumPyro's
+`Uniform` does not check its bounds when it evaluates a log density, so a value outside the
+support has to be excluded by the model or by the support of the field. The sum leaves out the
 normalizing constant $\int p_a(x)\,p_b(x)\,dx$. That is harmless only when the constant does not
 depend on anything being inferred; when $p_a$ or $p_b$ depends on hyperparameters, so does the
 constant, and the sum is then not the log density of the product.

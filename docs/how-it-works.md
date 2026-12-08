@@ -65,7 +65,7 @@ class Camera(MeasurementProcess):
 
 camera = Camera()
 src = Source(x=0.2, flux=3.0)
-sources = Source(x=jnp.array([-0.5, 0.0, 0.5]), flux=2.0)
+sources = Source(x=ai.with_axes(jnp.array([-0.5, 0.0, 0.5]), ("source",)), flux=2.0)
 ```
 
 ## Parameter objects are pytrees
@@ -93,12 +93,24 @@ The same mechanism lets `jax.tree_util.tree_map` apply a function to every field
 jax.tree_util.tree_map(lambda value: 10 * value, src)
 ```
 
-## Batching is repeated `vmap`
+## Batching is repeated `vmap` over named axes
 
-`sample_single` and `logpdf_single` are written for one object. `sample` and `logpdf` first
-broadcast their inputs to a common batch shape, then wrap the single-object method in
-`jax.vmap` once for each batch axis. Inside the method, every field therefore has the shape of
-a single object. You can see this by printing a shape inside `logpdf_single`:
+`sample_single` and `logpdf_single` are written for one object. Every external batch dimension
+of a parameter object, a law or a measure has a name. A dimension you name yourself with
+`ai.with_axes` keeps that name, and one you leave unnamed gets a positional name, `__batch0` for
+the last batch dimension, `__batch1` for the one before it, and so on (the displays show them as
+`#0`, `#1`):
+
+```{code-cell} python
+Source(x=jnp.array([-0.5, 0.0, 0.5]), flux=2.0).batch_axes
+```
+
+`sample` and `logpdf` collect the named axes of all their arguments. Axes with the same name pair
+element by element, and axes with different names form every combination. They then wrap the
+single-object method in `jax.vmap` once for each axis, one axis at a time. Inside the method,
+every field therefore has the shape of a single object. You can see this by printing a shape
+inside `logpdf_single`, here with three sources along a `source` axis and two simulated
+exposures of one source along an `exposure` axis:
 
 ```{code-cell} python
 @dataclass
@@ -108,22 +120,25 @@ class LoudCamera(Camera):
         return super().logpdf_single(d, theta)
 
 loud = LoudCamera()
-d = loud.sample(src, key=0)
-loud.logpdf(d, sources.reshape_batch((3, 1)).broadcast((3, 2))).shape
+d = loud.sample(src, key=0, N=2, axis="exposure")
+loud.logpdf(d, sources)
 ```
 
-The batch had shape `(3, 2)`, but the method saw a scalar, and it ran once rather than six
-times. `vmap` traces the function once with abstract values and turns the result into a
-vectorised computation.
+The result has the axes `exposure` and `source`, with shape `(2, 3)`, but the method saw a
+scalar, and it ran once rather than six times. `vmap` traces the function once with abstract
+values and turns the result into a vectorised computation.
 
-`@batched_method` uses the same mechanism for methods of parameter types: it wraps the method in
-one `vmap` per batch axis of `self`, and passes the other arguments unchanged to every element.
+`ai.map(fn, *args)` exposes the same mechanism for any function written for one object, and
+`@batched_method` uses it for methods of parameter types: it maps the method over the named axes
+of `self` and passes the other arguments unchanged to every element. A plain array passed to
+`ai.map` has no named axes, so every call receives all of it.
 
 ## Random keys
 
 JAX random functions are deterministic functions of a *key*. `sample` turns its key into one
-independent key per batch element with `jax.random.split`, so each source gets its own noise
-and the result does not depend on how the work is scheduled. An integer `key=` is converted
+independent key per element of the batch with `jax.random.split`, arranged along the same named
+axes, so each source gets its own noise and the result does not depend on how the work is
+scheduled. An integer `key=` is converted
 with `jax.random.key`, so the same integer always gives the same draws:
 
 ```{code-cell} python
@@ -226,7 +241,7 @@ It then adds columns to the draws: the log prior of each field, evaluated with t
 distributions you passed, their sum as the `prior` density, and any derived parameters.
 
 ```{code-cell} python
-posterior = camera.PE(d, {"x": dist.Uniform(-1.0, 1.0), "flux": dist.Uniform(0.0, 10.0)},
+posterior = camera.PE(d.isel(exposure=0), {"x": dist.Uniform(-1.0, 1.0), "flux": dist.Uniform(0.0, 10.0)},
                       seed=0, num_warmup=300, num_samples=1000, summary=False)
 float(posterior["prior"].iloc[0]), 0.5 * 0.1
 ```

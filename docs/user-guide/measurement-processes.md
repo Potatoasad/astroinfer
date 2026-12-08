@@ -56,7 +56,7 @@ Subclass `MeasurementProcess` and fill in these members:
 | `data_type` | yes | the parameter type of $d$ |
 | `sample_single(self, theta, key)` | yes | one draw $d\sim \mathcal{L}(\cdot\mid\theta)$ for a single $\theta$, using the JAX random key `key` |
 | `logpdf_single(self, d, theta)` | yes | the scalar $\log \mathcal{L}(d\mid\theta)$ for a single $d$ and $\theta$ |
-| `derived_parameters(self, theta)` | no | extra quantities computed from $\theta$, added to the output of `PE` |
+| `derived_parameters_single(self, theta)` | no | a dict of extra quantities computed from a single $\theta$, added to the output of `PE` |
 | `display_name` | no | title of the notebook display (default: the class name) |
 | `_display_equations(self)` | no | LaTeX lines shown under *Model* in the display |
 | `_display_config(self)` | no | `{label: value}` shown under *Configuration* (default: the dataclass fields) |
@@ -85,8 +85,8 @@ class Camera(MeasurementProcess):
         return (norm.logpdf(d.x_hat, theta.x, self.sigma_x)
                 + norm.logpdf(d.flux_hat, theta.flux, self.sigma_flux))
 
-    def derived_parameters(self, theta):
-        return {"magnitude": -2.5 * np.log10(theta["flux"])}
+    def derived_parameters_single(self, theta):
+        return {"magnitude": -2.5 * jnp.log10(theta.flux)}
 
     def _display_equations(self):
         return [r"\hat x \sim \mathcal{N}(x, \sigma_x^2)",
@@ -105,11 +105,12 @@ available methods.
 camera.parameter_names
 ```
 
-`MeasurementProcess` is a subclass of `ConditionalDistribution`, the base class of every
-distribution over parameter types in astroinfer, with $d$ as the output and $\theta$ as the
-condition. Batching, keys, `.condition` and the display come from that class, and
-`MeasurementProcess` adds parameter estimation, population inference and posterior predictive
-draws. [Distributions over parameter types](distributions.md) describes the base class.
+`MeasurementProcess` is a subclass of `ai.ConditionalDistribution`, the core class of a law
+given ONE structured input, with $d$ as the output and $\theta$ as the input (`parameter_type`
+is its `input_type` and `data_type` its `output_type`). Batching over named axes, keys and
+`.condition` come from that class, and `MeasurementProcess` adds parameter estimation,
+population inference and posterior predictive draws.
+[Distributions over parameter types](distributions.md) describes the base class.
 
 ## Simulating data
 
@@ -123,13 +124,14 @@ d = camera.sample(src, key=0)
 d
 ```
 
-The batch shape of the result is the batch shape of `theta`. `N=` adds a trailing batch axis of
-`N` independent draws for each element:
+The batch axes of the result are the batch axes of `theta`. `N=` adds a batch axis of `N`
+independent draws for each element after them, named `draw` unless you pass `axis=`:
 
 ```{code-cell} python
 (camera.sample(sources, key=1).batch_shape,
  camera.sample(src, key=1, N=4).batch_shape,
- camera.sample(sources, key=1, N=4).batch_shape)
+ camera.sample(sources, key=1, N=4).batch_shape,
+ camera.sample(sources, key=1, N=4, axis="exposure").batch_axes)
 ```
 
 `theta` may also be a dict or a DataFrame with one column per field:
@@ -155,23 +157,24 @@ float(camera.sample(src, key=7).x_hat), float(camera.sample(src, key=7).x_hat), 
 
 ## Evaluating the likelihood
 
-`logpdf(d, theta)` returns $\log \mathcal{L}(d\mid\theta)$. The batch shapes of `d` and `theta` broadcast
-against each other (with the rule for unequal numbers of batch axes described below), so one
-measurement against three sources gives three values:
+`logpdf(d, theta)` returns $\log \mathcal{L}(d\mid\theta)$. The batch axes of `d` and `theta`
+are aligned by name, so one measurement against three sources gives three values:
 
 ```{code-cell} python
 camera.logpdf(d, src), camera.logpdf(d, sources)
 ```
 
-With equal batch shapes, element $i$ of `d` is paired with element $i$ of `theta`:
+`sources` was made without axis names, so its batch axis has the positional name `__batch0`
+(shown as `#0`), and data simulated from it carry the same axis. Axes with the same name pair
+element by element, so element $i$ of `d` is evaluated against element $i$ of `theta`:
 
 ```{code-cell} python
 three_measurements = camera.sample(sources, key=2)
 camera.logpdf(three_measurements, sources)
 ```
 
-When `d` has more batch axes than `theta`, the axes of `theta` line up with the leading axes of
-`d`. Data drawn with `N=` can therefore be evaluated against the parameters they were drawn from:
+Data drawn with `N=` keep the axes of `theta` and add a `draw` axis, so they can be evaluated
+against the parameters they were drawn from:
 
 ```{code-cell} python
 camera.logpdf(camera.sample(sources, key=4, N=5), sources).shape
@@ -179,22 +182,26 @@ camera.logpdf(camera.sample(sources, key=4, N=5), sources).shape
 
 Row $i$ of the `(3, 5)` result holds the five draws for source $i$.
 
-With `outer=True`, every element of `theta` is evaluated against every element of `d`. The axes
-of `theta` come first in the result:
+Axes with different names form every combination. To evaluate every measurement against every
+source, give the two batches different names with `ai.with_axes`:
 
 ```{code-cell} python
-two_measurements = camera.sample(sources[:2], key=3)
-camera.logpdf(two_measurements, sources, outer=True).shape
+two_measurements = ai.with_axes(camera.sample(sources[:2], key=3), ("measurement",))
+named_sources = ai.with_axes(sources, ("source",))
+camera.logpdf(two_measurements, named_sources)
 ```
+
+The result has one axis per name, in the order they first appear among the arguments. Two
+unrelated batches made without names both get `__batch0` and pair element by element whenever
+their sizes agree, so name independent batches before you combine them.
 
 `d` and `theta` may also be dicts or DataFrames.
 
 ## Derived parameters
 
-`derived_parameters(theta)` receives a dict of NumPy arrays, one per field, and returns a dict of
-extra quantities. It is applied to tables of draws, so write it with array operations rather
-than methods of the parameter type. `with_derived(table)` adds the derived columns to any table
-that has the parameter columns:
+`derived_parameters_single(theta)` receives a single $\theta$ and returns a dict of extra
+quantities. The batched `derived_parameters(theta)` maps it over the batch axes of `theta`, and
+`with_derived(table)` adds the derived columns to any table that has the parameter columns:
 
 ```{code-cell} python
 camera.with_derived(pd.DataFrame({"x": [0.0, 0.1], "flux": [1.0, 10.0]}))
@@ -401,11 +408,12 @@ posterior.to_dataframe().columns.tolist()
 `ai.PosteriorData.from_dataframe(table, parameter_type)` turns a table into a `PosteriorData`.
 Columns named after fields go to `theta`. `prior`, `log_prior[...]`, `log_likelihood` and a few
 other recognised names go to `sample_stats`, and every other column goes to `extras`. This also
-works for draws from another sampler:
+works for draws from another sampler. A table has one draw axis, so the round trip gives back
+the stacked posterior:
 
 ```{code-cell} python
 round_trip = ai.PosteriorData.from_dataframe(posterior.to_dataframe(), Source)
-round_trip.content_hash() == posterior.content_hash()
+round_trip.sizes, round_trip.content_hash() == posterior.stack_samples().content_hash()
 ```
 
 `metadata=` and `observed_data=` can be passed to `from_dataframe` as keyword arguments.

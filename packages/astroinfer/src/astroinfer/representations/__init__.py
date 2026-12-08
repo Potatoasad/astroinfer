@@ -10,6 +10,8 @@ from .base import (
     Fitter,
     LoadContext,
     config_hash,
+    measure_info,
+    pad_discrete_measures,
     stack_products,
 )
 from .raw import RawFit, RawSamples
@@ -32,6 +34,8 @@ __all__ = [
     "available_kinds",
     "config_hash",
     "get_fitter_class",
+    "measure_info",
+    "pad_discrete_measures",
     "register",
     "stack_products",
 ]

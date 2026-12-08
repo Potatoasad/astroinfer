@@ -14,6 +14,7 @@ from ..physics import (
     RedshiftToLuminosityDistance,
     chirp_mass_from_mass_ratio,
     effective_spins,
+    field,
     symmetric_mass_ratio,
 )
 from .snr import ToyOptimalSNR
@@ -121,22 +122,23 @@ class GWMockCatMeasurement(MeasurementProcess):
     # ========================================================
 
     def detector_frame(self, theta):
-        z = theta["redshift"]
-        return {"mass_2_source": theta["mass_ratio"] * theta["mass_1_source"],
-                "chirp_mass_det": chirp_mass_from_mass_ratio(theta["mass_1_source"], theta["mass_ratio"]) * (1 + z),
+        z, m1, q = field(theta, "redshift"), field(theta, "mass_1_source"), field(theta, "mass_ratio")
+        return {"mass_2_source": q * m1,
+                "chirp_mass_det": chirp_mass_from_mass_ratio(m1, q) * (1 + z),
                 "luminosity_distance": self.cosmology.luminosity_distance(z)}
 
     def true_snr(self, theta):
         frame = self.detector_frame(theta)
-        return self.snr_model({"mass_ratio": theta["mass_ratio"], **frame}) * theta["projection_factor"]
+        return (self.snr_model({"mass_ratio": field(theta, "mass_ratio"), **frame})
+                * field(theta, "projection_factor"))
 
     def true_values(self, theta) -> dict:
         """theta -> the noise-free data (excluding the SNR's own noise)."""
         chi_eff, chi_p = effective_spins(theta)
         return {"snr": self.true_snr(theta),
                 "log_chirp_mass_det": jnp.log(self.detector_frame(theta)["chirp_mass_det"]),
-                "symmetric_mass_ratio": symmetric_mass_ratio(theta["mass_ratio"]),
-                "projection_factor_obs": theta["projection_factor"],
+                "symmetric_mass_ratio": symmetric_mass_ratio(field(theta, "mass_ratio")),
+                "projection_factor_obs": field(theta, "projection_factor"),
                 "chi_eff": chi_eff,
                 "chi_p": chi_p}
 

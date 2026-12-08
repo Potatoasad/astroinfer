@@ -16,6 +16,7 @@ resolution-markers = [
 [manifest]
 members = [
     "astroinfer",
+    "astroinfer-core",
     "astroinfer-gw",
     "astroinfer-tgmm",
     "astroinfer-workspace",
@@ -128,6 +129,7 @@ name = "astroinfer"
 version = "0.1.0"
 source = { editable = "packages/astroinfer" }
 dependencies = [
+    { name = "astroinfer-core" },
     { name = "gravpop" },
     { name = "h5py" },
     { name = "jax" },
@@ -152,6 +154,7 @@ tgmm = [
 
 [package.metadata]
 requires-dist = [
+    { name = "astroinfer-core", editable = "packages/astroinfer-core" },
     { name = "astroinfer-gw", marker = "extra == 'gw'", editable = "packages/astroinfer-gw" },
     { name = "astroinfer-tgmm", marker = "extra == 'tgmm'", editable = "packages/astroinfer-tgmm" },
     { name = "gravpop", git = "https://git.ligo.org/asad.hussain/gravpop?rev=simplify-composite" },
@@ -164,6 +167,25 @@ requires-dist = [
     { name = "pandas", specifier = ">=3.1.1" },
 ]
 provides-extras = ["marimo", "plot", "tgmm", "gw"]
+
+[[package]]
+name = "astroinfer-core"
+version = "0.1.0"
+source = { editable = "packages/astroinfer-core" }
+dependencies = [
+    { name = "jax" },
+    { name = "numpy" },
+    { name = "numpyro" },
+    { name = "scipy" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "jax", specifier = ">=0.12.0.1" },
+    { name = "numpy", specifier = ">=2.5.4" },
+    { name = "numpyro" },
+    { name = "scipy" },
+]
 
 [[package]]
 name = "astroinfer-gw"

@@ -1,15 +1,30 @@
 """One event's TGMM fit: the astroinfer ``Fit`` for the ``tgmm`` kind."""
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+import jax.numpy as jnp
 import numpy as np
+from astroinfer import DiscreteMeasure, NamedArray
 from astroinfer.display import html_table, kv_table, section
 from astroinfer.io import read_json, write_json
 from astroinfer.representations import BaseFit, LoadContext, stack_products
 
 from ._tgm import tgm
 from .config import TGMMConfig
+from .truncated import TruncatedGaussian
+
+
+class TGMMNode(NamedTuple):
+    """One point of a TGMM event measure (see ``TGMMFit.measure_single``).
+
+    ``sampled`` is the value of the sampled columns at this point (a typed
+    value), ``analytic`` the point's component as a ``TruncatedGaussian``
+    over the analytic columns. Either is None when there are no such columns.
+    """
+
+    sampled: Any
+    analytic: Any
 
 
 def pad_components(product: Mapping[str, Any], K: int) -> dict[str, np.ndarray]:
@@ -149,6 +164,176 @@ class TGMMFit(BaseFit):
     def sample(self, N: int = 1000, seed: int | None = None):
         """``N`` draws from the fit in the original columns (a DataFrame)."""
         return self.gmm.sample(N, seed=seed)
+
+    # ========================================================
+    # Mathematical export
+    # ========================================================
+
+    targets = ("posterior", "likelihood")
+
+    def measure_single(self, source=None, *, target, N=None, seed=0, analytic_columns=None,
+                       sampled_columns=None, sampled_type=None, analytic_type=None, axis="pe_node",
+                       component_axis="component", evidence=False):
+        r"""
+        ONE event's fit as a ``DiscreteMeasure`` over ``component_axis`` and,
+        with sampled columns, ``axis``. Its points are ``TGMMNode`` values.
+
+        The fit approximates the posterior as
+
+        .. math::
+
+            p(a, s \mid d) \approx \sum_k w_k\, \mathcal{N}_{[l,u]}(a \mid m_k, \sigma_k)\,
+            \frac{1}{N} \sum_i \delta(s - s_{ki}),
+
+        with ``a`` the analytic columns (each component a ``TruncatedGaussian``
+        with independent coordinates) and ``s`` the sampled columns
+        (``N`` posterior draws assigned to component ``k``). A point ``(k, i)``
+        carries ``sampled = s_{ki}`` and ``analytic`` = component ``k``, so the
+        integrand does the integral over ``a``, usually with ``log_overlap``:
+
+            log_integrate(lambda node: log_p(node.sampled)
+                          + log_overlap(node.analytic, law(node.sampled), rule=...), over=mu)
+
+        ``"posterior"`` weights the points by ``w_k / N``. ``"likelihood"``
+        divides by the PE prior once, ``w_k / (N π(a, s_{ki}))``, which needs
+        a PE prior that is constant in the analytic columns (checked on the
+        posterior draws). As for the raw representation, the normalization
+        is relative unless ``evidence=True``.
+
+        The columns and ``N`` default to the fit's config. Every fitted
+        column must be analytic or sampled. Analytic columns
+        need their own covariance blocks (``cov="diag"``, or a
+        ``block_structure`` label to themselves) and no transformation or
+        quantile map, so that the kernels live in the posterior's
+        coordinates. ``sampled_type`` is the parameter type of the sampled
+        columns (by default the posterior's type); ``analytic_type``, if
+        given, makes the kernels laws over that type instead of arrays over
+        ``analytic_columns`` in order.
+        """
+        if target not in self.targets:
+            return super().measure_single(source, target=target, N=N, seed=seed)
+        cfg = self.config
+        analytic = list(cfg.analytic_columns if analytic_columns is None else analytic_columns)
+        sampled = list(cfg.sampled_columns if sampled_columns is None else sampled_columns)
+        self._check_export(analytic, sampled)
+        posterior = source
+        if posterior is None and (target == "likelihood" or sampled_type is None and sampled):
+            raise ValueError("measure_single needs the event's PosteriorData as its source")
+        N = cfg.N if N is None else int(N)
+        weights = np.asarray(self.gmm.weights, dtype=np.float64)
+        with np.errstate(divide="ignore"):
+            factors = [NamedArray(jnp.log(jnp.asarray(weights)), (component_axis,))]
+        integ = (component_axis,)
+
+        kernel = None
+        if analytic:
+            kernel = self._kernels(analytic, analytic_type, component_axis)
+
+        values = None
+        if sampled:
+            point_type = sampled_type or posterior.parameter_type
+            missing = [c for c in point_type.flat_field_specs() if c not in sampled]
+            if missing:
+                raise ValueError(
+                    f"The sampled columns {sampled} do not cover {point_type.__name__} (missing "
+                    f"{missing}); pass sampled_type= for the type the sampled columns describe"
+                )
+            dp = self.dataproduct(N=N, seed=seed, analytic_columns=analytic, sampled_columns=sampled)
+            values = point_type.from_dict({c: jnp.asarray(dp[c]) for c in sampled},
+                                          batch_axes=(component_axis, axis))
+            integ = (component_axis, axis)
+            if target == "likelihood":
+                log_w = -np.log(N) - np.log(np.asarray(dp["prior"], dtype=np.float64))
+            else:
+                log_w = np.full(np.shape(dp["prior"]), -np.log(N))
+            factors.append(NamedArray(jnp.asarray(log_w), integ))
+
+        info = {"representation": "tgmm", "target": target, "columns": tuple(analytic + sampled),
+                "analytic_columns": tuple(analytic), "normalization": "absolute"}
+        if target == "likelihood":
+            log_prior_a = self._constant_log_prior(posterior, analytic) if analytic else 0.0
+            if not sampled:
+                factors.append(jnp.asarray(-log_prior_a))
+            log_z = posterior.metadata.get("log_evidence")
+            if evidence:
+                if log_z is None:
+                    raise ValueError("evidence=True needs metadata['log_evidence'] in the posterior")
+                factors.append(jnp.asarray(float(log_z)))
+            else:
+                info["normalization"] = "relative"
+        mu = DiscreteMeasure(TGMMNode(values, kernel), tuple(factors), integ,
+                             normalized=target == "posterior")
+        mu.info = info
+        return mu
+
+    def _check_export(self, analytic, sampled):
+        cfg = self.config
+        if not analytic and not sampled:
+            raise ValueError("Export at least one analytic or sampled column")
+        both = set(analytic) & set(sampled)
+        if both:
+            raise ValueError(f"The columns {sorted(both)} are both analytic and sampled")
+        unknown = [c for c in analytic + sampled if c not in cfg.columns]
+        if unknown:
+            raise ValueError(f"{unknown} are not fitted columns {list(cfg.columns)}")
+        left = [c for c in cfg.columns if c not in analytic and c not in sampled]
+        if left:
+            raise ValueError(
+                f"The fitted columns {left} are neither analytic nor sampled; a measure needs "
+                "every fitted column (add them to sampled_columns)"
+            )
+        if not analytic:
+            return
+        if cfg.transformation is not None:
+            raise ValueError(
+                "Analytic columns need a fit without a transformation: the kernels would be "
+                "in the transformed coordinates. Make these columns sampled instead"
+            )
+        quantiled = [c for c in analytic if c in cfg.quantiled_columns]
+        if quantiled:
+            raise ValueError(f"The analytic columns {quantiled} are quantile-mapped; make them sampled")
+        if cfg.cov == "full":
+            labels = dict(zip(cfg.columns, cfg.block_structure or (0,) * len(cfg.columns)))
+            for a in analytic:
+                shared = [c for c in cfg.columns if c != a and labels[c] == labels[a]]
+                if shared:
+                    raise ValueError(
+                        f"The analytic column {a!r} shares a covariance block with {shared}; a "
+                        "TruncatedGaussian kernel needs independent coordinates. Give it its own "
+                        "label in block_structure, or fit with cov='diag'"
+                    )
+
+    def _kernels(self, analytic, analytic_type, component_axis):
+        if analytic_type is not None:
+            order = list(analytic_type.flat_field_specs())
+            if sorted(order) != sorted(analytic):
+                raise ValueError(
+                    f"analytic_type {analytic_type.__name__} has the fields {order}, "
+                    f"not the analytic columns {analytic}"
+                )
+            analytic = order
+        idx = [self.domain_columns.index(c) for c in analytic]
+        means = jnp.asarray(np.asarray(self.gmm.means, dtype=np.float64)[:, idx])
+        scales = jnp.asarray(np.asarray(self.gmm.std_deviations, dtype=np.float64)[:, idx])
+        lower = jnp.asarray(np.asarray(self.gmm.lower, dtype=np.float64)[idx])
+        upper = jnp.asarray(np.asarray(self.gmm.upper, dtype=np.float64)[idx])
+        if analytic_type is None:
+            mean = NamedArray(means, (component_axis,))
+        else:
+            mean = analytic_type.from_dict({c: means[:, j] for j, c in enumerate(analytic)},
+                                           batch_axes=(component_axis,))
+        return TruncatedGaussian(mean, NamedArray(scales, (component_axis,)), lower, upper)
+
+    @staticmethod
+    def _constant_log_prior(posterior, analytic):
+        prior = np.asarray(posterior.marginal_prior(analytic), dtype=np.float64)
+        if not np.allclose(prior, prior.flat[0], rtol=1e-6, atol=0.0):
+            raise ValueError(
+                f"The PE prior of the analytic columns {analytic} varies across the posterior "
+                "draws; dividing it out needs a prior that is constant in these columns. "
+                "Make them sampled instead"
+            )
+        return float(np.log(prior.flat[0]))
 
     @classmethod
     def stack(cls, products):

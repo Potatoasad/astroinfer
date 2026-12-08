@@ -106,14 +106,15 @@ An exported column must be a parameter or an extra of every posterior:
 ai.Catalog({"a": posteriors[0]}, raw=["magnitude"])
 ```
 
-A posterior must have exactly one draw axis. Flatten chains and draws into one axis before adding
-it:
+A catalog keeps one axis of draws per event. A posterior with several chains has its chains and
+draws stacked into one axis when it is added, and the chain of each draw stays available as
+`sample_stats["chain"]`. A `PosteriorData` made by hand with more than one sample axis needs
+their names, given with `sample_dims=`:
 
 ```{code-cell} python
-:tags: [raises-exception]
-
-two_chains = ai.PosteriorData(theta=Source(x=jnp.zeros((2, 500)), flux=jnp.ones((2, 500))))
-catalog.add_event("chains", two_chains)
+two_chains = ai.PosteriorData(theta=Source(x=jnp.zeros((2, 500)), flux=jnp.ones((2, 500))),
+                              sample_dims=("chain", "draw"))
+ai.Catalog({"chains": two_chains}, raw=["x"])["chains"].batch_shape
 ```
 
 Adding an event under an existing name raises an error unless you pass `overwrite=True`, and
@@ -203,8 +204,17 @@ events = catalog.measure(target="likelihood")
 events
 ```
 
-The display shows the `event` axis, the integration axis `pe_node`, and the export metadata: the
-target, the columns and the normalization. The `"posterior"` target gives each draw the weight
+The display shows the batch axis `event` and the integration axis `pe_node`. The measure also
+records how it was exported: `measure_info` returns the representation, the target, the columns,
+the normalization and the event names as a dict:
+
+```{code-cell} python
+from astroinfer.representations import measure_info
+
+measure_info(events)
+```
+
+The `"posterior"` target gives each draw the weight
 $1/N$; its points are the posterior draws of every event:
 
 ```{code-cell} python
@@ -214,8 +224,10 @@ ai.corner_plot([posterior_points.isel(event=e) for e in range(3)] + [sources[e] 
 ```
 
 The `"likelihood"` target divides by the PE prior, so each event's measure approximates its
-likelihood divided by its evidence; `info` records that this normalization is relative. Passing `evidence=True` multiplies the evidence back
-in when the posterior's metadata has `log_evidence`, and the normalization is then absolute.
+likelihood divided by its evidence, and `measure_info` reports this normalization as
+`"relative"`. Passing `evidence=True` multiplies the evidence back in when the posterior's
+metadata has `log_evidence`, and the normalization is then `"absolute"`. The info describes the
+measure as exported: core operations such as `reweight` and `normalize` do not update it.
 
 A population integral over every event is then one call. Here the log evidence of each event
 under a normal flux population, for two population widths at once:
@@ -223,7 +235,7 @@ under a normal flux population, for two population widths at once:
 ```{code-cell} python
 from jax.scipy.stats import norm
 
-widths = ai.NamedArray(jnp.array([0.5, 2.0]), axes=("hyper",))
+widths = ai.with_axes(jnp.array([0.5, 2.0]), ("hyper",))
 log_z = events.log_integrate(
     log_values=ai.map(lambda s, w: norm.logpdf(s.flux, 3.0, w), events.points, widths)
 )
@@ -232,7 +244,7 @@ log_z
 
 The result keeps the `event` and `hyper` axes. The events are a batch of measures, not one joint
 measure over every event's parameters, so each event is integrated on its own; a model adds the
-log evidences with `log_z.sum(axis="event")`.
+log evidences with `log_z.sum("event")`.
 
 `measure` checks that the fits are current and never refits. Export settings come from the
 fitter's current `dataproduct_options`, so changing one, such as `N`, changes the export without

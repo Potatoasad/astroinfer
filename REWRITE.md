@@ -610,3 +610,26 @@ intervals of the real line still need `support=`. `GenerativeModel` populations 
 Tutorial 11 (rotation across the Kraft break) shows `ai.map` over functions that build
 distributions, mass-dependent mixtures, `ai.product` with a rule, how rules split mixtures,
 Gauss quadrature in the tails, `share_over` and its cost, and pairing and crossing axes.
+
+## Core rewrite (astroinfer-core-rewrite.md), in progress on branch core-rewrite
+
+Phase A (done, commit a7ad19f and after): `packages/astroinfer-core` implements the
+specification's public namespace (axes, parameters, distributions with the NumPyro adapter,
+algebra, measures, discretization, integration, marginalization, gaussian, display) with the
+test matrix of section 15.1 (`packages/astroinfer-core/tests`). Design notes:
+
+- Unnamed batch dimensions get positional names `__batch0` (last), `__batch1`, ...; mixing
+  them with explicitly named leaves in one object raises (ambiguous).
+- One engine: `_batch.map_over` strips named axes one at a time with `jax.vmap`; structural
+  objects expose `_ai_batch_layout` and keep inner axes (mixture components, integration axes)
+  out of it; `_ai_renamed` hooks update static axis names on rename.
+- NumPyro laws are stored canonically (leaves broadcast to the batch shape, batch dims named);
+  the single law is rebuilt with `_trim` of stored batch shapes.
+- Core calls `sample_single(..., key=k)` by keyword so keyword-only user signatures work.
+- Mixtures: homogeneous (one law over a component axis) or heterogeneous tuples; discretize
+  takes a structure-aware path (quotas floor(N/K) for MonteCarlo/Sobol, Stratified per
+  component, padding with -inf weights) so mass-dependent weights stay compact.
+
+Phase B (next): main package rebuilt on core; legacy features (StructuredDistribution with
+`.given` and field conditionals, conditional mixtures, numerical `ai.product(outer, kernel,
+...)`, CapabilityError, Axis) as compatibility shims in main.

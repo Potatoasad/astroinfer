@@ -5,14 +5,19 @@ Toy model with an exact answer:
     measurement dm ~ N(m, SIG_M),     ds ~ N(s, SIG_S)
 so Z_i(Lambda) = p(dm_i, ds_i | Lambda) is a 2-D Gaussian density.
 """
+import astroinfer as ai
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.scipy.stats import multivariate_normal, norm
-
-from astroinfer import MeasurementProcess, PopulationLikelihood, Proposal, parameter_dataclass
+from astroinfer import (
+    MeasurementProcess,
+    PopulationLikelihood,
+    Proposal,
+    parameter_dataclass,
+)
 from astroinfer.generative import GenerativeModel, TruncatedNormal, conditional, product
+from jax.scipy.stats import multivariate_normal, norm
 
 jax.config.update("jax_enable_x64", True)
 
@@ -96,11 +101,11 @@ class SpinCancels(PopulationLikelihood):
     """p(s | m, Lambda) appears in both p and q, so it is never evaluated."""
 
     def log_weights(self, Lambda):
+        # theta has the axes (observation, draw); the data pair by name.
         theta = self.proposal_draws(Lambda)
-        d = self.data.reshape_batch((self.E, 1))
         log_p_mass = mass_model.log_prob(theta.to_dict(), Lambda)
-        return (self.log_likelihood_at(theta) + log_p_mass
-                - self.proposal.log_q_mass(theta, d))
+        log_q_mass = ai.map(self.proposal.log_q_mass, theta, self.data)
+        return self.log_likelihood_at(theta) + log_p_mass - log_q_mass
 
 
 def exact_log_z(data, L):
@@ -157,6 +162,16 @@ def test_type_mismatch_raises(data):
 
     with pytest.raises(TypeError, match="mirror"):
         make(data, Wrong())
+
+
+def test_proposal_draws_and_density_align_by_name(data):
+    q = GaussianAroundData()
+    theta = q.sample(data, key=0, N=5, axis="draw")
+    assert theta.batch_axes == data.batch_axes + ("draw",)
+    logq = q.logpdf(theta, data)
+    assert logq.axes == theta.batch_axes
+    law = q.at(LAMBDA).condition(data)
+    np.testing.assert_allclose(law.logpdf(theta), logq)
 
 
 def test_proposal_display_and_disabled_methods():

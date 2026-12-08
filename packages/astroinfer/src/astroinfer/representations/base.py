@@ -17,6 +17,7 @@ A fit is stale when ``fit.fit_key != fitter.fit_key(eventname, source_key)``.
 Settings that only shape the data product are *not* part of the key; the
 Catalog takes them from the current fitter via ``dataproduct_options``.
 """
+import copy
 import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
@@ -24,11 +25,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Protocol, Self, runtime_checkable
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..axes import NamedArray
 from ..display import RichDisplay, code, kv_table
 from ..io import json_clean, resolve_type
+from ..numerics import DiscreteMeasure
 
 Array = Any
 
@@ -149,11 +153,12 @@ class BaseFit(RichDisplay):
         Given ONE fitted representation and its ONE source posterior,
         construct ONE measure suitable for the requested target.
 
-        ``"posterior"`` keeps the normalized posterior interpretation;
-        ``"likelihood"`` divides by the reference (PE) prior and records in
-        the measure's ``info`` whether its normalization is absolute or
-        relative (missing the evidence). A fit that cannot provide a target
-        rejects it.
+        ``"posterior"`` keeps the normalized posterior interpretation
+        ``p(θ | d)``; ``"likelihood"`` divides by the reference (PE) prior
+        ``π(θ)`` once, giving ``p(d | θ) / p(d)`` (relative) or ``p(d | θ)``
+        (absolute). A discrete measure records which in a plain ``info``
+        dict attribute (see ``measure_info``). A fit that cannot provide a
+        target rejects it.
         """
         raise ValueError(
             f"{type(self).__name__} does not export {target!r}; it supports "
@@ -165,55 +170,103 @@ class BaseFit(RichDisplay):
         """
         Given compatible single-event measures, return their event-batched
         measure along ``axis``. Discrete measures with different numbers of
-        points along one integration axis are padded with zero-weight copies
-        of an existing point, which keep every value finite.
+        points along one integration axis are padded (see
+        ``pad_discrete_measures``).
         """
-        from .. import axes as _axes
-        from ..numerics.measure import DiscreteMeasure
+        from ..axes import stack
 
         measures = list(measures)
-        if all(isinstance(m, DiscreteMeasure) for m in measures):
-            measures = pad_discrete_measures(measures)
-        return _axes.stack(measures, axis)
+        if not measures:
+            raise ValueError("stack_measures needs at least one measure")
+        if not all(isinstance(m, DiscreteMeasure) for m in measures):
+            return stack(measures, axis)
+        measures = pad_discrete_measures(measures)
+        infos = [measure_info(m) for m in measures]
+        if any(i != infos[0] for i in infos[1:]):
+            raise ValueError(f"Cannot stack measures with different info: {infos}")
+        out = stack([_without_info(m) for m in measures], axis)
+        if infos[0] is not None:
+            out.info = dict(infos[0])
+        return out
+
+
+def measure_info(measure) -> dict[str, Any] | None:
+    """
+    The export description of a measure made by a representation, or None.
+
+    Main attaches it as a plain attribute ``info`` (a dict) to the
+    ``DiscreteMeasure`` it returns: ``representation``, ``target``,
+    ``columns``, ``normalization`` (``"absolute"``, or ``"relative"`` when
+    the weights miss the PE evidence ``p(d)``) and, from
+    ``Catalog.measure``, ``events``. It describes the measure as exported;
+    core operations (``reweight``, ``normalize``, ...) do not update it.
+    """
+    info = getattr(measure, "info", None)
+    return dict(info) if info is not None else None
+
+
+def _without_info(measure):
+    if "info" not in getattr(measure, "__dict__", {}):
+        return measure
+    out = copy.copy(measure)
+    del out.__dict__["info"]
+    return out
 
 
 def pad_discrete_measures(measures):
-    """Discrete measures padded to the largest size along their one
-    integration axis, with zero-weight copies of their first point."""
-    import jax
-    from .. import axes as _axes
+    """
+    Discrete measures with the same integration axes, padded to equal sizes.
 
-    from ..numerics.measure import unify_integration_axes
-
-    measures = unify_integration_axes(measures)
+    Along each integration axis, a measure with ``n`` points gets
+    ``n_max - n`` extra points with weight zero (log weight ``-inf``); each
+    extra point is a copy of its first point along that axis, so the padded
+    points stay finite and an integrand evaluated on them stays finite too.
+    Every padded measure is rebuilt with one log weight factor, so that the
+    set stacks.
+    """
+    measures = list(measures)
     integ = measures[0].integration_axes
+    for m in measures[1:]:
+        if m.integration_axes != integ:
+            raise ValueError(
+                f"Cannot stack measures with integration axes {integ} and "
+                f"{m.integration_axes}; give them the same names"
+            )
     sizes = [m.integration_layout.shape for m in measures]
     if len(set(sizes)) == 1:
         return measures
-    if len(integ) != 1:
-        raise ValueError(
-            "Measures with several integration axes and different sizes cannot be padded; "
-            "group events of equal size instead"
-        )
-    (axis,) = integ
-    target = max(s[0] for s in sizes)
+    if min(min(s) for s in sizes) == 0:
+        raise ValueError("Cannot pad a measure with no points")
+    targets = [max(s[j] for s in sizes) for j in range(len(integ))]
     out = []
-    for m in measures:
-        n = m.integration_layout.shape[0]
-        if n == target:
-            out.append(m)
-            continue
-        extra = target - n
-        idx = jnp.concatenate([jnp.arange(n), jnp.zeros(extra, dtype=jnp.int32)])
-        pts = m.points.isel(**{_axes.axis_name(axis): idx})
-        lw = m.log_weights.isel(**{_axes.axis_name(axis): idx})
-        mask = _axes.NamedArray(jnp.concatenate([jnp.zeros(n), jnp.full(extra, -jnp.inf)]), (axis,))
-        lw = _axes.map(lambda a, b: jnp.where(b == -jnp.inf, -jnp.inf, a), lw, mask)
-        out.append(type(m)(pts, lw, integ, normalized=m.normalized,
-                           history=m.history + (f"Padded with {extra} zero-weight points",),
-                           info=m.info))
-    del jax
+    for m, shape in zip(measures, sizes):
+        points, log_w = m.points, m.log_weights
+        for axis, n, target in zip(integ, shape, targets):
+            if n == target:
+                continue
+            idx = jnp.concatenate([jnp.arange(n), jnp.zeros(target - n, dtype=jnp.int32)])
+            mask = NamedArray(jnp.where(jnp.arange(target) < n, 0.0, -jnp.inf), (axis,))
+            points = _take(points, axis, idx)
+            if isinstance(log_w, NamedArray) and axis in log_w.axes:
+                log_w = log_w.isel(**{axis: idx})
+            log_w = log_w + mask
+        padded = DiscreteMeasure(points, log_w, integ, normalized=m.normalized)
+        if "info" in m.__dict__:
+            padded.info = m.info
+        out.append(padded)
     return out
+
+
+def _take(points, axis, idx):
+    """``points`` gathered at ``idx`` along ``axis`` (leaves without it, or
+    of size 1 along it, are unchanged)."""
+
+    def one(x):
+        if isinstance(x, NamedArray) and axis in x.axes and x.sizes[axis] != 1:
+            return x.isel(**{axis: idx})
+        return x
+
+    return jax.tree_util.tree_map(one, points, is_leaf=lambda x: isinstance(x, NamedArray))
 
 
 class BaseFitter(RichDisplay):

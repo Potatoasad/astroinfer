@@ -1,13 +1,14 @@
-"""Phase 4: descriptions and displays derived from the objects themselves."""
+"""The display layer: descriptions and displays derived from the objects themselves."""
 import re
 from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import numpyro.distributions as dist
 
 import astroinfer as ai
-from astroinfer import parameter, parameter_dataclass
+from astroinfer import Catalog, PosteriorData, RawSamples, parameter_dataclass
 from astroinfer.display import ObjectDescription, RichDisplay
 
 
@@ -25,25 +26,14 @@ class Spin:
     chi: float
 
 
-@parameter_dataclass
-class Hyper:
-    mu: float
-
-
-@parameter_dataclass
-class Binary:
-    mass: Mass
-    spin: Spin
-
-
 class Untouchable(ai.ConditionalDistribution):
-    """A spin model written for ONE mass and ONE hyperparameter."""
+    """A spin model written for ONE mass."""
 
-    parameter_type = {"mass": Mass, "L": Hyper}
-    data_type = Spin
+    input_type = Mass
+    output_type = Spin
 
-    def sample_single(self, *, mass, L, key):
-        """Given ONE mass, ONE hyperparameter and ONE key, draw ONE spin."""
+    def sample_single(self, inputs, key):
+        """Given ONE mass and ONE key, draw ONE spin."""
         raise RuntimeError("display called sample_single")
 
     def law(self, mass):
@@ -51,41 +41,10 @@ class Untouchable(ai.ConditionalDistribution):
         raise RuntimeError("display called law")
 
 
-def test_user_subclass_gets_a_description_without_display_code():
-    d = Untouchable()
-    desc = d.describe()
-    assert isinstance(desc, ObjectDescription)
-    assert desc.title == "Untouchable"
-    assert desc.category == "Conditional distribution"
-    assert desc.doc == "A spin model written for ONE mass and ONE hyperparameter."
-    assert desc.capabilities == ("sample",)
-    assert desc.missing == ("logpdf", "transport")
-    impl = {m.name: m for m in desc.implementation}
-    assert impl["sample_single"].summary.startswith("Given ONE mass")
-    assert impl["law"].owner == "Untouchable"
-    assert desc.dependencies["output"] == "Spin"
-    assert desc.dependencies["free"] == {"mass": "Mass", "L": "Hyper"}
-    # Distributions keep their own display; the description is available separately.
-    assert "Untouchable" in d._repr_html_()
-
-
-def test_conditioning_shows_bound_and_free_conditions():
-    L = Hyper(mu=jnp.array([0.0, 1.0, 2.0]), batch_axes=("hyper",))
-    b = Untouchable().condition(L=L)
-    desc = b.describe()
-    assert desc.category == "Conditional distribution, conditioned"
-    assert desc.dependencies["free"] == {"mass": "Mass"}
-    assert set(desc.dependencies["bound"]) == {"L"}
-    assert desc.batch_layout.sizes == {"hyper": 3}
-    assert desc.construction[-1] == "Untouchable with L bound (condition)"
-    assert [m.name for m in desc.implementation][0] == "sample_single"
-    assert "L (bound)" in text(b._repr_html_())
-
-
 @dataclass(eq=False)
 class Gauss(ai.Distribution):
     mu: jax.Array = None
-    data_type = Spin
+    output_type = Spin
 
     def sample_single(self, key):
         return Spin(chi=self.mu + jax.random.normal(key))
@@ -94,65 +53,88 @@ class Gauss(ai.Distribution):
         return jax.scipy.stats.norm.logpdf(s.chi, self.mu, 1.0)
 
 
-def test_named_layouts_are_displayed():
+def test_user_subclass_gets_a_description_without_display_code():
+    d = Untouchable()
+    desc = d.describe()
+    assert isinstance(desc, ObjectDescription)
+    assert desc.title == "Untouchable"
+    assert desc.category == "Conditional distribution"
+    assert desc.doc == "A spin model written for ONE mass."
+    impl = {m.name: m for m in desc.implementation}
+    assert impl["sample_single"].summary.startswith("Given ONE mass")
+    assert impl["law"].owner == "Untouchable"
+    assert "Untouchable" in d._repr_html_()
+    assert "Untouchable" in d._repr_markdown_()
+
+
+def test_conditioning_shows_the_batch_axes_of_the_inputs():
+    masses = Mass(m=jnp.array([0.0, 1.0, 2.0]), batch_axes=("event",))
+    b = Untouchable().condition(masses)
+    desc = b.describe()
+    assert desc.title == "Untouchable | inputs"
+    assert desc.category == "Distribution (conditioned)"
+    assert b.batch_layout.sizes == {"event": 3}
+    assert "event = 3" in repr(b)
+    assert "Untouchable" in text(b._repr_html_())
+
+
+def test_named_and_automatic_layouts_are_displayed():
     comps = ai.map(lambda m: Gauss(mu=m), ai.NamedArray(jnp.array([[0.0, 1.0], [2.0, 3.0]]),
                                                        ("event", "component")))
-    assert comps.describe().batch_layout.sizes == {"event": 2, "component": 2}
+    assert comps.batch_layout.sizes == {"event": 2, "component": 2}
+    assert "axes: (event=2, component=2)" in repr(comps)
     mix = ai.mixture(comps, weights=jnp.array([0.5, 0.5]))
     desc = mix.describe()
     assert desc.category == "Mixture"
-    assert desc.batch_layout.sizes == {"event": 2}
-    assert "component = 2, consumed by the mixture" in desc.internal_layouts["component axis"]
-    unnamed = Gauss(mu=jnp.zeros(3))
-    assert unnamed.describe().batch_layout.ndim == 0
+    assert desc.title == "Mixture of 2 components"
+    assert mix.batch_layout.sizes == {"event": 2}
+    assert repr(mix) == "Mixture of 2 components(batch: event = 2)"
+    # A raw array inside a law is a shared parameter, not a batch axis.
+    assert Gauss(mu=jnp.zeros(3)).batch_layout.ndim == 0
+    # Unnamed batch dimensions of a parameter object get automatic names,
+    # shown by position.
+    auto = Mass(m=jnp.zeros(3))
+    assert auto.batch_axes == ("__batch0",)
+    assert "#0=3" in repr(auto)
+    assert "event" in Mass(m=jnp.zeros(3), batch_axes=("event",))._repr_html_()
 
 
-def test_capability_information_is_accurate():
-    @dataclass(eq=False)
-    class MassPop(ai.Distribution):
-        data_type = Mass
-
-        def sample_single(self, key):
-            return Mass(m=jax.random.uniform(key))
-
-        def logpdf_single(self, x):
-            return jnp.zeros(())
-
-    p = ai.product(MassPop(), Gauss(mu=0.0), combine=Binary)
-    assert p.describe().capabilities == ("sample", "logpdf")
-    q = ai.product(MassPop(), Gauss(mu=0.0), combine=lambda x, y: y)
-    assert q.describe().capabilities == ("sample",)
-    n = ai.as_distribution(dist.Normal(0.0, 1.0))
-    assert n.describe().capabilities == ("sample", "logpdf", "transport")
-    assert p.describe().category == "Product measure"
-    assert "Outer" not in p.describe().internal_layouts  # labels are lower case
-    assert "continuous" in p.describe().internal_layouts["outer measure"]
+def test_measure_description_shows_batch_and_integration_axes():
+    rng = np.random.default_rng(0)
+    posteriors = {
+        f"ev{i}": PosteriorData(theta=Mass(m=rng.normal(size=40)),
+                                sample_stats={"prior": np.full(40, 0.5)})
+        for i in range(2)
+    }
+    events = Catalog(posteriors, raw=RawSamples(["m"], N=20)).measure(target="likelihood")
+    desc = events.describe()
+    assert desc.title == "Discrete measure"
+    assert desc.fields["batch axes"] == "event = 2"
+    assert desc.fields["integration axes"] == "pe_node = 20"
+    assert desc.fields["normalized"] == "no"
+    assert r"\delta" in desc.equation
+    html = text(events._repr_html_())
+    assert "integrated" in html and "kept" in html
+    assert repr(events) == ("DiscreteMeasure(batch=(event = 2), integration=(pe_node = 20), "
+                            "normalized=False)")
 
 
 def test_display_does_not_call_scientific_callbacks():
     calls = []
 
-    def weights(L):
-        calls.append("weights")
-        return jnp.array([0.5, 0.5])
-
-    def kernel(mass):
-        calls.append("kernel")
+    def factory(mass):
+        calls.append("factory")
         return Gauss(mu=mass.m)
 
-    def field(L):
-        calls.append("field")
-        return dist.Normal(L.mu, 1.0)
-
-    mix = ai.mixture([Gauss(mu=0.0), Gauss(mu=1.0)], weights=weights, parameter_type=Hyper)
-    prod = ai.product(ai.as_distribution(dist.Normal(0.0, 1.0)), kernel,
-                      combine=lambda x, y: y)
-    structured = Mass.distribution(m=field).given(Hyper)
-    bound = structured.condition(Hyper(mu=1.0))
-    for obj in (mix, prod, structured, bound, Untouchable(), Untouchable().condition(L=Hyper(mu=0.0))):
+    kernel = ai.conditional(factory, input_type=Mass, output_type=Spin)
+    mix = ai.mixture([Gauss(mu=0.0), Gauss(mu=1.0)], weights=jnp.array([0.5, 0.5]))
+    structured = Mass.distribution(m=dist.Normal(0.0, 1.0))
+    bound = Untouchable().condition(Mass(m=0.0))
+    for obj in (kernel, mix, structured, bound, Untouchable()):
         obj._repr_html_()
         obj._repr_markdown_()
         obj.describe()
+        repr(obj)
     assert calls == []
 
 
@@ -180,22 +162,23 @@ def test_plain_rich_display_subclass_describes_itself():
     desc = r.describe()
     assert desc.category == "Example rule"
     assert desc.doc == "Midpoint quadrature on the unit interval."
-    assert desc.configuration == {"N": "8", "axis": "quadrature"}
+    assert desc.fields == {"N": "8", "axis": "quadrature"}
     assert desc.implementation[0].name == "apply_single"
     assert "Given ONE distribution" in text(r._repr_html_())
+    assert r._repr_markdown_() == "**Midpoint** (Example rule)"
 
 
-def test_structured_display_shows_joint_blocks():
+def test_independent_field_law_display():
     @parameter_dataclass
     class XY:
         x: float
         y: float
 
-    p = XY.distribution({("x", "y"): dist.MultivariateNormal(jnp.zeros(2), jnp.eye(2))})
+    p = XY.distribution(x=dist.Normal(0.0, 1.0), y=dist.Normal(0.0, 1.0))
     desc = p.describe()
-    assert desc.category == "Structured distribution"
-    assert desc.capabilities == ("sample", "logpdf", "transport")
-    assert r"\left(x, y\right) \sim \mathrm{MultivariateNormal}" in desc.model_html
+    assert desc.category == "Distribution (independent fields)"
+    assert desc.title == "Distribution over XY"
+    assert "XY" in p._repr_html_()
 
 
 def test_legacy_display_body_is_kept():

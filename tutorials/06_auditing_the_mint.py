@@ -444,17 +444,19 @@ def _():
 
     Notebook 5 ended by writing the mint as a structured distribution and computing integrals over
     it with `ai.integrate`. The population likelihood is built from the same pieces. Here is the
-    mint over `Coin`, with the `Mint` hyperparameters as its condition:
+    mint as a function that takes one value of the `Mint` hyperparameters and returns the
+    distribution of `Coin`; the display is the population at the true $\Lambda$:
     """)
     return
 
 
 @app.cell
-def _():
-    structured_mint = Coin.distribution(
-        p=lambda L: dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=1.0)
-    ).given(Mint)
-    structured_mint
+def _(Lambda_true):
+    def structured_mint(L):
+        """The coins stamped at one value L of the hyperparameters."""
+        return Coin.distribution(p=dist.TruncatedNormal(L.mu, L.sigma, low=0.0, high=1.0))
+
+    structured_mint(Mint(**Lambda_true))
     return (structured_mint,)
 
 
@@ -467,10 +469,11 @@ def _():
     come with a batch axis named `node`.
 
     Every coin's flips must be evaluated at every point, a $40\times 1024$ table. The data were
-    built from plain arrays, so their batch axis has no name, and next to the named points they
-    would broadcast by position, which fails for lengths 40 and 1024. Naming the data's axis
-    `coin` with `ai.with_axes` tells astroinfer that the two axes are different, so
-    `flipper.logpdf` crosses them. `log_integrate` then sums over `node`, leaving one
+    built from plain arrays, so their batch axis has the positional name `__batch0` (shown as
+    `#0`). That name differs from `node`, so `flipper.logpdf` would already cross the two axes, but
+    a positional name says nothing about what the axis means and would pair with any other unnamed
+    axis of length 40. Naming the data's axis `coin` with `ai.with_axes` records that it runs over
+    coins, and lets us sum over it by name below. `log_integrate` sums over `node`, leaving one
     $\log\hat Z_i$ per coin:
     """)
     return
@@ -482,7 +485,7 @@ def _(Lambda_true, data, flipper, structured_mint):
 
     def coin_log_evidence(L, data, rule=ai.Sobol(N=1024)):
         """log Z_i for every coin in data, at ONE value of the hyperparameters."""
-        nodes = ai.discretize(structured_mint.condition(L), rule=rule, key=0)
+        nodes = ai.discretize(structured_mint(L), rule=rule, key=0)
         return nodes.log_integrate(log_values=flipper.logpdf(data, nodes.points))
 
     log_Z_sobol = coin_log_evidence(Mint(**Lambda_true), coin_data)
@@ -552,9 +555,9 @@ def _(Lambda_true, posterior, structured_posterior):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    The two hyperposteriors agree. The posterior mean of $\mu$ is 0.625 from `ai.infer` and 0.623
-    from `population_inference`, and that of $\sigma$ is 0.108 from both, with standard deviations
-    of about 0.02. `PopulationLikelihood` and `population_inference` remain available; the version
+    The two hyperposteriors agree. The posterior mean of $\mu$ is 0.623 and that of $\sigma$ is
+    0.108 from both `ai.infer` and `population_inference`, with standard deviations of about
+    0.02. `PopulationLikelihood` and `population_inference` remain available; the version
     with `ai.infer` lets you change the rule, or add other terms to the model, without
     subclassing the likelihood.
     """)

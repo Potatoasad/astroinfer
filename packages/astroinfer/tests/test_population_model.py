@@ -4,9 +4,11 @@ Same toy as test_proposal.py, with an exact answer:
     population  m ~ N(mu_m, sig_m),   s | m ~ N(a m + mu_s, sig_s)
     measurement dm ~ N(m, SIG_M),     ds ~ N(s, SIG_S)
 """
+import astroinfer as ai
 import jax
 import jax.numpy as jnp
 import numpy as np
+import numpyro.distributions as dist
 import pytest
 from astroinfer import (
     MeasurementProcess,
@@ -16,7 +18,7 @@ from astroinfer import (
     parameter_dataclass,
 )
 from astroinfer.generative import GenerativeModel, TruncatedNormal, conditional, product
-from astroinfer.population import GenerativePopulation
+from astroinfer.population import DistributionPopulation, GenerativePopulation
 from jax.scipy.stats import multivariate_normal, norm
 
 jax.config.update("jax_enable_x64", True)
@@ -118,7 +120,7 @@ class BatchedOnly(PopulationModel):
 
 @pytest.fixture(scope="module")
 def data():
-    theta = Gaussian().sample(LAMBDA, key=1, shape=6)
+    theta = Gaussian().sample(LAMBDA, key=1, N=6)
     return Noise().sample(theta, key=jax.random.key(2))
 
 
@@ -131,7 +133,7 @@ def make(data, model, proposal=None, N=40_000, **kw):
 # --------------------------------------------------------------
 
 def test_logpdf_matches_generative_model():
-    theta = Gaussian().sample(LAMBDA, key=0, shape=(3, 4))
+    theta = Gaussian().sample(LAMBDA, key=0, N=(3, 4))
     np.testing.assert_allclose(
         Gaussian().logpdf(theta, LAMBDA),
         pop_model.log_prob(theta.to_dict(), LAMBDA), rtol=1e-10)
@@ -140,20 +142,22 @@ def test_logpdf_matches_generative_model():
 def test_sample_shapes_and_keys():
     model = Gaussian()
     assert model.sample(LAMBDA, key=0).batch_shape == ()
-    assert model.sample(LAMBDA, key=0, shape=5).batch_shape == (5,)
-    assert model.sample(LAMBDA, key=0, shape=(2, 3)).batch_shape == (2, 3)
+    assert model.sample(LAMBDA, key=0, N=5).batch_axes == ("draw",)
+    assert model.sample(LAMBDA, key=0, N=5).batch_shape == (5,)
+    two = model.sample(LAMBDA, key=0, N=(2, 3), axis=("event", "draw"))
+    assert two.batch_axes == ("event", "draw") and two.batch_shape == (2, 3)
 
-    a, b = model.sample(LAMBDA, key=7, shape=4), model.sample(LAMBDA, key=7, shape=4)
+    a, b = model.sample(LAMBDA, key=7, N=4), model.sample(LAMBDA, key=7, N=4)
     np.testing.assert_array_equal(a.m, b.m)
 
-    c, d = model.sample(LAMBDA, key=1, shape=4), model.sample(LAMBDA, key=2, shape=4)
+    c, d = model.sample(LAMBDA, key=1, N=4), model.sample(LAMBDA, key=2, N=4)
     assert not np.allclose(c.m, d.m)
     with pytest.raises(TypeError, match="explicit key"):
-        model.sample(LAMBDA, shape=4)
+        model.sample(LAMBDA, N=4)
 
 
 def test_sample_moments():
-    theta = Gaussian().sample(LAMBDA, key=0, shape=200_000)
+    theta = Gaussian().sample(LAMBDA, key=0, N=200_000)
     np.testing.assert_allclose(theta.m.mean(), LAMBDA["mu_m"], atol=0.01)
     np.testing.assert_allclose(theta.m.std(), LAMBDA["sig_m"], atol=0.01)
     resid = theta.s - LAMBDA["a"] * theta.m - LAMBDA["mu_s"]
@@ -233,7 +237,7 @@ def test_from_generative_reproduces_seed_bank():
     seeds = {v: jax.random.uniform(k, (2, 5), minval=1e-7, maxval=1 - 1e-7)
              for v, k in zip(pop_model.order, keys)}
     old = pop_model.sample(LAMBDA, seeds=seeds)
-    new = PopulationModel.from_generative(pop_model, Theta).sample(LAMBDA, key=key, shape=(2, 5))
+    new = PopulationModel.from_generative(pop_model, Theta).sample(LAMBDA, key=key, N=(2, 5))
     for v in pop_model.order:
         np.testing.assert_array_equal(new.to_dict()[v], old[v])
 
@@ -257,3 +261,55 @@ def test_display():
     assert r"\pi\!\left(Theta\mid \Lambda\right)" in html and ".sample" in html
     assert "use a proposal" in HardChoice()._repr_html_()
     assert "Order" in PopulationModel.from_generative(pop_model, Theta)._repr_html_()
+
+
+# --------------------------------------------------------------
+# Core laws as populations
+# --------------------------------------------------------------
+
+@parameter_dataclass
+class Hyper:
+    mu_m: float
+    sig_m: float
+    a: float
+    mu_s: float
+    sig_s: float
+
+
+NO_SLOPE = {**LAMBDA, "a": 0.0}
+
+
+def independent_law(L):
+    """ONE law over Theta for ONE Lambda: m and s independent (slope a = 0)."""
+    return Theta.distribution(m=dist.Normal(L.mu_m, L.sig_m), s=dist.Normal(L.mu_s, L.sig_s))
+
+
+def test_population_is_a_core_conditional():
+    model = Gaussian()
+    assert isinstance(model, ai.ConditionalDistribution)
+    assert model.output_type is Theta and model.input_type is None
+    law = model.condition(LAMBDA)
+    theta = law.sample(key=0, N=3)
+    np.testing.assert_allclose(law.logpdf(theta), model.logpdf(theta, LAMBDA))
+
+
+def test_unconditional_core_law_as_population(data):
+    law = independent_law(Hyper.from_dict(NO_SLOPE))
+    population = ai.population.as_population_model(law, Theta)
+    assert isinstance(population, DistributionPopulation)
+    assert population.differentiable_sample
+    exact = exact_log_z(data, NO_SLOPE)
+    lik = make(data, law, GaussianAroundData())
+    np.testing.assert_allclose(lik.event_logpdf(NO_SLOPE), exact, atol=0.03)
+    # Without a proposal the draws come from the law's transport; event 1
+    # lies in the tail of this population, so the plain estimate is noisier.
+    np.testing.assert_allclose(make(data, law).event_logpdf(NO_SLOPE), exact, atol=0.3)
+
+
+def test_conditional_core_law_as_population(data):
+    kernel = ai.conditional(independent_law, input_type=Hyper, output_type=Theta)
+    population = ai.population.as_population_model(kernel, Theta)
+    assert population.hyperparameter_type is Hyper
+    assert not population.differentiable_sample
+    lik = make(data, kernel, GaussianAroundData())
+    np.testing.assert_allclose(lik.event_logpdf(NO_SLOPE), exact_log_z(data, NO_SLOPE), atol=0.03)

@@ -20,27 +20,78 @@ Layout (each layer only imports the ones above it):
     plotting      corner_plot of parameter objects (needs matplotlib)
     numerics      DiscreteMeasure, discretization rules, integrate, log_integrate
 """
-from . import detection, generative, marginal, representations
-from .axes import Axis, AxisError, AxisLayout, NamedArray, concatenate, map, stack, with_axes
-from .catalog import Catalog
+import astroinfer_core as core  # noqa: F401
+from astroinfer_core import (  # noqa: F401
+    AxisLayout,
+    DiscreteMeasure,
+    DiscretizationRule,
+    Gaussian,
+    GaussianFactor,
+    GaussianQuadratic,
+    Importance,
+    LogDensity,
+    Marginal,
+    MarginalizationRule,
+    MixtureOverlap,
+    MonteCarlo,
+    NamedArray,
+    ParameterSpec,
+    Parameters,
+    Quadrature,
+    Sobol,
+    Stratified,
+    VectorLayout,
+    batched,
+    batched_method,
+    concatenate,
+    contract,
+    discretize,
+    integrate,
+    log_contract,
+    log_density,
+    log_integrate,
+    log_overlap,
+    map,
+    marginalize,
+    parameter,
+    parameter_dataclass,
+    stack,
+    with_axes,
+)
+from astroinfer_core.gaussian import (  # noqa: F401
+    CholeskyCovariance,
+    Covariance,
+    DiagonalCovariance,
+    LowRankCovariance,
+)
+from .axes import Axis, AxisError
 from .display import RichDisplay
-from .graph import Graph, model_graph
 from .distributions import (
     BoundConditionalDistribution,
     CapabilityError,
     ConditionalDistribution,
     Distribution,
+    IIDConditionalDistribution,
+    IIDDistribution,
     Measure,
     MixtureDistribution,
     ProductDistribution,
     ProductMeasure,
-    as_distribution,
     StructuredDistribution,
+    as_distribution,
     conditional,
-    conditional_distribution,
+    iid,
     mixture,
+    numerical_product,
     product,
 )
+from .parameters import coerce
+
+from . import detection
+from . import generative
+from . import marginal
+from . import representations
+from .catalog import Catalog
 from .latent import LatentSpace
 from .inference import (
     FixedDataLikelihood,
@@ -53,43 +104,11 @@ from .inference import (
 )
 from .measurement import MeasurementProcess, Proposal
 from .modeling import factor, infer, reconstruct, sample
-from .parameters import (
-    Parameters,
-    ParameterSpec,
-    batched_method,
-    coerce,
-    parameter,
-    parameter_dataclass,
-)
-from .numerics import (
-    Gaussian,
-    GaussianQuadratic,
-    LogDensity,
-    Marginal,
-    MarginalizationRule,
-    MixtureOverlap,
-    contract,
-    gaussian_affine,
-    log_contract,
-    log_density,
-    log_overlap,
-    marginalize,
-    DiscreteMeasure,
-    DiscretizationRule,
-    Importance,
-    MonteCarlo,
-    Quadrature,
-    SeedBank,
-    Sobol,
-    Stratified,
-    discretize,
-    integrate,
-    log_integrate,
-)
 from .plotting import corner_plot
 from .population import PopulationModel
 from .posterior import PosteriorData
 from .representations import BaseFit, BaseFitter, RawFit, RawSamples, register
+from .graph import Graph, model_graph
 
 __all__ = [
     "Axis",
@@ -100,22 +119,29 @@ __all__ = [
     "map",
     "stack",
     "with_axes",
-    "Graph",
     "corner_plot",
-    "model_graph",
     "factor",
     "infer",
     "reconstruct",
     "sample",
     "CapabilityError",
     "Gaussian",
+    "Graph",
+    "model_graph",
+    "GaussianFactor",
+    "VectorLayout",
+    "batched",
+    "numerical_product",
+    "Covariance",
+    "DiagonalCovariance",
+    "CholeskyCovariance",
+    "LowRankCovariance",
     "GaussianQuadratic",
     "LogDensity",
     "Marginal",
     "MarginalizationRule",
     "MixtureOverlap",
     "contract",
-    "gaussian_affine",
     "log_contract",
     "log_density",
     "log_overlap",
@@ -125,7 +151,6 @@ __all__ = [
     "Importance",
     "MonteCarlo",
     "Quadrature",
-    "SeedBank",
     "Sobol",
     "Stratified",
     "discretize",
@@ -133,13 +158,15 @@ __all__ = [
     "log_integrate",
     "Distribution",
     "Measure",
+    "IIDConditionalDistribution",
+    "IIDDistribution",
     "MixtureDistribution",
     "ProductDistribution",
     "ProductMeasure",
     "as_distribution",
     "StructuredDistribution",
     "conditional",
-    "conditional_distribution",
+    "iid",
     "mixture",
     "product",
     "BoundConditionalDistribution",

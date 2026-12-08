@@ -1,18 +1,17 @@
-"""Directed acyclic graphs of models and distributions.
+"""Directed acyclic graphs of NumPyro models.
 
     model_graph(model, *args, expand=False, **kwargs)   the DAG of a NumPyro model
-    dist.graph()                                        the DAG of a ConditionalDistribution
 
-Both return a ``Graph``: nodes, edges and groups (plates, nested parameter
-types, mixture components). It draws itself as an SVG in notebooks, with no
-dependency on graphviz; ``to_dot()`` gives graphviz DOT source and
-``to_graphviz()`` a ``graphviz.Digraph`` when graphviz is installed.
+It returns a ``Graph``: nodes, edges and groups (plates, the fields of one
+object). It draws itself as an SVG in notebooks, with no dependency on
+graphviz; ``to_dot()`` gives graphviz DOT source and ``to_graphviz()`` a
+``graphviz.Digraph`` when graphviz is installed.
 
 Node kinds:
     latent         a random quantity
     observed       an observed sample site (shaded)
-    condition      an input of a distribution (e.g. Lambda)
-    given          a condition bound with ``.condition``
+    condition      an input
+    given          a bound input
     fixed          a fixed field
     deterministic  a ``numpyro.deterministic`` site
     factor         a ``numpyro.factor`` / ``ai.factor`` term
@@ -326,138 +325,6 @@ def _render_svg(graph):
 # ============================================================
 
 
-def _type_tex(t, default):
-    return getattr(t, "_latex", None) or getattr(t, "__name__", None) or default
-
-
-def _schema_items(schema, symbol):
-    """``[(key, label)]`` for the arguments of a schema."""
-    if schema.kind == "none":
-        return []
-    if schema.kind == "single":
-        t = schema.types[0]
-        return [("0", _type_tex(t, symbol) if isinstance(t, type) else symbol)]
-    if schema.kind == "tuple":
-        return [(str(k), _type_tex(t, f"{symbol}_{k}")) for k, t in enumerate(schema.types)]
-    return [(name, name) for name in schema.names]
-
-
-def condition_nodes(dist, graph, kind="condition", group=None):
-    """Add one node per condition of ``dist``; return ``{key: node id}``."""
-    ids = {}
-    for key, label in _schema_items(dist._condition_schema(), dist._condition_symbol):
-        ids[key] = graph.add_node(f"cond:{key}", label, kind, group).id
-    return ids
-
-
-def distribution_graph(dist):
-    """Default graph of a ConditionalDistribution: conditions -> outputs."""
-    g = Graph(title=f"Graph of {getattr(dist, 'display_name', type(dist).__name__)}")
-    conds = condition_nodes(dist, g)
-    for key, label in _schema_items(dist._output_schema(), dist._output_symbol):
-        out = g.add_node(f"out:{key}", label).id
-        for c in conds.values():
-            g.add_edge(c, out)
-    return g
-
-
-def structured_graph(dist):
-    """Fields, fixed values, conditions and field dependencies."""
-    from .distributions.structured import Block, CallableLeaf, ConditionalLeaf
-
-    data_type = dist.data_type
-    g = Graph(title=f"Graph of StructuredDistribution[{data_type.__name__}]")
-    conds = condition_nodes(dist, g)
-    specs = data_type.flat_field_specs()
-
-    def group_of(path):
-        parts = path.split(".")[:-1]
-        parent, t = None, data_type
-        for k in range(len(parts)):
-            gid = ".".join(parts[: k + 1])
-            t = t.nested_types().get(parts[k], t) if hasattr(t, "nested_types") else t
-            g.add_group(gid, f"{parts[k]}: {getattr(t, '__name__', parts[k])}", parent)
-            parent = gid
-        return parent
-
-    def label(path):
-        spec = specs.get(path)
-        return (spec.latex if spec is not None and spec.latex else path.rsplit(".", 1)[-1])
-
-    for path in dist.order:
-        record = dist.field_at(path)
-        node = g.add_node(path, label(path), "latent", group_of(path))
-        if isinstance(record, (CallableLeaf, Block)):
-            for c in conds.values():
-                g.add_edge(c, node.id)
-        if isinstance(record, ConditionalLeaf):
-            for dep in dist.dependencies(path)[0]:
-                g.add_edge(dep, node.id)
-    values = dist.fixed_values()
-    for path in dist.fixed_paths():
-        v = values.get(path)
-        text = label(path)
-        try:
-            import numpy as np
-            if np.size(v) == 1:
-                text += f" = {float(np.asarray(v).ravel()[0]):g}"
-        except (TypeError, ValueError):
-            pass
-        g.add_node(path, text, "fixed", group_of(path))
-    return g
-
-
-def mixture_graph(dist):
-    """Conditions -> weights and components -> the mixed output."""
-    g = Graph(title="Graph of MixtureDistribution")
-    conds = condition_nodes(dist, g)
-    out_symbol = _schema_items(dist._output_schema(), dist._output_symbol)
-    out = g.add_node("out", out_symbol[0][1] if out_symbol else "x").id
-    fn = dist._weight_fn()
-    varying = callable(fn) and not hasattr(type(fn), "_ai_strip")
-    w = g.add_node("weights", "w(c)" if varying else "w", "latent").id
-    g.add_edge(w, out)
-    if varying:
-        for c in conds.values():
-            g.add_edge(c, w)
-    g.add_group("components", "components")
-    for k, (label, comp) in enumerate(dist._items()):
-        text = f"p_k, k in {label}" if dist._homogeneous else f"p_{k + 1}"
-        node = g.add_node(f"component:{k}", text, "latent", "components").id
-        g.add_edge(node, out)
-        if comp._condition_schema().kind != "none":
-            for c in conds.values():
-                g.add_edge(c, node)
-    return g
-
-
-def product_graph(dist):
-    """Conditions -> each independent component."""
-    g = Graph(title="Graph of ProductDistribution")
-    conds = condition_nodes(dist, g)
-    for name, comp in dist._items():
-        items = _schema_items(comp._output_schema(), comp._output_symbol)
-        node = g.add_node(f"out:{name}", items[0][1] if items else str(name)).id
-        if comp._condition_schema().kind != "none":
-            for c in conds.values():
-                g.add_edge(c, node)
-    return g
-
-
-def bound_graph(dist):
-    """The parent's graph, with the bound conditions marked as given."""
-    g = dist.parent.graph()
-    remaining = {key for key, _ in _schema_items(dist._condition_schema(), "")}
-    parent_items = _schema_items(dist.parent._condition_schema(), "")
-    for key, _ in parent_items:
-        node = g.nodes.get(f"cond:{key}")
-        if node is not None and (dist._condition_schema().kind != "mapping"
-                                 or key not in remaining):
-            node.kind = "given"
-    g.title = g.title + " (conditioned)"
-    return g
-
-
 # ============================================================
 # Graph of a NumPyro model
 # ============================================================
@@ -479,29 +346,27 @@ def model_graph(model, *args, expand=False, **kwargs):
     Dependencies come from ``numpyro.infer.inspect.get_model_relations``,
     which traces the model and follows which sites each log density depends
     on. By default every object drawn with ``ai.sample`` is one node (its
-    leaf and block sites and fixed fields collapsed); ``expand=True`` shows
+    leaf sites, fixed fields and log density factor collapsed); ``expand=True`` shows
     one node per site, grouped by object. Plates are drawn as groups.
     """
     from numpyro import handlers
     from numpyro.infer.inspect import get_model_relations
 
+    from numpyro.infer import init_to_uniform
+
     relations = get_model_relations(model, model_args=args, model_kwargs=kwargs)
-    trace = handlers.trace(handlers.seed(model, rng_seed=0)).get_trace(*args, **kwargs)
+    seeded = handlers.substitute(handlers.seed(model, rng_seed=0), substitute_fn=init_to_uniform)
+    trace = handlers.trace(seeded).get_trace(*args, **kwargs)
     observed = set(relations.get("observed", ()))
     g = Graph(title=f"Graph of {getattr(model, '__name__', 'model')}")
 
     roots = {}      # root name -> output type
     site_root = {}  # site name -> root name
     for name, site in trace.items():
-        meta = (site.get("infer") or {}).get("astroinfer") if site["type"] == "sample" else None
-        if meta:
+        meta = (site.get("infer") or {}).get("astroinfer")
+        if meta and meta.get("kind") not in ("numpyro", "observed", "marginal"):
             roots.setdefault(meta["root"], meta.get("type"))
             site_root[name] = meta["root"]
-    for name, site in trace.items():  # fixed fields: deterministic "root.path" sites
-        if site["type"] == "deterministic" and name not in site_root:
-            head = next((r for r in roots if name.startswith(r + ".")), None)
-            if head is not None:
-                site_root[name] = head
 
     plates, letters = {}, {}  # site -> innermost plate; plate -> index letter
     for name, site in trace.items():
@@ -533,6 +398,9 @@ def model_graph(model, *args, expand=False, **kwargs):
     def kind_of(name, site):
         if site["type"] == "deterministic":
             return "fixed" if name in site_root else "deterministic"
+        meta = (site.get("infer") or {}).get("astroinfer") or {}
+        if meta.get("kind") == "observed":
+            return "observed"
         if type(site["fn"]).__name__ == "Unit":
             return "factor"
         return "observed" if (name in observed or site.get("is_observed")) else "latent"

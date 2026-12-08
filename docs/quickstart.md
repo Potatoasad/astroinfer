@@ -60,17 +60,19 @@ src = Source(x=0.2, flux=3.0)
 src
 ```
 
-A field can hold an array. The object is then a *batch* of sources, and fields broadcast against
-each other like NumPy arrays:
+A field can hold an array. The object is then a *batch* of sources. A field that is the same for
+every source, such as the flux here, is stored once and shared:
 
 ```{code-cell} python
 sources = Source(x=jnp.array([-0.5, 0.0, 0.5]), flux=2.0)
 sources
 ```
 
-The display marks the batch with the title $\{\theta_n\}$ and the *Batch* line
-$n \in 1\ldots 3$, so `sources.batch_shape` is `(3,)`. The three sources have different positions
-and share the flux 2.0, which has shape `()` and broadcasts.
+Every batch axis has a name. This one was not given a name, so it gets the positional name
+`__batch0`, which displays as `#0`, and `sources.batch_shape` is `(3,)`. The three sources have
+different positions and share the flux 2.0, which has shape `()`. Naming the axis yourself, with
+`ai.with_axes(jnp.array([-0.5, 0.0, 0.5]), ("source",))` as the position, makes it clear which
+batches belong together; [Named axes](user-guide/named-axes.md) explains how named axes combine.
 
 Indexing selects from the batch, and a field name selects a field:
 
@@ -141,15 +143,15 @@ d
 ```
 
 Given the batch of three sources, `sample` measures each one. With `N=4` it measures each source
-four times, and the result has two batch axes, $n_0$ over the three sources and $n_1$ over the four
-repeats:
+four times, and the result has two batch axes, `#0` over the three sources and a new `draw` axis
+over the four repeats:
 
 ```{code-cell} python
 camera.sample(sources, key=1, N=4)
 ```
 
-`logpdf` broadcasts in the same way. The single measurement `d` against the batch of three
-sources gives one log likelihood per source:
+`logpdf` combines batches in the same way. The single measurement `d` against the batch of three
+sources gives one log likelihood per source, along the axis `#0`:
 
 ```{code-cell} python
 camera.logpdf(d, sources)
@@ -170,8 +172,8 @@ posterior
 ```
 
 The result is a `PosteriorData`. Its display shows the 1000 draws as a batch of `Source` objects,
-$\{\theta_{n_0,n_1}\}$, which `posterior.theta` returns. The two batch axes are the sample axes
-`("chain", "draw")`, here one chain of 1000 draws. Below them are the log likelihood, the prior
+which `posterior.theta` returns. The two batch axes are the sample axes `chain` and `draw`, here
+one chain of 1000 draws. Below them are the log likelihood, the prior
 density and the sampler's statistics for every draw under *Sample Statistics*, the run's metadata,
 and the measurement $d$ the posterior is conditioned on. Indexing with a field name returns the draws of
 that field. Their means are:
@@ -244,7 +246,8 @@ Lambda_type = type(hyper_posterior.theta)
 ai.corner_plot([hyper_posterior.theta, Lambda_type(mu=3.0, sigma=1.0)],
                labels=["posterior", "true values"])
 ```
- Real surveys only detect some sources, and
+
+Real surveys only detect some sources, and
 the likelihood then needs a selection term. For more, see
 [Population inference](user-guide/population-inference.md).
 
@@ -263,5 +266,7 @@ for i in range(3):
 {name: array.shape for name, array in catalog.dataproduct().items()}
 ```
 
+`catalog.measure(target="likelihood")` returns the same draws as a `DiscreteMeasure` with a batch
+axis `event` and an integration axis `pe_node`, which a NumPyro model can integrate over.
 `catalog.save(path)` writes the catalog to a folder and `ai.Catalog.load(path)` reads it back.
 For more, see [Catalogs](user-guide/catalogs.md).

@@ -12,16 +12,15 @@
 import time
 from dataclasses import dataclass
 
+import astroinfer as ai
 import jax
 import jax.numpy as jnp
 import numpy as np
 import numpyro.distributions as dist
+from astroinfer import parameter, parameter_dataclass
 from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import log_ndtr, ndtr, ndtri
 from jax.scipy.stats import norm
-
-import astroinfer as ai
-from astroinfer import parameter, parameter_dataclass
 
 jax.config.update("jax_enable_x64", True)
 
@@ -68,8 +67,9 @@ class Ringdown(ai.MeasurementProcess):
 
 
 SCALE = 2.0
-PRIOR = Quadratures.distribution(ax=dist.Normal(jnp.zeros(2), SCALE).to_event(1),
-                                 ay=dist.Normal(jnp.zeros(2), SCALE).to_event(1))
+# The amplitude prior is a typed Gaussian, so GaussianQuadratic applies to it.
+PRIOR = ai.Gaussian(Quadratures(ax=jnp.zeros(2), ay=jnp.zeros(2)), SCALE * jnp.eye(4))
+PACK = ai.VectorLayout.from_template(PRIOR.mean)
 
 
 def notebook_08(d):
@@ -98,11 +98,11 @@ def test_ringdown_gaussian_quadratic_matches_notebook_08():
                        rule=ai.GaussianQuadratic())
     ref, mean = notebook_08(d)
     np.testing.assert_allclose(m.log_value, ref, rtol=1e-10)
-    np.testing.assert_allclose(m.posterior.mean, mean, rtol=1e-8, atol=1e-10)
+    np.testing.assert_allclose(PACK.pack(m.posterior.mean), mean, rtol=1e-8, atol=1e-10)
 
     # Benchmark: both compiled, the same data; recorded, not asserted.
     gq = jax.jit(lambda d: ai.marginalize(lambda a: Ringdown().logpdf_single(d, a), over=PRIOR,
-                                          rule=ai.GaussianQuadratic()).log_value.values)
+                                          rule=ai.GaussianQuadratic()).log_value)
     nb = jax.jit(lambda d: notebook_08(d)[0])
     for f in (gq, nb):
         f(d).block_until_ready()
@@ -118,8 +118,8 @@ def test_ringdown_gaussian_quadratic_matches_notebook_08():
 def test_ringdown_numerical_marginalization_agrees_and_handles_other_priors():
     truth = Quadratures(ax=jnp.array([1.0, -0.5]), ay=jnp.array([0.3, 0.8]))
     d = Ringdown().sample(truth, key=0)
-    f = lambda a: Ringdown().logpdf_single(d, a)  # noqa: E731
-    exact = ai.marginalize(f, over=PRIOR, rule=ai.GaussianQuadratic()).log_value.values
+    f = lambda a: Ringdown().logpdf_single(d, a)
+    exact = ai.marginalize(f, over=PRIOR, rule=ai.GaussianQuadratic()).log_value
     importance = ai.Importance(proposal=ai.marginalize(f, over=PRIOR, rule=ai.GaussianQuadratic()).posterior,
                                rule=ai.MonteCarlo(N=4096))
     numeric = ai.log_integrate(f, over=PRIOR, rule=importance, key=1)
@@ -202,8 +202,8 @@ def test_selection_integrals_agree():
         integration_axes=("injection",),
     )
     widths = ai.NamedArray(jnp.array([sd]), ("hyper",))
-    log_alpha_inj = injections.log_integrate(log_values=ai.map(
-        lambda p, w: norm.logpdf(p.snr, mu, w), injections.points, widths))
+    log_alpha_inj = injections.reweight(log_values=ai.map(
+        lambda p, w: norm.logpdf(p.snr, mu, w), injections.points, widths)).log_mass
     np.testing.assert_allclose(log_alpha_inj.values[0], exact, atol=0.01)
 
 
@@ -251,7 +251,7 @@ def test_zero_spin_population_is_a_dirac_measure():
     # Common points: one Sobol measure over the population, crossed with every event.
     mu = ai.discretize(zero, rule=ai.Sobol(N=2048), key=0)
     assert np.all(mu.points.chi == 0.0)
-    log_z = mu.log_integrate(log_values=Detector().logpdf(data, mu.points))
+    log_z = mu.reweight(log_values=Detector().logpdf(data, mu.points)).log_mass
     assert log_z.axes == ("event",)
     # Exact: the mass integral is Gaussian; the spin is evaluated at zero.
     ref = (norm.logpdf(data.mass_hat, 30.0, jnp.sqrt(4.0 + 25.0))
@@ -263,7 +263,7 @@ def test_zero_spin_population_is_a_dirac_measure():
     for width in (0.1, 0.01, 0.001):
         cont = Binary.distribution(mass=dist.Normal(30.0, 5.0), chi=dist.Normal(0.0, width))
         mu_c = ai.discretize(cont, rule=ai.Sobol(N=2048), key=0)
-        lz = mu_c.log_integrate(log_values=Detector().logpdf(data, mu_c.points))
+        lz = mu_c.reweight(log_values=Detector().logpdf(data, mu_c.points)).log_mass
         errors.append(float(jnp.max(jnp.abs(lz.values - ref))))
     assert errors[0] > errors[1] > errors[2] and errors[2] < 2e-3
 
@@ -278,12 +278,11 @@ class Hyper:
     mu_chi: float
 
 
-@dataclass(eq=False)
 class MassPopulation(ai.ConditionalDistribution):
     """ONE mass given ONE hyperparameter configuration."""
 
-    parameter_type = Hyper
-    data_type = float
+    input_type = Hyper
+    output_type = float
 
     def sample_single(self, L, key):
         return L.mu_m + 5.0 * jax.random.normal(key)
@@ -292,21 +291,23 @@ class MassPopulation(ai.ConditionalDistribution):
         return norm.logpdf(m, L.mu_m, 5.0)
 
 
-class SpinPopulation(ai.ConditionalDistribution):
-    """ONE spin given ONE mass and ONE hyperparameter configuration. It is
+@dataclass(frozen=True)
+class SpinPopulation(ai.Distribution):
+    """ONE spin law for ONE mass and ONE hyperparameter configuration. It is
     only ever sampled through its transport; evaluating its density fails."""
 
-    parameter_type = {"mass": float, "L": Hyper}
-    data_type = float
+    output_type = float
     unit_dim = 1
+    mass: jax.Array
+    L: Hyper
 
-    def sample_single(self, *, mass, L, key):
-        return L.mu_chi + 0.01 * mass + 0.1 * jax.random.normal(key)
+    def sample_single(self, key):
+        return self.L.mu_chi + 0.01 * self.mass + 0.1 * jax.random.normal(key)
 
-    def from_unit_single(self, u, *, mass, L):
-        return L.mu_chi + 0.01 * mass + 0.1 * ndtri(u[0])
+    def from_unit_single(self, u):
+        return self.L.mu_chi + 0.01 * self.mass + 0.1 * ndtri(u[0])
 
-    def logpdf_single(self, chi, *, mass, L):
+    def logpdf_single(self, chi):
         raise AssertionError("the spin density must not be evaluated")
 
 
@@ -322,13 +323,12 @@ def test_event_informed_proposal_construction():
     mu_mass_L = mu_mass.reweight(log_values=ai.map(
         lambda m: MassPopulation().logpdf_single(m, L), mu_mass.points))
     mu_binary_L = ai.product(
-        mu_mass_L, SpinPopulation().condition(L=L),
+        mu_mass_L, lambda m: SpinPopulation(m, L),
         combine=lambda m, chi: Binary(mass=m, chi=chi),
-        on="mass", rule=ai.Sobol(N=64, axis="spin_node"), key=1,
+        rule=ai.Sobol(N=64, axis="spin_node"), key=1,
     )
     assert mu_binary_L.integration_axes == ("mass_node", "spin_node")
-    log_l = Detector().logpdf(d, mu_binary_L.points)
-    log_z = ai.log_integrate(log_values=log_l, over=mu_binary_L)
+    log_z = ai.log_integrate(lambda b: Detector().logpdf_single(d, b), over=mu_binary_L)
 
     # Reference: sample complete binaries from the population.
     m = 30.0 + 5.0 * jax.random.normal(jax.random.key(5), (400_000,))

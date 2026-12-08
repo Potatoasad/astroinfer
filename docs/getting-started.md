@@ -90,12 +90,11 @@ d = experiment.sample(coin, N=1000, key=0)
 d
 ```
 
-The result is a single `Flips` object that holds all 1000 experiments, a *batch* of data. Its
-display shows this in three places. The title $\{d_n\}$ marks a collection indexed by $n$, the
-*Batch* line gives $n \in 1\ldots 1000$, and the field `heads` carries the indices $n$ and $i$,
-with shape `(1000, 50)`. The *Dimensions* line lists the core axis `flip` of
-length 50, which belongs to each experiment and is not part of the batch: `d.batch_shape` is
-`(1000,)`.
+The result is a single `Flips` object that holds all 1000 experiments, a *batch* of data.
+`sample` puts the repeats along a new batch axis named `draw`, which the display shows on its
+*Batch* line, and the field `heads` has shape `(1000, 50)`. The *Intrinsic* line lists the core
+axis `flip` of length 50, which belongs to each experiment and is not part of the batch:
+`d.batch_axes` is `("draw",)` and `d.batch_shape` is `(1000,)`.
 
 A batch works like an array of experiments. Indexing selects from it and returns another
 `Flips` object, so `d[:10]` is the first ten experiments and `d[0]` is a single one, with no
@@ -116,9 +115,9 @@ ax.axvline(coin.p, color="#17243D", linestyle="--")
 ax.set(xlabel="fraction of heads in 50 flips", ylabel="experiments");
 ```
 
-`logpdf` evaluates $\log \mathcal{L}(d\mid\theta)$, broadcasting the batch shapes of $d$ and $\theta$
-against each other. Passing the first experiment and a grid of 200 coins gives the likelihood
-as a function of $p$:
+`logpdf` evaluates $\log \mathcal{L}(d\mid\theta)$ for every combination of the batch axes of $d$
+and $\theta$. Passing the first experiment and a grid of 200 coins gives the likelihood as a
+function of $p$, along the grid's batch axis:
 
 ```{code-cell} python
 p_grid = jnp.linspace(0.01, 0.99, 200)

@@ -78,13 +78,34 @@ src.x = 1.0
 ```
 
 `@parameter_dataclass` makes frozen dataclasses unless you pass `frozen=False`. To change a field
-of a frozen object, make a new object with `dataclasses.replace`:
+of a frozen object, make a new object with `replace`, which keeps the axes of the fields you do
+not change:
 
 ```{code-cell} python
-import dataclasses
-
-dataclasses.replace(src, x=1.0)
+src.replace(x=1.0)
 ```
+
+## Parameter objects have no arithmetic
+
+Adding two sources, or multiplying one by a number, raises an error:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+2 * src
+```
+
+The sum of two physical objects is often meaningless (two sources do not add to a third source
+at the summed position), so parameter types do not define `+`, `-`, `*` or `/`. Write the
+arithmetic on the fields, and build the new object with `replace`, or map a function of one
+object over the batch:
+
+```{code-cell} python
+sources.replace(flux=2 * sources.flux), ai.map(lambda s: s.replace(flux=2 * s.flux), sources)
+```
+
+The first result keeps `flux` as one number for the whole batch; the second has computed it once
+per source.
 
 ## A broadcast field is stored as given
 
@@ -123,8 +144,8 @@ Peak(centre=jnp.array([-0.5, 0.0, 0.5]), width=0.3).profile(grid)
 ```
 
 `self.centre` has shape `(3,)` and `grid` has shape `(5,)`. Decorate the method with
-`@batched_method`, which applies `jax.vmap` over every batch axis so that the body only sees one
-object:
+`@batched_method`, which applies `jax.vmap` over every batch axis of `self` so that the body only
+sees one object:
 
 ```{code-cell} python
 @parameter_dataclass
@@ -138,6 +159,30 @@ class BatchedPeak:
 
 BatchedPeak(centre=jnp.array([-0.5, 0.0, 0.5]), width=0.3).profile(grid).shape
 ```
+
+The other arguments of a batched method are shared by every object, so each of the three peaks
+is evaluated on the whole grid of 5 points.
+
+## A plain array passed to `ai.map` is shared
+
+`ai.map` maps a function over the named batch axes of its arguments. A plain JAX array has no
+named axes, so every call receives all of it. Scaling each source's flux by its own factor
+therefore gives every combination:
+
+```{code-cell} python
+scales = jnp.array([1.0, 2.0, 3.0])
+ai.map(lambda s, f: s.flux * f, sources, scales)
+```
+
+Each of the 3 sources multiplied its flux by the whole array, giving a result of shape
+`(3, 3)`. To pair the factors with the sources, give the array the batch axis of the sources:
+
+```{code-cell} python
+ai.map(lambda s, f: s.flux * f, sources, ai.with_axes(scales, sources.batch_axes))
+```
+
+A different name, such as `ai.with_axes(scales, ("scale",))`, gives every combination with a
+named axis for the factors.
 
 ## `sample` needs a key
 
@@ -157,9 +202,18 @@ example by splitting one with `jax.random.split`:
 float(camera.sample(src, key=3).x_hat), float(camera.sample(src, key=3).x_hat)
 ```
 
-## `logpdf` broadcasts batch shapes; it does not pair every combination
+## Unnamed batch axes line up from the right
 
-Evaluating four measurements against three sources fails:
+A batch made without names gets positional axis names: `__batch0` for the last batch dimension,
+`__batch1` for the one before it, and so on. Displays show them as `#0`, `#1`:
+
+```{code-cell} python
+sources.batch_axes
+```
+
+Objects combine by axis name, so two unnamed batches line up from the right, as NumPy arrays do.
+Evaluating four measurements against three sources fails, because both batches have an axis
+`#0` and the sizes differ:
 
 ```{code-cell} python
 :tags: [raises-exception]
@@ -168,77 +222,106 @@ four = camera.sample(Source(x=jnp.zeros(4), flux=1.0), key=0)
 camera.logpdf(four, sources)
 ```
 
-`logpdf` broadcasts the batch shapes of the data and the parameters against each other. When both
-have the same number of batch axes this is NumPy broadcasting, and `(4,)` and `(3,)` do not
-broadcast. To evaluate every source against every measurement,
-pass `outer=True`. The parameter axes come first in the result:
+When the sizes happen to agree, the two batches pair element by element, whether or not that was
+meant. Three measurements of a different set of sources evaluate without complaint against the
+three sources, one value per pair:
 
 ```{code-cell} python
-camera.logpdf(four, sources, outer=True).shape
+three = camera.sample(Source(x=jnp.zeros(3), flux=1.0), key=0)
+camera.logpdf(three, sources).shape
 ```
 
-## A condition with fewer batch axes lines up with the leading data axes
+Name independent batches before combining them. Axes with the same name pair element by element
+and axes with different names give every combination, in the order the axes first appear:
 
-Four draws for each of three sources have batch shape `(3, 4)`, and evaluate against the sources
-directly:
+```{code-cell} python
+measurements = ai.with_axes(four, ("measurement",))
+catalog_sources = ai.with_axes(sources, ("source",))
+camera.logpdf(measurements, catalog_sources)
+```
+
+The result has one value for each of the 4 measurements and 3 sources. Draws from `sample` with
+`N` get a new axis named `draw` after the batch axes of the parameters, so data simulated from
+a batch shares its axis names and evaluates against the same batch:
 
 ```{code-cell} python
 four_each = camera.sample(sources, key=0, N=4)
-camera.logpdf(four_each, sources).shape
+four_each.batch_axes, camera.logpdf(four_each, sources).shape
 ```
 
-The same data with the axes swapped, batch shape `(4, 3)`, fail against the same sources, although
-NumPy would broadcast `(4, 3)` with `(3,)`:
+## Named and unnamed batched fields cannot be mixed
+
+One object whose fields mix a named batch axis with an unnamed batch dimension raises an error:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-swapped = Measurement(x_hat=four_each.x_hat.T, flux_hat=four_each.flux_hat.T)
-camera.logpdf(swapped, sources)
+Source(x=ai.with_axes(jnp.zeros(3), ("star",)), flux=jnp.ones(3))
 ```
 
-When the parameters have fewer batch axes than the data, astroinfer pads them with trailing
-length-1 axes, so that they line up with the leading data axes. NumPy pads with leading axes
-instead. The leading rule matches the layout of `sample`, which puts the sample axes `N` after
-the batch axes of the parameters, so `logpdf(sample(theta, N=n), theta)` always lines up. Every
-conditional distribution follows it, including population models and the distributions in
-[Distributions over parameter types](user-guide/distributions.md). To pair the last data axis with
-the sources, broadcast the sources to the full batch shape yourself:
+astroinfer cannot tell whether the unnamed dimension of `flux` is the `star` axis or another
+batch. Name it with `ai.with_axes`, or pass `batch_axes=` to the constructor, which names the
+unnamed batch dimensions of every field:
 
 ```{code-cell} python
-camera.logpdf(swapped, sources.broadcast((4, 3))).shape
+Source(x=ai.with_axes(jnp.zeros(3), ("star",)), flux=jnp.ones(3), batch_axes=("star",)).batch_axes
 ```
 
-## Only parameter objects are batched
+## Boolean masks work only outside `jax.jit`
 
-A mixture whose weights depend on a fraction `f_faint` takes the fraction as a condition. Passing
-one fraction per source as a plain array fails:
+Indexing a batch with a boolean mask selects the matching objects:
+
+```{code-cell} python
+sources[sources.x > -0.1]
+```
+
+The size of the result depends on the values of the mask, and JAX needs every shape before it
+runs. Under `jax.jit`, `jax.grad` or inside a NumPyro model, a boolean mask raises an error:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-faint = Source.distribution(x=dist.Uniform(-1.0, 1.0), flux=dist.TruncatedNormal(1.0, 0.2, low=0.0))
-bright = Source.distribution(x=dist.Uniform(-1.0, 1.0), flux=dist.TruncatedNormal(3.0, 1.0, low=0.0))
-groups = ai.mixture([faint, bright], weights=lambda f_faint: jnp.stack([f_faint, 1.0 - f_faint]))
-groups.sample(key=0, f_faint=jnp.array([0.1, 0.5, 0.9]))
+jax.jit(lambda s: s[s.x > -0.1])(sources)
 ```
 
-`sample` and `logpdf` batch only the arguments that are parameter objects (or dicts and
-DataFrames given for an argument declared with a parameter type). A number, a plain array or an
-untyped dict reaches every single call whole. Here the weight function received all three
-fractions for one source and returned weights of shape `(2, 3)`. Wrap per-object values in a
-parameter type to batch them:
+Inside traced code, keep the shape fixed and use `jnp.where` to replace the values you do not
+want, or select with integer indices computed outside the trace.
+
+## A conditional law takes one structured input
+
+A mixture whose weights depend on a fraction `f_faint` is a conditional law. Its input is one
+object of the type given as `input_type`, and the weight function receives one such object:
 
 ```{code-cell} python
 @parameter_dataclass
 class Fraction:
     f_faint: float = parameter()
 
-groups = ai.mixture([faint, bright], weights=lambda frac: jnp.stack([frac.f_faint, 1.0 - frac.f_faint]))
-groups.sample(key=0, frac=Fraction(f_faint=jnp.array([0.1, 0.5, 0.9]))).batch_shape
+faint = Source.distribution(x=dist.Uniform(-1.0, 1.0), flux=dist.TruncatedNormal(1.0, 0.2, low=0.0))
+bright = Source.distribution(x=dist.Uniform(-1.0, 1.0), flux=dist.TruncatedNormal(3.0, 1.0, low=0.0))
+groups = ai.mixture([faint, bright],
+                    weights=lambda frac: jnp.stack([frac.f_faint, 1.0 - frac.f_faint]),
+                    input_type=Fraction)
 ```
 
-A value shared by every object, such as a single number, needs no wrapping.
+Passing the fractions as a plain array fails:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+groups.sample(jnp.array([0.1, 0.5, 0.9]), key=0)
+```
+
+The weight function received an array, which has no field `f_faint`. Wrap the values in the input
+type. A batch of inputs gives one law per input, and `N` adds a draw axis after the input's batch
+axes:
+
+```{code-cell} python
+groups.sample(Fraction(f_faint=jnp.array([0.1, 0.5, 0.9])), key=0, N=5).batch_axes
+```
+
+When a law depends on several things, such as the masses of a binary and the hyperparameters,
+define a parameter type with one field for each and pass one object of it.
 
 ## Population models check the order of their variables
 
@@ -267,9 +350,9 @@ The model is built once and checked then, so these mistakes raise immediately in
 wrong draws inside a sampler. Put `x` first, or declare it with `external=` and pass its values
 with `conditioned_on=` when sampling.
 
-## Fixed fields of a structured distribution are not random
+## Fixed fields of a typed distribution are not random
 
-A structured distribution with a field given as a value gives $-\infty$ to any object whose field
+A typed distribution with a field given as a value gives $-\infty$ to any object whose field
 differs from that value, even by a little:
 
 ```{code-cell} python
@@ -277,10 +360,10 @@ on_axis = Source.distribution(x=0.0, flux=dist.Uniform(0.0, 10.0))
 on_axis.logpdf(Source(x=jnp.array([0.0, 0.01]), flux=3.0))
 ```
 
-A field given a value is a fixed field. It is neither drawn nor given a density, and
-`logpdf` checks it against the declared value with a relative tolerance of $10^{-6}$. A field
-left out of `distribution(...)` that has a default in the dataclass is fixed at its default, which
-is easy to miss:
+A field given a value is a fixed field. Every draw holds the value, the field gets no density, and
+`logpdf` compares it with the declared value for equality. A field left out of `distribution(...)`
+that has a default in the dataclass is fixed at its default, which is easy to miss. The
+`fixed` attribute lists the fixed fields:
 
 ```{code-cell} python
 @parameter_dataclass
@@ -288,34 +371,48 @@ class Star:
     flux: float = parameter()
     distance: float = parameter(default=10.0)
 
-Star.distribution(flux=dist.Uniform(0.0, 10.0)).fixed_paths()
+Star.distribution(flux=dist.Uniform(0.0, 10.0)).fixed
 ```
 
 Give the field a distribution to make it random.
 
-## NumPyro distributions for fields with core axes need `.to_event`
+## Field laws get their event dimensions from the field
 
-A field with a core axis of four channels rejects a NumPyro distribution with four parameters:
+A field with a core axis takes its core dimensions from the right end of the batch shape of the
+NumPyro distribution you give it. For a field with four channels, `dist.LogNormal(jnp.zeros(4), 1.0)`
+(batch shape `(4,)`) becomes one law over a spectrum of four channels, as if you had written
+`.to_event(1)`:
 
 ```{code-cell} python
-:tags: [raises-exception]
-
 @parameter_dataclass
 class Spectrum:
     flux: float = parameter(index=("channel",))
 
-Spectrum.distribution(flux=dist.LogNormal(jnp.zeros(4), 1.0))
+spectra = Spectrum.distribution(flux=dist.LogNormal(jnp.zeros(4), 1.0))
+spectra.batch_shape, spectra.sample(key=0, N=3).flux.shape
 ```
 
-`dist.LogNormal(jnp.zeros(4), 1.0)` has batch shape `(4,)`: it is four independent distributions,
-and its `log_prob` returns four values. A structured distribution needs one scalar log density
-per field value, so a field with $k$ core axes needs a distribution with an empty batch shape and
-$k$ event dimensions. `.to_event(1)` turns the batch axis into an event axis:
+The law has an empty batch shape, and three draws hold three spectra of four channels. Any batch
+dimensions to the left of the field's core dimensions become batch axes of the typed law, with
+positional names. A law with batch shape `(5, 4)` is a batch of 5 laws over spectra:
 
 ```{code-cell} python
-spectra = Spectrum.distribution(flux=dist.LogNormal(jnp.zeros(4), 1.0).to_event(1))
-spectra.sample(key=0, N=3).flux.shape
+Spectrum.distribution(flux=dist.LogNormal(jnp.zeros((5, 4)), 1.0)).batch_axes
 ```
+
+A distribution whose batch shape is too short for the field raises an error, since astroinfer
+does not guess how to make four channels out of one scalar law:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+Spectrum.distribution(flux=dist.LogNormal(0.0, 1.0))
+```
+
+Give the law parameters with the shape of the field, here `dist.LogNormal(jnp.zeros(4), 1.0)`.
+An event dimension that is already there, as for a `MultivariateNormal` or after your own
+`.to_event(1)`, is kept as it is. The conversion applies only to fields of a parameter type:
+`ai.as_distribution(dist.LogNormal(jnp.zeros(4), 1.0))` keeps NumPyro's batch shape `(4,)`.
 
 ## A mixture picks one component for the whole object
 
@@ -346,7 +443,7 @@ drawn = field_by_field.sample(key=0, N=10_000)
 float(jnp.corrcoef(drawn.x, drawn.flux)[0, 1])
 ```
 
-The correlation is now close to zero, $-0.008$. The label is not a variable of the mixture: `logpdf` sums over it with `logsumexp`.
+The correlation is now close to zero, $-0.005$. The label is not a variable of the mixture: `logpdf` sums over it with `logsumexp`.
 
 ## Leaves without a closed-form quantile are slow
 
@@ -376,138 +473,58 @@ The draws are still differentiable in the hyperparameters. Prefer leaves with a 
 quantile in code that runs many times, such as a population likelihood. A leaf you write yourself
 can provide one through `cond_ppf`.
 
-## `as_generative` needs a closed-form quantile or finite bounds
+## Sobol points and quadrature need a transport
 
-A structured distribution whose flux follows a Gamma distribution with a shape hyperparameter `k`
-cannot be converted to the generative backend:
-
-```{code-cell} python
-:tags: [raises-exception]
-
-from typing import Any
-
-from numpyro.distributions import constraints
-
-gamma_flux = Source.distribution(
-    x=dist.Uniform(-1.0, 1.0), flux=lambda L: dist.Gamma(L["k"], 1.0)
-).given(Any)
-gamma_flux.as_generative()
-```
-
-`as_generative` draws each field by pushing a uniform number through the inverse of its CDF. It
-uses NumPyro's closed-form `icdf` for a short list of distributions (Uniform, Normal, LogNormal,
-Exponential, Cauchy, Logistic and the truncations of Normal, Cauchy and Logistic) and bisection on
-the CDF for the rest. Bisection needs a finite interval, and the support of a Gamma distribution
-is unbounded. Declare a bounded support on the field that holds nearly all of the distribution's
-mass, or use a distribution from the list. The declared support is used for fields given a
-function or `ai.conditional`; for a field given a NumPyro distribution directly, only the
-distribution's own support counts:
-
-```{code-cell} python
-@parameter_dataclass
-class BoundedSource:
-    x: float = parameter()
-    flux: float = parameter(support=constraints.interval(0.0, 50.0))
-
-converted = BoundedSource.distribution(
-    x=dist.Uniform(-1.0, 1.0), flux=lambda L: dist.Gamma(L["k"], 1.0)
-).given(Any).as_generative()
-float(converted.sample({"k": 3.0}, key=0, N=10_000).flux.mean())
-```
-
-The mean is 3.0, that of a Gamma distribution with shape 3 and rate 1. Bisection inside an interval that cuts off part
-of the distribution truncates the draws without renormalizing them.
-
-## A converted Beta field has no gradient in its shape parameters
-
-A Beta field converts, but differentiating its draws with respect to a hyperparameter that sets
-its shape fails:
+`ai.Sobol` and `ai.Quadrature` place points in the unit cube and push them through the law's
+*transport*, a map from uniform numbers to draws. A law has one when NumPyro gives a closed-form
+inverse CDF, for multivariate normals, and, by bisection on the CDF, for scalar laws with finite
+support. A Gamma field has none of these, so Sobol integration over it fails:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-spin_like = Source.distribution(
-    x=dist.Uniform(-1.0, 1.0), flux=lambda L: dist.Beta(L["a"], 2.0)
-).given(Any).as_generative()
-seeds = spin_like.make_seeds(0, 1000)
-jax.grad(lambda a: spin_like.sample({"a": a}, seeds=seeds).flux.mean())(3.0)
+gamma_flux = Source.distribution(x=dist.Uniform(-1.0, 1.0), flux=dist.Gamma(3.0, 1.0))
+ai.integrate(lambda s: s.flux, over=gamma_flux, rule=ai.Sobol(1024), key=0)
 ```
 
-A Beta field is drawn by bisection on its CDF, the regularized incomplete beta function, and the
-gradient of the draw with respect to $\Lambda$ needs the derivative of that function with respect
-to its shape parameters, which JAX does not provide. The `Beta` leaf of `astroinfer.generative`
-has the same limitation. Fixed shape parameters are fine. When $\Lambda$ must set the shape, use a
-distribution with a closed-form quantile, such as a `TruncatedNormal` on $[0, 1]$, or pass the
-unconverted distribution to `PopulationLikelihood` with a proposal, which needs only its `logpdf`.
+`unit_dim` is `None` for a law without a transport. `ai.MonteCarlo` needs only `sample`, so it
+works for any law that can be sampled:
 
-## Mixture weights in `as_generative` may read a field drawn earlier
+```{code-cell} python
+float(ai.integrate(lambda s: s.flux, over=gamma_flux, rule=ai.MonteCarlo(10_000), key=0))
+```
 
-A mixture field whose weights depend on another field of the same object names that field as a
-condition. Here the fraction of bright sources rises with the position, but sampling the
-structured distribution fails:
+The mean is 3.02, against 3 for a Gamma distribution with shape 3 and rate 1. For Sobol points or
+quadrature, use a law with a closed-form inverse CDF or a finite support, such as a
+`TruncatedNormal`.
+
+## Sobol integrals over a Beta law have no gradient in its shape
+
+A Beta field has a transport, by bisection on its CDF, and Sobol integration over it works. Its
+gradient with respect to a shape parameter fails:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-@parameter_dataclass
-class Position:
-    x: float = parameter()
+def mean_flux(a, rule):
+    law = Source.distribution(x=dist.Uniform(-1.0, 1.0), flux=dist.Beta(a, 2.0))
+    return ai.integrate(lambda s: s.flux, over=law, rule=rule, key=0)
 
-@parameter_dataclass
-class Brightness:
-    flux: float = parameter()
-
-@parameter_dataclass
-class Located:
-    position: Position
-    brightness: Brightness
-
-def bright_fraction(position, hyper):
-    w = jax.nn.sigmoid(position.x / hyper["width"])
-    return jnp.stack([1.0 - w, w])
-
-located_prior = Located.distribution(
-    position=Position.distribution(x=dist.Uniform(-1.0, 1.0)),
-    brightness=ai.mixture(
-        [Brightness.distribution(flux=dist.Uniform(0.0, 2.0)),
-         Brightness.distribution(flux=dist.Uniform(2.0, 6.0))],
-        weights=bright_fraction,
-        support={"flux": constraints.interval(0.0, 6.0)},
-    ),
-)
-located_prior.sample(key=0, N=3, hyper={"width": 0.2})
+jax.grad(mean_flux)(3.0, ai.Sobol(1024))
 ```
 
-The structured distribution is conditioned on `position` and `hyper`, the arguments of the weight
-function. Its own `sample` and `logpdf` treat both as conditions you supply, and a `position`
-passed this way is not the position drawn for the same object. `as_generative` instead fills a
-condition whose name is a top-level field with the value drawn for that field, and passes
-$\Lambda$ as the other condition:
+The gradient of a draw made by bisection needs the derivative of the CDF, the regularized
+incomplete beta function, with respect to its shape parameters, which JAX does not provide.
+NumPyro's Beta sampler has a reparameterized gradient, so `ai.MonteCarlo` differentiates:
 
 ```{code-cell} python
-located = located_prior.as_generative()
-draws = located.sample({"width": 0.2}, key=0, N=10_000)
-right, left = draws.position.x > 0.5, draws.position.x < -0.5
-float(draws.brightness.flux[right].mean()), float(draws.brightness.flux[left].mean())
+float(jax.grad(mean_flux)(3.0, ai.MonteCarlo(20_000)))
 ```
 
-Sources on the right have a mean flux of 4.0 and sources on the left 1.1. The density of the
-converted population is the native one with the drawn field passed as the condition:
-
-```{code-cell} python
-L = {"width": 0.2}
-float(jnp.max(jnp.abs(located.logpdf(draws, L)
-                      - located_prior.logpdf(draws, position=draws.position, hyper=L))))
-```
-
-The field must come before the mixture in the draw order. With the mixture first, the conversion
-fails:
-
-```{code-cell} python
-:tags: [raises-exception]
-
-located_prior.with_order(["brightness", "position.x"]).as_generative()
-```
+The estimate is 0.0799; the exact derivative of the mean $a/(a+2)$ at $a=3$ is 0.08. The
+`Beta` leaf of `astroinfer.generative` has the same limitation. Fixed shape parameters are fine.
+When a hyperparameter must set the shape and you want Sobol points, use a distribution with a
+closed-form quantile, such as a `TruncatedNormal` on $[0, 1]$.
 
 ## `ai.infer` traces the model's array arguments
 
@@ -623,22 +640,22 @@ ai.Catalog.load(root, types=[Source, Measurement])
 
 Classes defined in an installed package load without `types=`.
 
-## A catalog posterior must have one draw axis
+## Posterior draws need named sample axes
 
-A posterior whose draws have a chain axis and a draw axis cannot be added to a catalog:
+A posterior whose draws have a chain axis and a draw axis without names is rejected:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
 chains = Source(x=jnp.zeros((2, 500)), flux=jnp.ones((2, 500)))
-catalog.add_event("two_chains", ai.PosteriorData(theta=chains))
+ai.PosteriorData(theta=chains)
 ```
 
-The catalog resamples each event along a single draw axis. Flatten the chains before building the
-`PosteriorData`:
+`PosteriorData` cannot tell which unnamed dimension holds the chains. Name the sample axes with
+`sample_dims=`; the catalog then flattens the chains into one draw axis when it adds the event:
 
 ```{code-cell} python
-catalog.add_event("two_chains", ai.PosteriorData(theta=chains.reshape_batch((1000,))))
+catalog.add_event("two_chains", ai.PosteriorData(theta=chains, sample_dims=("chain", "draw")))
 catalog.eventnames
 ```
 

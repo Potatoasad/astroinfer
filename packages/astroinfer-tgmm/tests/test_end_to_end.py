@@ -120,3 +120,67 @@ def test_one_column_block_structure():
     cat.register_representation("tgmm", TGMMFitter(config))
     assert cat.fit("tgmm") == ["a"]
     assert cat.dataproduct(representation="tgmm")["z"].shape == (1, 2, 1000)
+
+
+@parameter_dataclass
+class JustXY:
+    x: float
+    y: float
+
+
+def test_measure_from_real_fits(catalog):
+    """Sampled-only export (the fixture's x and y share a covariance block):
+    the measure reproduces the padded data product's prior-recycling sum."""
+    opts = dict(analytic_columns=[], sampled_columns=["x", "y"])
+    events = catalog.measure(representation="tgmm", target="likelihood", sampled_type=JustXY, **opts)
+    assert events.batch_axes == ("event",)
+    assert events.integration_layout.sizes == {"component": 3, "pe_node": 50}
+    got = events.log_integrate(lambda node: -0.5 * node.sampled.x ** 2)
+    from astroinfer.catalog import event_seed
+
+    ref = []
+    for e in catalog.eventnames:
+        dp = catalog.get_fit(e, "tgmm").dataproduct(N=50, seed=event_seed(catalog.seed, e), **opts)
+        w, x, prior = dp["weights"], dp["x"], dp["prior"]
+        ref.append(np.log(np.sum(w[:, None] * np.exp(-0.5 * x ** 2) / prior) / 50))
+    np.testing.assert_allclose(np.asarray(got.values), ref, rtol=1e-9)
+    with pytest.raises(ValueError, match="shares a covariance block"):
+        catalog.measure(representation="tgmm", target="likelihood", sampled_type=JustXY)
+
+
+@parameter_dataclass
+class JustY:
+    y: float
+
+
+def test_hybrid_measure_from_a_real_fit():
+    """Analytic x (a diagonal fit), sampled y: the overlap with a truncated
+    Gaussian in x matches quadrature over each component's kernel."""
+    import jax.numpy as jnp
+    from astroinfer import log_overlap
+    from astroinfer.catalog import event_seed
+    from scipy.stats import truncnorm
+
+    from astroinfer_tgmm import TruncatedGaussian, TruncatedGaussianOverlap
+
+    cat = Catalog({"a": make_posterior(1)}, raw=["x", "y"])
+    cat.register_representation("tgmm", TGMMFitter(TGMMConfig(
+        columns=["x", "y"], K=2, cov="diag", limits={"x": (-10, 10), "y": (0, 1)}, n_samples=2000,
+        analytic_columns=["x"], sampled_columns=["y"], N=40, fit_kwargs=QUIET)))
+    cat.fit("tgmm")
+    events = cat.measure(representation="tgmm", target="likelihood", sampled_type=JustY)
+    pop_x = TruncatedGaussian(jnp.array([0.3]), jnp.array([1.5]), jnp.array([-10.0]), jnp.array([10.0]))
+    got = events.log_integrate(lambda node: jnp.log(node.sampled.y)
+                               + log_overlap(node.analytic, pop_x, rule=TruncatedGaussianOverlap()))
+
+    fit = cat.get_fit("a", "tgmm")
+    dp = fit.dataproduct(N=40, seed=event_seed(cat.seed, "a"), analytic_columns=["x"], sampled_columns=["y"])
+    t, wq = np.polynomial.legendre.leggauss(2000)
+    xs, wq = 10.0 * t, 10.0 * wq
+    g = truncnorm.pdf(xs, (-10 - 0.3) / 1.5, (10 - 0.3) / 1.5, loc=0.3, scale=1.5)
+    total = 0.0
+    for k in range(fit.K):
+        m, s = dp["x_mu_kernel"][k], dp["x_sigma_kernel"][k]
+        kernel = truncnorm.pdf(xs, (-10 - m) / s, (10 - m) / s, loc=m, scale=s)
+        total += dp["weights"][k] * np.mean(dp["y"][k] / dp["prior"][k]) * np.sum(wq * kernel * g)
+    np.testing.assert_allclose(float(got.values[0]), np.log(total), rtol=1e-8)

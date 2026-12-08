@@ -1,71 +1,61 @@
 """Integrating latent values out of a model in closed form.
 
-In a model, ``ai.sample(name, prior, ..., marginalize=True)`` creates no sample site. It
-returns a *stand-in* for the value, an object of the right type and shape filled with NaN,
-and records the prior. The observed ``ai.sample`` site that receives the stand-in among its
-conditions replaces the prior and its own likelihood by their integral over the value,
+In a model, ``ai.sample(name, prior, inputs, marginalize=True)`` creates no sample site.
+It returns a *stand-in* for the value, an object of the right type and batch axes filled
+with NaN, and records the prior. The observed ``ai.sample`` site that receives the stand-in
+in its inputs replaces the prior and its own likelihood by their integral over the value,
 computed in closed form by a *rule*, and adds it to the model as one factor per element of
 the value's batch. The sampler never sees the value. After sampling, ``ai.infer`` draws the
-value from its distribution given the data, once per posterior draw, and puts it in the
-posterior's theta as for an ordinary site.
+value from its law given the data, once per posterior draw.
 
 A rule comes from one of two places, tried in this order.
 
 Pair rule
     A class registered with ``@pair(PriorClass, LikelihoodClass)``, with the methods::
 
-        log_marginal(self, prior, likelihood, data, prior_conditions, likelihood_conditions)
-        draw(self, key, prior, likelihood, data, prior_conditions, likelihood_conditions)
+        log_marginal(self, prior, likelihood, data, prior_inputs, likelihood_inputs)
+        draw(self, key, prior, likelihood, data, prior_inputs, likelihood_inputs)
 
-    ``prior`` and ``likelihood`` are the distribution objects; the other arguments are for one
-    element of the value's batch. Conditions are passed as the schema gives them: the object
-    for a single type, a tuple for a tuple schema, a dict for a mapping schema, None for no
-    conditions. The value inside ``likelihood_conditions`` is the stand-in and must not be
-    read. ``draw`` returns one element of the value, in its type.
+    ``prior`` and ``likelihood`` are the law objects; the other arguments are for ONE element
+    of the value's batch (``prior_inputs`` is None for an unconditional prior). The stand-in
+    inside ``likelihood_inputs`` must not be read. ``draw`` returns one value, in its type.
 
 Conjugate family
     A ``ConjugateFamily`` named by the classes. The likelihood class declares
     ``conjugate_likelihood = {path: Family}`` and implements
-    ``conjugate_likelihood_single(path, d, *conditions)``, which describes the likelihood as a
-    function of the value at ``path``. The prior is either a NumPyro distribution that
-    ``Family.from_numpyro`` understands, or a ``ConditionalDistribution`` that declares
-    ``conjugate_prior = Family`` and implements ``conjugate_prior_single(*conditions)``. Each
-    family documents what the two methods return.
+    ``conjugate_likelihood_single(path, data, inputs)``, which describes ONE measurement as a
+    function of the value at ``path`` in its inputs (dotted fields, ``""`` for the whole
+    input). The prior is a NumPyro distribution that ``Family.from_numpyro`` understands, or
+    a law that declares ``conjugate_prior = Family`` and implements
+    ``conjugate_prior_single(inputs)`` (``conjugate_prior_single()`` for an unconditional
+    law). Each family documents what the two methods return.
 
-``path`` locates the value in the likelihood's conditions: its first part is a condition name
-for a mapping schema or an index for a tuple schema; the rest are fields. For a single
-condition, the path is a field of it, or ``""`` for the whole condition.
-
-Limits of this version: the value must be used by exactly one observed site; the prior must
-be a NumPyro distribution or a ``ConditionalDistribution`` other than a structured
-distribution; anything else that reads the value sees NaN.
+The Gaussian families use the core Gaussian algebra (``GaussianFactor``); this module only
+adapts sites to it. Limits: the value must be used by exactly one observed site; the prior
+cannot be a ``Type.distribution(...)`` law; anything else that reads the value sees NaN.
 """
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from math import prod
 from typing import Any
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import numpyro
 import numpyro.distributions as dist
+from astroinfer_core._batch import attach, discover, is_named
+from astroinfer_core._random import keys_for
+from astroinfer_core.distributions import _StructuredDistribution
+from astroinfer_core.gaussian import CholeskyCovariance
 from jax.flatten_util import ravel_pytree
-from jax.scipy.linalg import solve_triangular
 from jax.scipy.special import gammaln
-from numpyro.distributions import Distribution
-from numpyro.primitives import _PYRO_STACK, apply_stack
 
-from .distributions.base import (
-    ConditionalDistribution,
-    _vmapped,
-    broadcast_batch,
-    combine_batches,
-    over_batch,
-)
-from .parameters import Parameters
+from .axes import AxisLayout, NamedArray, map
+from .distributions import ConditionalDistribution, Distribution, as_distribution
+from .numerics import Gaussian, GaussianFactor
+from .parameters import Parameters, VectorLayout
 
 __all__ = [
     "ConjugateFamily",
@@ -75,8 +65,6 @@ __all__ = [
     "drawing",
     "pair",
 ]
-
-META = "astroinfer"
 
 
 # ============================================================
@@ -88,32 +76,25 @@ class ConjugateFamily:
     A family of priors and the likelihoods it is conjugate to.
 
     Subclasses implement ``log_marginal`` and ``draw``, and ``from_numpyro`` if a NumPyro
-    distribution can be the prior. All three work on one element of the value's batch. The
-    likelihood may carry extra leading axes, when the value is shared by several elements of
+    distribution can be the prior. All three work on ONE element of the value's batch. The
+    likelihood may carry extra leading axes when the value is shared by several elements of
     the likelihood's batch (a value outside a plate observed inside it); every element of
     those axes is an independent measurement of the same value.
     """
 
     def from_numpyro(self, distribution):
-        """The prior's description, from a NumPyro distribution.
-
-        Returns arrays whose leading axes are ``distribution.batch_shape``.
-        """
+        """The prior's description, from ONE NumPyro distribution."""
         raise TypeError(
             f"{type(self).__name__} does not take a NumPyro {type(distribution).__name__} "
             "as the prior"
         )
 
     def log_marginal(self, prior, likelihood):
-        """log of the integral over the value of prior(value) times likelihood(value)."""
+        """``log ∫ prior(x) likelihood(x) dx``."""
         raise NotImplementedError
 
     def draw(self, key, prior, likelihood):
-        """One draw of the value given the likelihood, as a flat array.
-
-        The array has the value's elements in the order of ``jax.flatten_util.ravel_pytree``
-        (fields in declaration order); a scalar value is an array of one element.
-        """
+        """One draw of x given the likelihood, as a flat array (``ravel_pytree`` order)."""
         raise NotImplementedError
 
 
@@ -126,19 +107,17 @@ def _normal_pair(p):
 
 class NormalNormal(ConjugateFamily):
     """
-    A scalar value x with a Normal prior, measured with Normal errors.
+    A scalar x with prior ``Normal(loc, scale)``, measured as ``y ~ Normal(x, error)``.
 
-    Prior: ``(loc, scale)`` or ``dist.Normal(loc, scale)``.
-    Likelihood: ``(observed, error)``, meaning observed ~ Normal(x, error), or
-    ``dist.Normal(observed, error)``, the likelihood as a density in x. The arrays may have
-    any shape; every element is one measurement of x.
+    Prior: ``(loc, scale)`` or ``dist.Normal(loc, scale)``. Likelihood: ``(observed, error)``
+    or ``dist.Normal(observed, error)``, a density in x; every array element is one
+    measurement of x.
     """
 
     def from_numpyro(self, distribution):
         if not isinstance(distribution, dist.Normal):
             return super().from_numpyro(distribution)
-        b = tuple(distribution.batch_shape)
-        return (jnp.broadcast_to(distribution.loc, b), jnp.broadcast_to(distribution.scale, b))
+        return distribution.loc, distribution.scale
 
     @staticmethod
     def _sums(prior, likelihood):
@@ -164,19 +143,17 @@ class NormalNormal(ConjugateFamily):
 
 class GammaPoisson(ConjugateFamily):
     """
-    A rate r with a Gamma prior, measured by Poisson counts.
+    A rate r with prior ``Gamma(concentration, rate)``, measured as
+    ``counts ~ Poisson(r * exposure)``.
 
-    Prior: ``(concentration, rate)`` or ``dist.Gamma(concentration, rate)``.
-    Likelihood: ``(counts, exposure)``, meaning counts ~ Poisson(r * exposure). The arrays may
-    have any shape; every element is one count.
+    Prior: ``(concentration, rate)`` or ``dist.Gamma``. Likelihood: ``(counts, exposure)``;
+    every array element is one count.
     """
 
     def from_numpyro(self, distribution):
         if not isinstance(distribution, dist.Gamma):
             return super().from_numpyro(distribution)
-        b = tuple(distribution.batch_shape)
-        return (jnp.broadcast_to(distribution.concentration, b),
-                jnp.broadcast_to(distribution.rate, b))
+        return distribution.concentration, distribution.rate
 
     @staticmethod
     def _prior(prior):
@@ -186,8 +163,7 @@ class GammaPoisson(ConjugateFamily):
 
     def log_marginal(self, prior, likelihood):
         a, b = self._prior(prior)
-        k, t = likelihood
-        k, t = jnp.broadcast_arrays(k, t)
+        k, t = jnp.broadcast_arrays(*likelihood)
         K, T = jnp.sum(k), jnp.sum(t)
         const = jnp.sum(k * jnp.log(t) - gammaln(k + 1))
         return const + gammaln(a + K) - gammaln(a) + a * jnp.log(b) - (a + K) * jnp.log(b + T)
@@ -199,111 +175,107 @@ class GammaPoisson(ConjugateFamily):
 
 
 def _pack(value):
-    """A parameter object or array as a flat vector, in ravel_pytree order."""
-    return ravel_pytree(value)[0]
+    """ONE value as its vector of coordinates (``VectorLayout`` order)."""
+    if isinstance(value, Parameters):
+        return VectorLayout.from_template(value).pack(value)
+    return jnp.reshape(jnp.asarray(value), (-1,))
 
 
-def _pack_rows(design, n_lead):
-    """``(..., K)`` from a design given as an array or as a batched parameter object."""
+def _pack_rows(design):
+    """``S + (n, K)`` from a design given as an array or as a batch of typed rows."""
     if not isinstance(design, Parameters):
         return jnp.asarray(design)
-    b = design.batch_shape
-    flat = design.broadcast().reshape_batch((prod(b),))
-    rows = jax.vmap(_pack)(flat)
-    return rows.reshape(b + rows.shape[-1:])
+    specs = type(design).flat_field_specs()
+    leaves = design.broadcast().to_flat_dict()
+    cols = []
+    for path, v in leaves.items():
+        v = jnp.asarray(v)
+        rank = len(specs[path].index)
+        cols.append(v.reshape(v.shape[: v.ndim - rank] + (-1,)))
+    return jnp.concatenate(cols, axis=-1)
 
 
 class LinearGaussian(ConjugateFamily):
     """
-    A value a with a Gaussian prior, and data that are Gaussian with a mean linear in a.
+    A value a (K coordinates in ``VectorLayout`` order) with prior ``N(mean, L Lᵀ)``,
+    observed as ``y ~ N(design a + offset, C)``.
 
-    The value is packed into a vector of K numbers in ``ravel_pytree`` order (fields in
-    declaration order); the prior and the design can be given as objects of the value's
-    type, so that the order never has to be written out.
+    Prior: ``(mean, scale_tril)``, with ``mean`` a vector or a value of a's type and
+    ``scale_tril`` a (K, K) Cholesky factor or a value of a's type holding standard
+    deviations; from NumPyro: ``MultivariateNormal``, ``Normal`` or ``Normal(...).to_event(n)``.
 
-    Prior: ``(mean, scale_tril)``, where ``mean`` is a vector of K numbers or an object of
-    the value's type, and ``scale_tril`` is a (K, K) Cholesky factor of the covariance, or an
-    object of the value's type holding standard deviations (a diagonal covariance). From
-    NumPyro: ``MultivariateNormal``, ``Normal``, or ``Normal(...).to_event(n)``.
+    Likelihood: a dict with
 
-    Likelihood: a dict with the keys
-
-        observed          S + (n,): the data
-        design            S + (n, K), or an object of the value's type with batch shape S + (n,):
-                          the mean of observed[j] is design[j] . a + offset[j]
+        observed          S + (n,)
+        design            S + (n, K), or a value of a's type with batch shape S + (n,)
         noise_cov         S + (n, n), or
-        noise_scale_tril  S + (n, n): the noise, independent between the blocks along S
+        noise_scale_tril  S + (n, n): independent between the blocks along S
         offset            optional, S + (n,)
         mask              optional, S + (n,); rows with 0 are left out (needs noise_cov)
+
+    Every block is one ``GaussianFactor``; the integral is ``GaussianFactor.marginalize``.
     """
 
     def from_numpyro(self, distribution):
-        d, b = distribution, tuple(distribution.batch_shape)
+        d = distribution
         if isinstance(d, dist.MultivariateNormal):
-            K = d.event_shape[-1]
-            return (jnp.broadcast_to(d.loc, b + (K,)), jnp.broadcast_to(d.scale_tril, b + (K, K)))
+            return d.loc, d.scale_tril
         if isinstance(d, dist.Independent):
             d = d.base_dist
         if isinstance(d, dist.Normal):
-            full = tuple(d.batch_shape)
-            loc = jnp.broadcast_to(d.loc, full).reshape(b + (-1,))
-            scale = jnp.broadcast_to(d.scale, full).reshape(b + (-1,))
-            return loc, scale[..., :, None] * jnp.eye(scale.shape[-1])
+            scale = jnp.reshape(jnp.broadcast_to(d.scale, d.batch_shape), (-1,))
+            loc = jnp.reshape(jnp.broadcast_to(d.loc, d.batch_shape), (-1,))
+            return loc, jnp.diag(scale)
         return super().from_numpyro(distribution)
 
     @staticmethod
     def _prior(prior):
         mean, scale = prior
-        mean = _pack(mean) if isinstance(mean, Parameters) else jnp.reshape(mean, (-1,))
-        if isinstance(scale, Parameters):
-            scale = jnp.diag(_pack(scale))
-        return mean, jnp.asarray(scale)
+        mean = _pack(mean)
+        scale = jnp.diag(_pack(scale)) if isinstance(scale, Parameters) else jnp.asarray(scale)
+        return Gaussian(mean, jnp.broadcast_to(scale, mean.shape * 2))
 
     @staticmethod
-    def _information(likelihood, K):
-        """``(P, h, c)``: log L(a) = c + h . a - a . P a / 2."""
+    def factor(likelihood, K):
+        """The likelihood as ONE ``GaussianFactor`` of the K coefficients."""
         y = jnp.asarray(likelihood["observed"])
         n = y.shape[-1]
-        M = _pack_rows(likelihood["design"], y.ndim - 1)
-        M = jnp.broadcast_to(M, y.shape + (K,))
-        y = y - jnp.broadcast_to(likelihood.get("offset", 0.0), y.shape)
+        M = jnp.broadcast_to(_pack_rows(likelihood["design"]), y.shape + (K,))
+        offset = jnp.broadcast_to(likelihood.get("offset", 0.0), y.shape)
         mask = likelihood.get("mask")
         if "noise_cov" in likelihood:
             C = jnp.broadcast_to(likelihood["noise_cov"], y.shape + (n,))
             m = jnp.ones_like(y) if mask is None else jnp.broadcast_to(mask, y.shape).astype(y.dtype)
+            # A masked row has unit variance and zero data and design: it adds only its
+            # normalization, which is removed below.
             C = C * m[..., :, None] * m[..., None, :] + (1 - m)[..., :, None] * jnp.eye(n)
             L = jnp.linalg.cholesky(C)
-            y, M = y * m, M * m[..., None]
-            count = jnp.sum(m)
+            y, M, offset = y * m, M * m[..., None], offset * m
+            dropped = jnp.sum(1 - m)
         else:
             if mask is not None:
                 raise ValueError("LinearGaussian: a mask needs noise_cov, not noise_scale_tril")
             L = jnp.broadcast_to(likelihood["noise_scale_tril"], y.shape + (n,))
-            count = y.size
-        L, y, M = L.reshape(-1, n, n), y.reshape(-1, n), M.reshape(-1, n, K)
-        solve = jax.vmap(lambda Lb, x: solve_triangular(Lb, x, lower=True))
-        W, z = solve(L, M), solve(L, y)
-        P = jnp.einsum("bnk,bnl->kl", W, W)
-        h = jnp.einsum("bnk,bn->k", W, z)
-        log_det = jnp.sum(jnp.log(jnp.diagonal(L, axis1=-2, axis2=-1)))
-        c = -0.5 * jnp.sum(z**2) - log_det - 0.5 * count * jnp.log(2 * jnp.pi)
-        return P, h, c
+            dropped = 0.0
 
-    def _solve(self, prior, likelihood):
-        mu, Lp = self._prior(prior)
-        P, h, c = self._information(likelihood, mu.shape[-1])
-        R = jnp.linalg.cholesky(jnp.eye(mu.shape[-1]) + Lp.T @ P @ Lp)
-        u = solve_triangular(R, Lp.T @ (h - P @ mu), lower=True)
-        return mu, Lp, P, h, c, R, u
+        def block(yb, Mb, Lb, ob):
+            f = GaussianFactor.from_observation(yb, Mb, CholeskyCovariance(Lb), offset=ob)
+            return f.design, f.target, f.log_constant
+
+        A, t, c = jax.vmap(block)(y.reshape(-1, n), M.reshape(-1, n, K),
+                                  L.reshape(-1, n, n), offset.reshape(-1, n))
+        const = jnp.sum(c) + 0.5 * dropped * jnp.log(2 * jnp.pi)
+        return GaussianFactor(A.reshape(-1, K), t.reshape(-1), const)
+
+    def _marginal(self, prior, likelihood):
+        g = self._prior(prior)
+        return self.factor(likelihood, g.dimension).marginalize(prior=g)
 
     def log_marginal(self, prior, likelihood):
-        mu, _, P, h, c, R, u = self._solve(prior, likelihood)
-        return c + h @ mu - 0.5 * mu @ P @ mu + 0.5 * u @ u - jnp.sum(jnp.log(jnp.diag(R)))
+        return self._marginal(prior, likelihood).log_value
 
     def draw(self, key, prior, likelihood):
-        mu, Lp, *_, R, u = self._solve(prior, likelihood)
-        eps = jax.random.normal(key, u.shape)
-        return mu + Lp @ solve_triangular(R.T, u + eps, lower=False)
+        return self._marginal(prior, likelihood).posterior.sample_single(key=key)
 
 
 # ============================================================
@@ -348,17 +320,24 @@ class _Pending:
     """A marginalized value waiting for the observed site that uses it."""
 
     name: str
-    prior: Any
-    conds: tuple           # coerced conditions of a ConditionalDistribution prior
-    context: dict
-    value: Any             # the stand-in
-    template: Any          # one element of the value, zeros
-    batch: tuple           # batch shape of the value
-    axes: tuple            # names of the batch axes
-    kind: str              # "numpyro" or "conditional"
+    prior: Any             # the law given to ai.sample
+    kind: str              # "numpyro", "conditional" or "law"
+    law: Any               # the core law (bound to its inputs), axes renamed to plates
+    inputs: Any            # the prior's inputs, axes renamed to plates
+    template: Any          # shapes of ONE value
+    names: tuple           # site dimensions of the value (see modeling._slots)
+    sizes: tuple
     out_type: Any = None
     used_by: str | None = None
     leaves: list = field(default_factory=list)
+
+    @property
+    def axes(self):
+        return tuple(a for a in self.names if a is not None)
+
+    @property
+    def layout(self):
+        return AxisLayout(self.axes, tuple(s for a, s in zip(self.names, self.sizes) if a))
 
 
 # id of a stand-in leaf -> (leaf, record). Bounded, so that old traces do not accumulate.
@@ -378,73 +357,45 @@ def drawing():
         _DRAWING.reset(token)
 
 
-def _plates():
-    """``{dim: plate}`` of the NumPyro plates around the current site."""
-    return {h.dim: h for h in _PYRO_STACK if isinstance(h, numpyro.plate) and h.dim is not None}
-
-
-def _plate_shape(plates):
-    if not plates:
-        return ()
-    n = max(-d for d in plates)
-    shape = [1] * n
-    for d, p in plates.items():
-        shape[d] = p.subsample_size
-    return tuple(shape)
-
-
-def _axis_names(name, batch, plates):
-    n = len(batch)
-    return tuple(
-        plates[i - n].name if (i - n) in plates else f"{name}_dim_{i}" for i in range(n)
-    )
-
-
-def begin(name, prior, args, named):
-    """The stand-in that ``ai.sample(name, prior, ..., marginalize=True)`` returns."""
-    from .distributions.structured import StructuredDistribution
-    from .modeling import _layout
+def begin(name, prior, inputs):
+    """The stand-in that ``ai.sample(name, prior, inputs, marginalize=True)`` returns."""
+    from .modeling import _named, _plates, _slots, _template, _to_plates
 
     plates = _plates()
-    if isinstance(prior, Distribution):
-        if args or named:
-            raise TypeError("A NumPyro distribution takes no conditions")
-        batch = tuple(np.broadcast_shapes(tuple(prior.batch_shape), _plate_shape(plates)))
-        template = jnp.zeros(tuple(prior.event_shape))
-        record = _Pending(name, prior, (), {}, None, template, batch,
-                          _axis_names(name, batch, plates), "numpyro")
-    elif isinstance(prior, StructuredDistribution):
+    if isinstance(prior, dist.Distribution):
+        if inputs is not None:
+            raise TypeError(f"{name}: a NumPyro distribution takes no inputs")
+        law, kind, out_type = as_distribution(prior), "numpyro", None
+    elif isinstance(prior, _StructuredDistribution):
         raise NotImplementedError(
-            f"{name}: marginalize=True does not take a structured distribution as the prior "
-            "yet. Use a NumPyro distribution, or a ConditionalDistribution with "
-            "conjugate_prior_single or a pair rule."
+            f"{name}: marginalize=True does not take a Type.distribution(...) prior yet. Use a "
+            "NumPyro distribution, or a law with conjugate_prior_single or a pair rule."
         )
     elif isinstance(prior, ConditionalDistribution):
-        values, context, rest = prior._condition_schema().bind(args, named)
-        if rest:
-            raise TypeError(f"{name}: got {len(rest)} extra positional argument(s)")
-        conds = tuple(prior._coerce_conditions(values))
-        layout = _layout(prior, conds, context)
-        template = layout.unpack(jnp.zeros(layout.size))
-        batch = tuple(np.broadcast_shapes(tuple(broadcast_batch(conds)), _plate_shape(plates)))
-        record = _Pending(name, prior, conds, context, None, template, batch,
-                          _axis_names(name, batch, plates), "conditional",
-                          out_type=prior._output_type())
+        if inputs is None:
+            raise TypeError(f"{name}: {type(prior).__name__} is conditional; pass its inputs")
+        inputs = _to_plates(inputs, plates)
+        law, kind, out_type = prior.condition(inputs), "conditional", prior.output_type
+    elif isinstance(prior, Distribution):
+        if inputs is not None:
+            raise TypeError(f"{name}: {type(prior).__name__} takes no inputs")
+        law, kind, out_type = prior, "law", prior.output_type
     else:
-        raise TypeError(
-            f"{name}: expected a NumPyro distribution or a ConditionalDistribution, got "
-            f"{type(prior).__name__}"
-        )
-
-    record.value = jax.tree_util.tree_map(
-        lambda t: jnp.full(batch + jnp.shape(t), jnp.nan), record.template
-    )
-    record.leaves = jax.tree_util.tree_leaves(record.value)
+        raise TypeError(f"{name}: expected a NumPyro distribution or an astroinfer law, got "
+                        f"{type(prior).__name__}")
+    law = _to_plates(law, plates)
+    names, sizes, _ = _slots(law.batch_layout, plates)
+    template = _template(law, name)
+    leaves, treedef = jax.tree_util.tree_flatten(template)
+    value = jax.tree_util.tree_unflatten(treedef, [
+        _named(jnp.full(tuple(sizes) + t.shape, jnp.nan, t.dtype), names) for t in leaves])
+    record = _Pending(name, prior, kind, law, inputs, template, names, sizes, out_type)
+    record.leaves = jax.tree_util.tree_leaves(value)
     for leaf in record.leaves:
         _STAND_INS[id(leaf)] = (leaf, record)
     while len(_STAND_INS) > _MAX_STAND_INS:
         _STAND_INS.popitem(last=False)
-    return record.value
+    return value
 
 
 def stand_ins(tree):
@@ -463,8 +414,8 @@ def check_unused(name, tree):
     if found:
         raise TypeError(
             f"{name}: uses the marginalized value {found[0].name!r}. A marginalized value can "
-            "only be passed to an observed ai.sample site whose ConditionalDistribution has a "
-            "pair rule or declares conjugate_likelihood."
+            "only be passed to an observed ai.sample site whose law has a pair rule or "
+            "declares conjugate_likelihood."
         )
 
 
@@ -472,22 +423,14 @@ def check_unused(name, tree):
 # The observed site
 # ============================================================
 
-def _at_path(schema, conds, path):
-    parts = path.split(".") if path else []
-    if schema.kind == "mapping":
-        if not parts:
-            raise ValueError("A path into a mapping schema starts with a condition name")
-        obj, parts = conds[schema.names.index(parts[0])], parts[1:]
-    elif schema.kind == "tuple":
-        if not parts:
-            raise ValueError("A path into a tuple schema starts with an index")
-        obj, parts = conds[int(parts[0])], parts[1:]
-    elif schema.kind == "single":
-        obj = conds[0]
-    else:
-        raise ValueError("The likelihood has no conditions")
-    for p in parts:
-        obj = obj[p] if isinstance(obj, Parameters) else getattr(obj, p)
+def _at_path(obj, path):
+    for p in path.split(".") if path else []:
+        if isinstance(obj, Mapping):
+            obj = obj[p]
+        elif isinstance(obj, (tuple, list)):
+            obj = obj[int(p)]
+        else:
+            obj = getattr(obj, p)
     return obj
 
 
@@ -496,22 +439,57 @@ def _same_leaves(obj, record):
     return bool(ids) and ids == {id(leaf) for leaf in record.leaves}
 
 
-def _natural(schema, values):
-    """Values as the user sees them: an object, a tuple, a dict, or None."""
-    if schema.kind == "none":
-        return None
-    if schema.kind == "single":
-        return values[0]
-    if schema.kind == "mapping":
-        return dict(zip(schema.names, values))
-    return tuple(values)
+def _map_axes(fn, layout, *args):
+    """``fn`` over the axes of ``layout`` only; other named axes stay on the arguments.
+    Outputs get the axes of ``layout`` in front."""
+    names = layout.names
+    leaves, td = jax.tree_util.tree_flatten(args, is_leaf=is_named)
+    idx, vals, pos, rest = [], [], [], []
+    for j, x in enumerate(leaves):
+        if not (isinstance(x, NamedArray) and set(x.axes) & set(names)):
+            continue
+        v, axes, p = x.values, list(x.axes), []
+        for a in names:
+            if a not in axes:
+                p.append(None)
+                continue
+            k = axes.index(a)
+            axes.pop(k)
+            if v.shape[k] == 1 and layout.size(a) != 1:
+                v, k = jnp.squeeze(v, k), None
+            p.append(k)
+        idx.append(j)
+        vals.append(v)
+        pos.append(p)
+        rest.append(tuple(axes))
+
+    def run(level, vs):
+        if level == len(names):
+            new = list(leaves)
+            for j, v, r in zip(idx, vs, rest):
+                new[j] = NamedArray(v, r) if r else v
+            return fn(*jax.tree_util.tree_unflatten(td, new))
+        return jax.vmap(lambda *u: run(level + 1, list(u)), in_axes=tuple(p[level] for p in pos),
+                        axis_size=layout.shape[level])(*vs)
+
+    return attach(run(0, vals), names) if names else run(0, vals)
 
 
-def consume(name, likelihood, values, context, obs):
-    """The observed site of a likelihood whose conditions hold a marginalized value."""
-    from .modeling import JointLayout, _coerce_output, _meta, _output_values
+def _inner(tree, layout):
+    """Named leaves as arrays with the axes of ``layout`` leading (size one where absent)."""
+    from .modeling import _arrange
 
-    records = stand_ins(values)
+    def one(x):
+        return _arrange(x, layout.names, layout.shape, full=False) if isinstance(x, NamedArray) else x
+
+    return jax.tree_util.tree_map(one, tree, is_leaf=is_named)
+
+
+def consume(name, likelihood, inputs, obs):
+    """The observed site of a likelihood whose inputs hold a marginalized value."""
+    from .modeling import _arrange, _coerce_obs, _factor_site, _meta, _plates, _record, _to_plates
+
+    records = stand_ins((likelihood, inputs))
     if len(records) > 1:
         raise NotImplementedError(
             f"{name}: uses {len(records)} marginalized values; an observed site can integrate "
@@ -530,32 +508,21 @@ def consume(name, likelihood, values, context, obs):
         )
     record.used_by = name
 
-    cond_schema = likelihood._condition_schema()
-    out_schema = likelihood._output_schema()
-    raw = tuple(values)
-    conds = tuple(likelihood._coerce_conditions(raw))
-    # Keep the stand-in itself where the coercion copied it, so that it can be found.
-    conds = tuple(r if stand_ins(r) else c for r, c in zip(raw, conds))
-
-    rule = _pair_rule(record.prior, likelihood) if record.kind == "conditional" else None
-    path, family = None, None
+    rule = _pair_rule(record.prior, likelihood) if record.kind != "numpyro" else None
+    path = family = None
     if rule is None:
         declared = getattr(likelihood, "conjugate_likelihood", None) or {}
-        path = next(
-            (p for p in declared if _same_leaves(_at_path(cond_schema, conds, p), record)), None
-        )
+        path = next((p for p in declared if _same_leaves(_at_path(inputs, p), record)), None)
         if path is None:
-            rule_text = (
-                f"no pair rule with {type(record.prior).__name__} and "
-                if record.kind == "conditional" else ""
-            )
+            rule_text = (f"no pair rule with {type(record.prior).__name__} and "
+                         if record.kind != "numpyro" else "")
             raise TypeError(
                 f"{name}: {type(likelihood).__name__} uses the marginalized value "
                 f"{record.name!r} but has {rule_text}no conjugate_likelihood entry whose path "
                 f"holds it (declared paths: {sorted(declared)})"
             )
         family = declared[path]()
-        if record.kind == "conditional":
+        if record.kind != "numpyro":
             prior_family = getattr(record.prior, "conjugate_prior", None)
             if prior_family is None or not isinstance(family, prior_family):
                 raise TypeError(
@@ -565,111 +532,46 @@ def consume(name, likelihood, values, context, obs):
                     f"{path!r}"
                 )
 
-    data = out_schema.coerce(_output_values(out_schema, _coerce_output(likelihood, obs)))
-    data_b, conds_b, shape = combine_batches(data, conds)
-    batch = record.batch
-    if tuple(shape[:len(batch)]) != tuple(batch):
-        raise ValueError(
-            f"{name}: the batch shape {tuple(shape)} of the data and conditions does not start "
-            f"with the batch shape {batch} of the marginalized value {record.name!r}"
-        )
-    extra = tuple(shape[len(batch):])
+    plates = _plates()
+    data = _to_plates(likelihood._as_value(_coerce_obs(likelihood, obs)), plates)
+    lik_inputs = _to_plates(inputs, plates)
+    value_lay = record.layout
+    extra = discover((data, lik_inputs)).drop(*[a for a in value_lay.names
+                                                if a in discover((data, lik_inputs))])
+    prior_part = record.inputs if record.kind == "conditional" else record.law
+    _, unravel = ravel_pytree(jax.tree_util.tree_map(lambda t: jnp.zeros(t.shape, t.dtype),
+                                                     record.template))
 
-    # What is mapped over the value's batch: the prior's description or conditions, and the
-    # likelihood's data and conditions. Other arguments reach every element whole.
-    if record.kind == "numpyro":
-        n_prior = len(record.prior.batch_shape)
-        prior_values = (jax.tree_util.tree_map(
-            lambda a: jnp.broadcast_to(a, batch + jnp.shape(a)[n_prior:]),
-            family.from_numpyro(record.prior),
-        ),)
-        prior_mapped = (True,)
-    else:
-        prior_values = tuple(
-            c.broadcast(batch) if isinstance(c, Parameters) else c for c in record.conds
-        )
-        prior_mapped = tuple(isinstance(c, Parameters) for c in record.conds)
-    lik_values = data_b + conds_b
-    lik_mapped = tuple(isinstance(v, Parameters) for v in lik_values)
-    n_data, n_prior_values = len(data_b), len(prior_values)
-
-    all_values = prior_values + lik_values
-    flags = prior_mapped + lik_mapped
-    mapped = tuple(v for v, f in zip(all_values, flags) if f)
-
-    def element(mapped_values, key, *, draw):
-        it = iter(mapped_values)
-        vals = [next(it) if f else v for v, f in zip(all_values, flags)]
-        prior_e, lik_e = vals[:n_prior_values], vals[n_prior_values:]
-        data_e, conds_e = tuple(lik_e[:n_data]), tuple(lik_e[n_data:])
+    def element(p, d, i, key=None):
         if rule is not None:
-            args = (
-                record.prior, likelihood, _natural(out_schema, data_e),
-                _natural(record.prior._condition_schema(), prior_e),
-                _natural(cond_schema, conds_e),
-            )
-            return rule.draw(key, *args) if draw else rule.log_marginal(*args)
+            args = (record.prior, likelihood, d, p if record.kind == "conditional" else None, i)
+            return rule.log_marginal(*args) if key is None else rule.draw(key, *args)
         if record.kind == "numpyro":
-            prior_low = prior_e[0]
+            low = family.from_numpyro(p.numpyro())
+        elif record.kind == "conditional":
+            low = record.prior.conjugate_prior_single(p)
         else:
-            p_args, p_kwargs = record.prior._condition_schema().arguments(prior_e)
-            prior_low = record.prior.conjugate_prior_single(*p_args, **p_kwargs, **record.context)
+            low = p.conjugate_prior_single()
+        lik = _inner(map(lambda dd, ii: likelihood.conjugate_likelihood_single(path, dd, ii),
+                         d, i), extra)
+        if key is None:
+            return family.log_marginal(low, lik)
+        return unravel(jnp.reshape(family.draw(key, low, lik), (-1,)))
 
-        def lower(vs, _):
-            d_args, d_kwargs = out_schema.arguments(vs[:n_data])
-            c_args, c_kwargs = cond_schema.arguments(vs[n_data:])
-            return likelihood.conjugate_likelihood_single(
-                path, *d_args, *c_args, **d_kwargs, **c_kwargs, **context
-            )
-
-        lik_low = over_batch(lower, data_e + conds_e, extra)
-        if not draw:
-            return family.log_marginal(prior_low, lik_low)
-        _, unravel = ravel_pytree(record.template)
-        return unravel(jnp.reshape(family.draw(key, prior_low, lik_low), (-1,)))
-
-    log_m = _vmapped(lambda m, k: element(m, k, draw=False), batch)(mapped, None) if batch \
-        else element(mapped, None, draw=False)
-    log_m = jnp.asarray(log_m)
-    if extra:
-        index = (slice(None),) * len(batch) + (0,) * len(extra)
-        log_m = jnp.zeros(tuple(shape), log_m.dtype).at[index].set(log_m)
-    unit = dist.distribution.Unit(log_m)
-    numpyro.sample(name, unit, obs=unit.sample(None),
-                   infer={"is_auxiliary": True, **_meta(name, "marginal", None, None,
-                                                         marginalized=record.name)})
+    log_m = _map_axes(element, value_lay, prior_part, data, lik_inputs)
+    if extra.ndim:
+        # Inside the plates of a shared value, count the integral once.
+        vals = _arrange(log_m, value_lay.names, value_lay.shape) if value_lay.ndim \
+            else jnp.asarray(log_m)
+        full = jnp.zeros(vals.shape + extra.shape, vals.dtype)
+        full = full.at[(...,) + (0,) * extra.ndim].set(vals)
+        log_m = NamedArray(full, value_lay.names + extra.names)
+    _factor_site(name, log_m, plates, {"is_auxiliary": True,
+                                        **_meta(name, "marginal", None, None)})
 
     if _DRAWING.get():
-        key = numpyro.prng_key()
-        if batch:
-            keys = jax.random.split(key, prod(batch)).reshape(batch + jnp.shape(key))
-            value = _vmapped(lambda m, k: element(m, k, draw=True), batch)(mapped, keys)
-        else:
-            value = element(mapped, key, draw=True)
-        _record_root(record, value, JointLayout)
+        keys = keys_for(numpyro.prng_key(), value_lay)
+        value = _map_axes(lambda p, d, i, k: element(p, d, i, k), value_lay,
+                          prior_part, data, lik_inputs, keys)
+        _record(record.name, value, record.out_type, record.names, record.sizes)
     return obs
-
-
-def _record_root(record, value, JointLayout):
-    """A deterministic site holding the drawn value, marked as a root of the model."""
-    if record.kind == "conditional":
-        layout = JointLayout.from_template(record.template)
-        stored, kind = layout.pack(value), "joint"
-        axes = record.axes
-    else:
-        layout, stored, kind = None, jnp.asarray(value), "numpyro"
-        n = len(record.batch)
-        axes = record.axes + tuple(
-            f"{record.name}_dim_{i}" for i in range(n, n + jnp.ndim(record.template))
-        )
-    msg = {
-        "type": "deterministic",
-        "name": record.name,
-        "value": stored,
-        "cond_indep_stack": [],
-        "infer": {META: {
-            "root": record.name, "path": None, "kind": "marginalized", "type": record.out_type,
-            "layout": layout, "root_kind": kind, "axes": axes,
-        }},
-    }
-    apply_stack(msg)

@@ -33,6 +33,7 @@ members = ["packages/*"]
 
 [tool.uv.sources]
 # Packages in this repository (installed editable).
+astroinfer-core = { workspace = true }
 astroinfer = { workspace = true }
 astroinfer-tgmm = { workspace = true }
 astroinfer-gw = { workspace = true }
@@ -45,6 +46,7 @@ ringdown = { git = "https://github.com/maxisi/ringdown", rev = "757bcc7ee2d31c58
 
 [tool.pytest.ini_options]
 testpaths = [
+    "packages/astroinfer-core/tests",
     "packages/astroinfer/tests",
     "packages/astroinfer-tgmm/tests",
     "packages/astroinfer-gw/tests",

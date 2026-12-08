@@ -51,8 +51,8 @@ class Measurement:
 class MeasuredWithError(ai.ConditionalDistribution):
     """No sample_single: an observed site takes its shape from the data."""
 
-    data_type = Measurement
-    parameter_type = TrueValue
+    output_type = Measurement
+    input_type = TrueValue
     conjugate_likelihood: ClassVar[dict] = {"x": NormalNormal}
 
     def logpdf_single(self, d, value):
@@ -69,8 +69,8 @@ class Population:
 
 
 class NormalPopulation(ai.ConditionalDistribution):
-    data_type = TrueValue
-    parameter_type = Population
+    output_type = TrueValue
+    input_type = Population
     conjugate_prior = NormalNormal
 
     def sample_single(self, pop, key):
@@ -184,6 +184,67 @@ def test_linear_gaussian_draws_have_the_conditional_moments():
     np.testing.assert_allclose(np.cov(np.asarray(draws).T), cov, atol=0.02)
 
 
+@parameter_dataclass
+class Coefficients:
+    c: float = parameter(index=("k",))
+
+
+@parameter_dataclass
+class Curve:
+    y: float = parameter(index=("n",))
+
+
+X = jnp.array([[1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [1.0, 2.0]])
+
+
+class LineFit(ai.ConditionalDistribution):
+    """ONE curve y = X c + noise of standard deviation 0.3."""
+
+    input_type = Coefficients
+    output_type = Curve
+    conjugate_likelihood: ClassVar[dict] = {"c": LinearGaussian}
+
+    def logpdf_single(self, d, coefficients):
+        return dist.Normal(X @ coefficients.c, 0.3).log_prob(d.y).sum()
+
+    def conjugate_likelihood_single(self, path, d, coefficients):
+        return {"observed": d.y, "design": X, "noise_scale_tril": 0.3 * jnp.eye(4)}
+
+
+def test_linear_gaussian_factor_is_a_gaussian_factor():
+    likelihood = {"observed": jnp.ones((3, 4)), "design": X, "noise_scale_tril": 0.3 * jnp.eye(4)}
+    f = LinearGaussian.factor(likelihood, 2)
+    assert isinstance(f, ai.GaussianFactor) and f.design.shape == (12, 2)
+
+
+def test_linear_gaussian_value_shared_across_a_plate():
+    rng = np.random.default_rng(1)
+    curves = Curve(y=jnp.asarray(rng.normal(size=(3, 4))))
+    prior_cov = np.diag([4.0, 1.0])
+
+    def model(data):
+        c = ai.sample("c", dist.MultivariateNormal(jnp.zeros(2), jnp.asarray(prior_cov)),
+                      marginalize=True)
+        with numpyro.plate("curve", 3):
+            ai.sample("y", LineFit(), Coefficients(c=c), obs=data)
+
+    A = np.tile(np.asarray(X), (3, 1))
+    y = np.asarray(curves.y).ravel()
+    expected = st.multivariate_normal(np.zeros(12), A @ prior_cov @ A.T + 0.09 * np.eye(12)).logpdf(y)
+    assert model_log_density(model, (curves,), {}) == pytest.approx(expected, rel=1e-8)
+
+    from numpyro.infer import Predictive
+    from astroinfer.marginal import drawing
+
+    with drawing():
+        draws = Predictive(model, num_samples=20_000, return_sites=["c"])(
+            jax.random.PRNGKey(0), curves)["c"]
+    precision = np.linalg.inv(prior_cov) + A.T @ A / 0.09
+    cov = np.linalg.inv(precision)
+    np.testing.assert_allclose(np.mean(draws, 0), cov @ A.T @ y / 0.09, atol=0.01)
+    np.testing.assert_allclose(np.cov(np.asarray(draws).T), cov, atol=0.003)
+
+
 # ============================================================
 # Models
 # ============================================================
@@ -267,13 +328,13 @@ class PlainPopulationMeasured:
         Q = pop.mu**2 / pop.sigma**2 + d.y**2 / d.error**2
         return P, h, Q
 
-    def log_marginal(self, prior, likelihood, data, prior_conditions, likelihood_conditions):
-        P, h, Q = self._sums(prior_conditions, data)
-        return (-0.5 * (Q - h**2 / P) - 0.5 * jnp.log(P) - jnp.log(prior_conditions.sigma)
+    def log_marginal(self, prior, likelihood, data, prior_inputs, likelihood_inputs):
+        P, h, Q = self._sums(prior_inputs, data)
+        return (-0.5 * (Q - h**2 / P) - 0.5 * jnp.log(P) - jnp.log(prior_inputs.sigma)
                 - jnp.log(data.error) - 0.5 * jnp.log(2 * jnp.pi))
 
-    def draw(self, key, prior, likelihood, data, prior_conditions, likelihood_conditions):
-        P, h, _ = self._sums(prior_conditions, data)
+    def draw(self, key, prior, likelihood, data, prior_inputs, likelihood_inputs):
+        P, h, _ = self._sums(prior_inputs, data)
         return TrueValue(x=h / P + jax.random.normal(key) / jnp.sqrt(P))
 
 
@@ -375,7 +436,7 @@ def test_numpyro_site_reading_the_value_is_refused():
         run(model)
 
 
-def test_structured_prior_is_not_supported_yet():
+def test_typed_law_prior_is_not_supported_yet():
     prior = TrueValue.distribution(x=dist.Normal(0.0, 1.0))
 
     def model(data):
@@ -383,5 +444,5 @@ def test_structured_prior_is_not_supported_yet():
             value = ai.sample("value", prior, marginalize=True)
             ai.sample("y", measured, value, obs=data)
 
-    with pytest.raises(NotImplementedError, match="structured distribution"):
+    with pytest.raises(NotImplementedError, match="Type.distribution"):
         run(model)

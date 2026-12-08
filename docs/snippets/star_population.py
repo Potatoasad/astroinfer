@@ -35,11 +35,16 @@ class Hyper:
                                latex=r"\sigma_L")
 
 
-population = Star.distribution(
-    log_L=lambda L: dist.TruncatedNormal(L.mu_L, L.sigma_L,
-                                         low=-3.0, high=5.0),
-    distance=dist.Uniform(0.5, 2.0),
-).given(Hyper)
+def star_population(L: Hyper):
+    """The distribution of ONE star for ONE set of hyperparameters."""
+    return Star.distribution(
+        log_L=dist.TruncatedNormal(L.mu_L, L.sigma_L, low=-3.0, high=5.0),
+        distance=dist.Uniform(0.5, 2.0),
+    )
+
+
+population = ai.conditional(star_population, input_type=Hyper,
+                            output_type=Star)
 # --- measurement
 @dataclass
 class Telescope(MeasurementProcess):

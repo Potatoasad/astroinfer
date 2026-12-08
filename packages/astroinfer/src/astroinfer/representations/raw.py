@@ -95,18 +95,23 @@ class RawFit(BaseFit):
     def measure_single(self, source=None, *, target, N=None, seed=0, columns=None,
                        point_type=None, axis="pe_node", evidence=False, **options):
         """
-        ONE event's posterior draws as a ``DiscreteMeasure`` over ``axis``.
+        ONE event's posterior draws ``θ_i`` as a ``DiscreteMeasure`` over ``axis``.
 
-        ``"posterior"``: equal weights 1/N (normalized). ``"likelihood"``:
-        weights 1/(N pi(theta_i)) with pi the PE prior of ``columns``, which
-        approximates the likelihood divided by the PE evidence; with
-        ``evidence=True`` and ``log_evidence`` in the posterior's metadata the
-        evidence is multiplied back in and the normalization is absolute,
-        otherwise it is relative. ``point_type`` is the parameter type the
-        columns describe; by default the posterior's own type, which needs
-        every one of its fields among the columns.
+        ``"posterior"``: weights ``1/N``, so ``Σ_i w_i f(θ_i) ≈ E[f | d]``
+        (normalized). ``"likelihood"``: weights ``1 / (N π(θ_i))`` with ``π``
+        the PE prior of ``columns``, so ``Σ_i w_i f(θ_i) ≈ ∫ f(θ) p(d | θ) dθ
+        / p(d)``: the prior is divided out once and the normalization is
+        relative. With ``evidence=True`` and ``log_evidence`` in the
+        posterior's metadata the weights are multiplied by ``p(d)`` and the
+        normalization is absolute. The measure's ``info`` attribute records
+        this (see ``measure_info``).
+
+        ``point_type`` is the parameter type the columns describe; by default
+        the posterior's own type, which needs every one of its fields among
+        the columns.
         """
-        from ..numerics.measure import DiscreteMeasure
+        from ..axes import NamedArray
+        from ..numerics import DiscreteMeasure
 
         if target not in self.targets:
             return super().measure_single(source, target=target, N=N, seed=seed)
@@ -114,6 +119,9 @@ class RawFit(BaseFit):
         size = posterior.batch_shape[0]
         N = size if N is None else int(N)
         columns = list(posterior.parameter_names if columns is None else columns)
+        log_z = posterior.metadata.get("log_evidence")
+        if evidence and log_z is None:
+            raise ValueError("evidence=True needs metadata['log_evidence'] in the posterior")
         product = self.dataproduct(N=N, seed=seed, columns=columns)
         point_type = point_type or posterior.parameter_type
         needed = list(point_type.flat_field_specs())
@@ -123,30 +131,21 @@ class RawFit(BaseFit):
                 f"The columns {columns} do not cover {point_type.__name__} (missing "
                 f"{missing}); pass point_type= for the type the columns describe"
             )
-        points = point_type.from_dict({c: product[c] for c in needed})
-        points = points._with_names((axis,))
+        points = point_type.from_dict({c: product[c] for c in needed}, batch_axes=(axis,))
         info = {"representation": "raw", "target": target, "columns": tuple(columns)}
-        mu = DiscreteMeasure.from_samples(
-            points, (axis,), history=(f"Raw posterior draws: {N} along {axis!r}",)
-        )
         if target == "posterior":
+            mu = DiscreteMeasure.from_samples(points, (axis,))
             info["normalization"] = "absolute"
-            return DiscreteMeasure(mu.points, mu.log_weights, (axis,), normalized=True,
-                                   history=mu.history, info=info)
-        from .. import axes as _axes
-        log_prior = _axes.NamedArray(jnp.log(jnp.asarray(product["prior"])), (axis,))
-        lik = mu.reweight(log_values=-log_prior)
-        normalization = "relative (divided by the PE evidence)"
-        lw = lik.log_weights
-        log_z = posterior.metadata.get("log_evidence")
-        if evidence:
-            if log_z is None:
-                raise ValueError("evidence=True needs metadata['log_evidence'] in the posterior")
-            lw = lw + float(log_z)
-            normalization = "absolute"
-        info["normalization"] = normalization
-        return DiscreteMeasure(lik.points, lw, (axis,),
-                               history=lik.history[:1] + ("Divided by the PE prior",), info=info)
+        else:
+            log_w = -jnp.log(N) - jnp.log(jnp.asarray(product["prior"]))
+            if evidence:
+                log_w = log_w + float(log_z)
+                info["normalization"] = "absolute"
+            else:
+                info["normalization"] = "relative"
+            mu = DiscreteMeasure(points, NamedArray(log_w, (axis,)), (axis,))
+        mu.info = info
+        return mu
 
     # ========================================================
     # Saving

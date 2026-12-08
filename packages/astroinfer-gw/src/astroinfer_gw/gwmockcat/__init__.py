@@ -5,9 +5,21 @@
     ToyOptimalSNR               the toy optimal-SNR model the measurement uses by default
     pe_priors                   PE priors flat in detector-frame masses, and uniform in comoving
                                 volume (pe_prior_comoving) or luminosity distance (pe_prior_luminosity)
+
+The measurement module (which needs ``astroinfer.MeasurementProcess``) is
+imported when one of its names is first used.
 """
 from . import pe_priors
-from .measurement import GWMockCatData, GWMockCatMeasurement, GWParams
 from .snr import ToyOptimalSNR
 
 __all__ = ["GWMockCatData", "GWMockCatMeasurement", "GWParams", "ToyOptimalSNR", "pe_priors"]
+
+_MEASUREMENT_NAMES = ("GWMockCatData", "GWMockCatMeasurement", "GWParams")
+
+
+def __getattr__(name):
+    if name in _MEASUREMENT_NAMES:
+        from . import measurement
+
+        return getattr(measurement, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

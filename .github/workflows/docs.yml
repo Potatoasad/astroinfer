@@ -41,10 +41,12 @@ jobs:
       - name: Convert the marimo tutorials into notebooks for the examples section
         run: uv run --with nbformat python scripts/export_tutorials.py
       - name: Build the site, executing every page
+        # --strict fails the build when a cell raises, except cells tagged raises-exception,
+        # so the site is only published when every example runs.
         working-directory: docs
         run: >
           uv run --with jupyter-book==2.1.7 --with ipykernel --with jupyter-server
-          jupyter-book build --html --execute
+          jupyter-book build --html --execute --strict
       - uses: actions/upload-pages-artifact@v3
         with:
           path: docs/_build/html

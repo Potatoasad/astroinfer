@@ -281,10 +281,11 @@ def _():
         \mathcal L(d_i\mid M, v)\, d\log_{10}v\, dM .
     $$
 
-    We replace the outer integral with Gauss quadrature nodes in mass, and the inner integral, for
-    each mass node, with quadrature nodes from that node's rotation distribution. The mass nodes
-    come from `ai.discretize`, with an axis name of our choosing. Quadrature is deterministic, so
-    it needs no key:
+    We replace the outer integral with Gauss-Legendre nodes in mass, placed in the unit interval
+    and mapped through the inverse CDF of the mass distribution, and the inner integral, for each
+    mass node, with Gauss-Hermite nodes matched to each normal component of that node's rotation
+    distribution (`family="matched"`). The mass nodes come from `ai.discretize`, with an axis
+    name of our choosing. Quadrature is deterministic, so it needs no key:
     """)
     return
 
@@ -292,7 +293,7 @@ def _():
 @app.cell
 def _(mass_population, truth):
     mass_nodes = ai.discretize(mass_population(truth),
-                               rule=ai.Quadrature(nodes=N_MASS, axis="mass_node"))
+                               rule=ai.Quadrature(nodes=N_MASS, axes="mass_node"))
     mass_nodes
     return (mass_nodes,)
 
@@ -310,7 +311,7 @@ def _():
 @app.cell
 def _(mass_nodes, rotation_given_mass, truth):
     nu = ai.product(mass_nodes, lambda mass: rotation_given_mass(mass, truth), combine=Star,
-                    rule=ai.Quadrature(nodes=N_ROT))
+                    rule=ai.Stratified(ai.Quadrature(nodes=N_ROT, family="matched")))
     nu
     return (nu,)
 
@@ -319,10 +320,12 @@ def _(mass_nodes, rotation_given_mass, truth):
 def _():
     mo.md(r"""
     The measure has three integration axes: `mass_node` (64), `component` (2) and `node` (16).
-    The quadrature rule received a mixture, so it split it: each component gets its own 16
-    nodes, and the mixture weight of the component goes into the weights of its nodes. Every
-    mass node therefore has 16 nodes from the slow component and 16 from the fast one, however
-    rare either is at that mass. `ai.Sobol` and `ai.MonteCarlo` split mixtures in the same way.
+    `ai.Stratified(rule)` applies the rule to each component of a mixture separately: each
+    component gets its own 16 nodes, and the mixture weight of the component goes into the
+    weights of its nodes. Every mass node therefore has 16 nodes from the slow component and 16
+    from the fast one, however rare either is at that mass. `ai.Sobol` and `ai.MonteCarlo` split
+    a mixture in the same way without being asked, sharing their total number of points among
+    the components.
     Summing the weights over the nodes of each component recovers the fraction of fast rotators
     at each mass:
     """)
@@ -331,9 +334,9 @@ def _():
 
 @app.cell
 def _(nu, truth):
-    _w = jnp.exp(nu.log_weights).sum(axis=2)                 # (mass_node, component)
+    _w = jnp.exp(nu.log_weights.transpose("mass_node", "component", "node").values).sum(axis=2)
     _frac = _w[:, 1] / _w.sum(axis=1)
-    _m = nu.points.mass.m[:, 0, 0]
+    _m = nu.points.mass.m                       # stored once per mass node
     _order = jnp.argsort(_m)
     _grid = jnp.linspace(0.6, 1.9, 200)
     _fig, _ax = plt.subplots(figsize=(6.4, 3.0))
@@ -360,8 +363,9 @@ def _():
 
 @app.cell
 def _(mass_population, rotation_given_mass, spectrograph):
-    def star_log_evidence(data, L, mass_rule=ai.Quadrature(nodes=N_MASS, axis="mass_node"),
-                          rotation_rule=ai.Quadrature(nodes=N_ROT), share_over=()):
+    def star_log_evidence(data, L, mass_rule=ai.Quadrature(nodes=N_MASS, axes="mass_node"),
+                          rotation_rule=ai.Stratified(ai.Quadrature(nodes=N_ROT, family="matched")),
+                          share_over=()):
         """log Z_i(L) for every star i."""
         mass_nodes = ai.discretize(mass_population(L), rule=mass_rule, key=0)
         nu = ai.product(mass_nodes, lambda mass: rotation_given_mass(mass, L), combine=Star,
@@ -408,7 +412,7 @@ def _(data, log_z, spectrograph, truth):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    The largest error over the 300 stars is 0.087, and the errors add up to −0.017 in the log
+    The largest error over the 300 stars is 0.087, and the errors add up to −0.077 in the log
     likelihood of the whole survey, using 64 × 2 × 16 = 2048 points per star.
 
     ## Where the nodes are
@@ -456,9 +460,9 @@ def _(mass_nodes, rotation_given_mass, truth):
     for _ax, _share, _title in zip(_axes, [(), "mass_node"],
                                    ["independent keys", 'share_over="mass_node"']):
         _nu = ai.product(mass_nodes, lambda mass: rotation_given_mass(mass, truth),
-                         combine=Star, rule=ai.Sobol(N=16), key=1, share_over=_share)
-        _m = _nu.points.mass.m[:, 1, :]
-        _v = _nu.points.rotation.log_v[:, 1, :]
+                         combine=Star, rule=ai.Sobol(N=32), key=1, share_over=_share)
+        _v = _nu.points.rotation.field("log_v").transpose("mass_node", "component", "node").values[:, 1, :]
+        _m = jnp.broadcast_to(_nu.points.mass.m[:, None], _v.shape)
         _keep = (_m[:, 0] > 1.0) & (_m[:, 0] < 1.6)
         _ax.plot(_m[_keep], _v[_keep], ".", color=style.POSTERIOR, markersize=3)
         _ax.set(xlabel=r"mass [$M_\odot$]", title=_title)
@@ -483,7 +487,7 @@ m fast}(M)$, so
 @app.cell
 def _(data, reference, star_log_evidence, truth):
     def rms_error(share_over):
-        _error = star_log_evidence(data, truth, rotation_rule=ai.Sobol(N=64),
+        _error = star_log_evidence(data, truth, rotation_rule=ai.Sobol(N=128),
                                    share_over=share_over) - reference
         return float(jnp.sqrt(jnp.mean(_error ** 2)))
 
@@ -494,8 +498,8 @@ def _(data, reference, star_log_evidence, truth):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    With 64 Sobol points per component, the RMS error of the log evidences is 0.009 with
-    independent keys and 0.037 with shared coordinates. The rest of this notebook uses
+    With 64 Sobol points per component, the RMS error of the log evidences is 0.018 with
+    independent keys and 0.043 with shared coordinates. The rest of this notebook uses
     quadrature for both integrals, which needs no randomness at all.
 
     ## Every combination of hyperparameters and stars
@@ -571,8 +575,8 @@ def _(posterior, truth):
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    The posterior medians are $\mu_M = 1.256$ and $M_K = 1.300$, with 90% intervals from 1.232
-    to 1.281 and from 1.280 to 1.321. The true values are 1.25 and 1.3.
+    The posterior medians are $\mu_M = 1.256$ and $M_K = 1.294$, with 90% intervals from 1.231
+    to 1.281 and from 1.275 to 1.315. The true values are 1.25 and 1.3.
 
     ## Summary
 
@@ -582,8 +586,9 @@ def _():
     * `ai.product(outer, kernel, combine=..., rule=...)` discretizes the kernel's distribution at
       every outer node and combines the values into one type. Its integration axes are the outer
       axes followed by the inner ones.
-    * `ai.Quadrature`, `ai.Sobol` and `ai.MonteCarlo` split a mixture into its components, with
-      the mixture weights in the weights of the points, which adds a `component` axis.
+    * `ai.Stratified(rule)`, and `ai.Sobol` and `ai.MonteCarlo` on their own, split a mixture
+      into its components, with the mixture weights in the weights of the points, which adds a
+      `component` axis.
     * Where the outer nodes lie matters for stars in the tails of the population; Gauss nodes
       reach further than Sobol points with the same count.
     * `share_over` gives the inner rule the same base randomness along an outer axis. The inner
@@ -633,9 +638,9 @@ def _():
 
     def log_evidence_w(data, L):
         nodes = ai.discretize(mass_population(L),
-                              rule=ai.Quadrature(nodes=N_MASS, axis="mass_node"))
+                              rule=ai.Quadrature(nodes=N_MASS, axes="mass_node"))
         nu = ai.product(nodes, lambda mass: rotation_given_mass_w(mass, L), combine=Star,
-                        rule=ai.Quadrature(nodes=N_ROT))
+                        rule=ai.Stratified(ai.Quadrature(nodes=N_ROT, family="matched")))
         return nu.log_integrate(log_values=spectrograph.logpdf(data, nu.points))
 
     def model_w(data):
@@ -648,7 +653,7 @@ def _():
                            summary=False)
     ai.corner_plot([posterior_w.named_theta.Lambda, HyperW(mu_M=1.25, M_K=1.3, w=0.05)],
                    labels=["posterior", "truth"])
-    # The posterior of w has a median of 0.073 and a 90% interval from 0.055 to 0.095;
+    # The posterior of w has a median of 0.077 and a 90% interval from 0.059 to 0.099;
     # the true width, 0.05, lies just below it.
     ```
     """)})

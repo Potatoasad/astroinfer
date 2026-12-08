@@ -28,7 +28,7 @@ import numpy as np
 from .display import RichDisplay, badge, code, html_table, kv_table, section
 from .io import read_json, replace_directory, write_json
 from .posterior import PosteriorData
-from .representations import LoadContext, RawSamples, get_fitter_class
+from .representations import LoadContext, RawSamples, get_fitter_class, measure_info
 
 _FORMAT_VERSION = 1
 RAW = "raw"
@@ -379,11 +379,11 @@ class Catalog(RichDisplay):
         seed: int | None = None,
         eventnames: Sequence[str] | None = None,
         allow_stale: bool = False,
-        axis=None,
+        axis: str = "event",
         **options,
     ):
         """
-        The events as a batch of measures along ``axis`` (``"event"``).
+        The events as a batch of measures along ``axis``: ``μ_e`` for each event ``e``.
 
         For each event the fit is resolved and checked to be current (a
         stale fit raises unless ``allow_stale``; nothing is refitted here),
@@ -393,6 +393,12 @@ class Catalog(RichDisplay):
         stacked with the fit type's ``stack_measures``. The result is a batch
         of event measures, not their product: each event is integrated on
         its own, and the model combines the log integrals.
+
+        For the raw representation this is a ``DiscreteMeasure`` with batch
+        axis ``axis`` and integration axis ``"pe_node"``; with
+        ``target="likelihood"`` its weights are ``1 / (N π(θ_i))``, the PE
+        prior divided out once. Its ``info`` dict (see
+        ``astroinfer.representations.measure_info``) also lists the events.
         """
         fitter = self.fitter(representation)
         names = self.eventnames if eventnames is None else list(eventnames)
@@ -422,13 +428,10 @@ class Catalog(RichDisplay):
             measures.append(fit.measure_single(
                 self.posterior(e), target=target, seed=event_seed(base_seed, e), **opts
             ))
-        if axis is None:
-            from .axes import Axis
-            axis = Axis.auto("event")
         out = fitter.fit_type.stack_measures(measures, axis=axis)
-        info = getattr(out, "_info", None)
+        info = measure_info(out)
         if info is not None:
-            out._info = tuple(sorted({**dict(info), "events": tuple(names)}.items()))
+            out.info = {**info, "events": tuple(names)}
         return out
 
     # ========================================================

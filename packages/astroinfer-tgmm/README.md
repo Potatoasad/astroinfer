@@ -22,4 +22,23 @@ catalog.save("my_catalog")                            # incremental on re-save
 catalog = Catalog.load("my_catalog")                  # finds 'tgmm' via the entry point
 ```
 
+`astroinfer_tgmm.truncated` has the truncated-Gaussian law with independent coordinates and
+its closed-form overlap, a core marginalization rule. `MixtureOverlap` lifts it to the overlap
+of two mixtures, for example an event's TGMM against a population's spin mixture:
+
+```python
+import astroinfer as ai
+import jax.numpy as jnp
+from astroinfer_tgmm import TruncatedGaussian, TruncatedGaussianOverlap
+
+box = dict(lower=jnp.array([-1.0, 0.0]), upper=jnp.array([1.0, 1.0]))
+event = ai.mixture(TruncatedGaussian(ai.NamedArray(jnp.array([[0.1, 0.3], [0.4, 0.6]]), ("component",)),
+                                     jnp.array([0.2, 0.25]), **box), weights=jnp.array([0.6, 0.4]))
+population = TruncatedGaussian(jnp.array([0.0, 0.2]), jnp.array([0.3, 0.3]), **box)
+ai.log_overlap(event, population, rule=ai.MixtureOverlap(TruncatedGaussianOverlap()))
+```
+
+The overlap of correlated truncated Gaussians is not a product of one-dimensional box
+probabilities, so the rule takes independent coordinates only.
+
 Tests: `uv run pytest -m "not julia"` (fast) or `uv run pytest` (fits real TGMMs).
